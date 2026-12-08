@@ -277,7 +277,22 @@ Drawer run。不同随机种子之间结果差异很大。
 | [docs/workflow.md](docs/workflow.md) | reset bank 采集、训练与评估流程 |
 | [docs/experiments.md](docs/experiments.md) | SuperMimic 与 PPO 对比及消融实验报告 |
 
-## 引用
+## 引用本项目
+
+如果本仓库对你的工作有帮助，请按如下格式引用：
+
+```bibtex
+@misc{zhou2026supermimicmanipulation,
+  author = {Zhou, Zhiqiang},
+  title = {{SuperMimic for Robot Manipulation}},
+  year = {2026},
+  url = {https://github.com/emoPointer/supermimic_manipulation},
+}
+```
+
+同时请引用下方[参考文献](#参考文献)中的 SuperMimic 与 OmniReset 两篇论文。
+
+## 参考文献
 
 本项目是独立的迁移实现，与两篇论文的作者无关，也不复现论文中的实验。BibTeX 见
 [README.md](README.md#references)。
