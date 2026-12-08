@@ -373,6 +373,21 @@ src/clab/
 └── cli/                    # the clab command
 ```
 
+## Citation
+
+If you use this repository in your work, please cite it as:
+
+```bibtex
+@misc{zhou2026supermimicmanipulation,
+  author = {Zhou, Zhiqiang},
+  title = {{SuperMimic for Robot Manipulation}},
+  year = {2026},
+  url = {https://github.com/emoPointer/supermimic_manipulation},
+}
+```
+
+Please also cite the SuperMimic and OmniReset papers listed under [References](#references).
+
 ## References
 
 This is an independent adaptation; it is not affiliated with the authors of either paper and
