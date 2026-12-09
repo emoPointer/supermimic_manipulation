@@ -20,7 +20,8 @@ import torch
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.utils.os import dump_yaml
 
-from clab.contracts import action_contract
+from clab.rl.adapter import KukaAdapter
+from clab.rl.env_cfg import make_train_env_cfg
 from clab.simulation import configure_cuda_graph
 
 from .agent import SuperMimicAgent
@@ -48,6 +49,10 @@ def smoke_profile(algorithm: SuperMimicConfig, run: RunConfig):
         iterations=3,
         buffer_steps=64,
         warmup_steps=16,
+        updates_per_sim_step=0.4,
+        world_model_schedule="batches",
+        diagnostic_interval=1,
+        validation_fraction=0.0,
         world_model_batches=1,
         world_model_only_iterations=1,
         save_interval=3,
@@ -58,39 +63,23 @@ def smoke_profile(algorithm: SuperMimicConfig, run: RunConfig):
     return algorithm, run
 
 
-def bank_control_matches(metadata: dict, cfg) -> bool:
-    """Compare the bank's controller and timing provenance with the current config."""
-
-    def normalize(value):
-        return json.loads(json.dumps(value))
-
-    provenance = metadata["provenance"]
-    expected = [normalize(action_contract(asdict(action))) for action in cfg.actions.values()]
-    return (
-        normalize(action_contract(provenance.get("controller", {}))) in expected
-        and provenance.get("physics_dt") == cfg.sim.mujoco.timestep
-        and provenance.get("decimation") == cfg.decimation
-    )
-
-
 def train(
-    task,
+    task: str,
     *,
     reset_bank: Path,
     output: Path,
     algorithm: SuperMimicConfig | None = None,
     run: RunConfig | None = None,
-    num_envs: int = 4096,
+    num_envs: int = 1024,
     device: str = "cuda:0",
     seed: int = 0,
     nconmax: int | None = None,
     njmax: int | None = None,
     resume: Path | None = None,
     logger: str = "tensorboard",
-    cuda_graph_mode: str = "auto",
+    cuda_graph_mode: str = "substeps",
     smoke: bool = False,
     adapter_options: dict | None = None,
-    full_task_resets: bool = False,
 ) -> dict:
     """Train until the iteration budget or SIGINT/SIGTERM; returns the completion report.
 
@@ -99,32 +88,18 @@ def train(
     checkpoint and runs one more update.
     """
     algorithm = algorithm or SuperMimicConfig()
-    run = run or RunConfig()
+    run = run or RunConfig(updates_per_sim_step=num_envs / 10_240)
     adapter_options = dict(adapter_options or {})
     if num_envs < 1 or any(value is not None and value < 1 for value in (nconmax, njmax)):
         raise ValueError("Environment count and physics capacities must be positive")
     if not device.startswith("cuda") or not torch.cuda.is_available():
         raise ValueError("SuperMimic training requires an available CUDA device")
     bank = Path(reset_bank).resolve(strict=True)
-    cfg = task.make_env_cfg(reset_bank=bank)
-    cfg.scene.num_envs = num_envs
-    cfg.seed = seed
+    cfg = make_train_env_cfg(task, num_envs, bank, play=False, seed=seed)
     if nconmax is not None:
         cfg.sim.nconmax = nconmax
     if njmax is not None:
         cfg.sim.njmax = njmax
-    if full_task_resets:
-        # Ablation of the reset categories: every episode starts from category 0.
-        params = cfg.events["reset_from_bank"].params
-        if "reaching_only" not in params:
-            raise ValueError(f"{task.name} reset event has no full-task-only mode")
-        params["reaching_only"] = True
-    dataset = task.bank_metadata(torch.load(bank, map_location="cpu", weights_only=True))
-    if not bank_control_matches(dataset, cfg):
-        raise ValueError(
-            "Reset bank controller/timing provenance differs from the current task; "
-            "collect a bank with the current controller first"
-        )
     run.validate(algorithm)
     if smoke and (run.iterations > 20 or num_envs > 64):
         raise ValueError("Smoke runs are bounded to at most 20 iterations and 64 environments")
@@ -136,8 +111,9 @@ def train(
     torch.backends.cudnn.allow_tf32 = algorithm.tf32
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
-    task.configure_supermimic(cfg)
-    dump_yaml(output / "params/env.yaml", asdict(cfg))
+    env_settings = asdict(cfg)
+    env_settings["actions"]["arm"]["dtype"] = str(cfg.actions["arm"].dtype)
+    dump_yaml(output / "params/env.yaml", env_settings)
     dump_yaml(output / "params/agent.yaml", asdict(algorithm))
     random.seed(seed)
     np.random.seed(seed)
@@ -145,14 +121,12 @@ def train(
     metadata = {
         "algorithm": "supermimic",
         "actor_input_normalization": ACTOR_INPUT_NORMALIZATION,
-        "task": task.name,
+        "task": task,
         "seed": seed,
         "smoke": smoke,
         "reset_bank": str(bank),
-        "dataset": dataset,
         "run": asdict(run),
         "imagination_overrides": adapter_options,
-        "full_task_resets": full_task_resets,
         # The last worlds are held out of world-model fitting; they still seed imagination.
         "world_model_validation_envs": round(run.validation_fraction * num_envs),
         "agent": asdict(algorithm),
@@ -163,7 +137,7 @@ def train(
         "precision": {
             "parameters_normalizers_state_reward": "float32",
             "mlp_autocast": algorithm.amp,
-            "controller_ik": "float64",
+            "controller_ik": "float32",
             "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32,
             "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
         },
@@ -178,12 +152,11 @@ def train(
         "torch_compile_policy_update": run.compile_policy_update,
         "logger": logger,
         "cuda_graph_mode": cuda_graph_mode,
-        "timeout_bootstrap": False,
+        "timeout_bootstrap": True,
         "resume_is_exact": False,
         "resume_checkpoint": str(Path(resume).resolve()) if resume else None,
         "evaluation": "separate complete-episode workflow (clab eval policy)",
         "limitations": [
-            "Bank controller match is not a physical hold/capacity certificate",
             "World model is a reduced stochastic surrogate, not an exact MuJoCo state",
             "Imagination reward/success is analytic from endpoint states, not a learned reward head",
             "Endpoint imagination reward/success is approximate and need not match native contacts",
@@ -202,7 +175,7 @@ def train(
     handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         env = ManagerBasedRlEnv(cfg, device=device)
-        adapter = task.make_supermimic_adapter(env, **adapter_options)
+        adapter = KukaAdapter(env, **adapter_options)
         mdp_contract = adapter.mdp.contract()
         metadata["reward_mode"] = mdp_contract["reward_mode"]
         metadata["reward_matches_native"] = adapter.mdp.reward_matches_native
@@ -217,7 +190,7 @@ def train(
             config=algorithm,
             run_config=run,
             output=output,
-            task=task.name,
+            task=task,
             logger=logger,
         )
         if resume:
@@ -241,6 +214,7 @@ def train(
             "pinned_replay_steps": runner.buffer.pinned_size,
             "world_model_updates": runner.agent.world_model_updates,
             "wall_seconds": perf_counter() - started,
+            "last_iteration_phase_seconds": runner.phase_seconds,
             "torch_peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
             "limitation": "No convergence, held-out evaluation, contact-hold or full-capacity claim",
         }

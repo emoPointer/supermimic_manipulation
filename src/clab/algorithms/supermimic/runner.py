@@ -16,8 +16,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from clab.contracts import checkpoint_environment, validate_environment_contract
-from clab.logging.episode_metrics import aggregate_success_rates
+from clab.cuda_graphs import trim_idle_graph_memory
 from clab.logging.metrics import MetricsLogger
 from clab.simulation import CONTACT_MATCH_OVERFLOW
 
@@ -70,6 +69,7 @@ class RunConfig:
     # versus native reward and success predicates) run every diagnostic_interval
     # vector steps. They only feed logs and each costs host-device synchronizations.
     diagnostic_interval: int = 10
+    trim_phase_memory: bool = False
 
     def validate(self, algorithm: SuperMimicConfig) -> None:
         for name in ("compile_world_model", "compile_policy_update", "pin_replay"):
@@ -161,16 +161,38 @@ def finite_tensors(value) -> bool:
     return True
 
 
+class _IterationTimer:
+    """Synchronized wall time for the phases of a single measured CUDA iteration."""
+
+    def __init__(self, device, seconds):
+        self.device, self.seconds = device, seconds
+        self.start = self._now()
+
+    def _now(self):
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        return time.perf_counter()
+
+    def finish(self, phase):
+        end = self._now()
+        self.seconds[phase] = end - self.start
+        self.start = end
+
+    def actor_finished(self, *_):
+        self.finish("actor")
+
+
 class SuperMimicRunner:
     def __init__(self, *, env, adapter, config, run_config, output, task, logger="tensorboard"):
         run_config.validate(config)
-        if not env.cfg.auto_reset or not env.cfg.is_finite_horizon:
-            raise ValueError("SuperMimic currently requires native autoreset and finite horizon")
+        if not env.cfg.auto_reset:
+            raise ValueError("SuperMimic collection requires native autoreset")
         self.env, self.adapter, self.mdp = env, adapter, adapter.mdp
         self.reward_matches_native = getattr(self.mdp, "reward_matches_native", True)
         if type(self.reward_matches_native) is not bool:
             raise ValueError("MDP reward_matches_native must be an explicit boolean")
         self.config, self.run_config = config, run_config
+        self.training_worlds = env.num_envs - round(run_config.validation_fraction * env.num_envs)
         self.output, self.task = Path(output), task
         self.device = torch.device(env.device)
         self.agent = SuperMimicAgent(self.mdp, config, self.device)
@@ -192,6 +214,7 @@ class SuperMimicRunner:
         self.iteration = self.sim_steps = self.real_transitions = 0
         self.collection_fraction = 0.0
         self.episode_records: list[dict] = []
+        self.phase_seconds: dict[str, float] = {}
         self.max_reward_error = 0.0
         self.reward_comparison_count = 0
         self.surrogate_native_reward_abs_sum = 0.0
@@ -207,7 +230,7 @@ class SuperMimicRunner:
         self.physics_overflow_world_steps = 0
 
     def _record_reward_comparison(self, model_reward, model_done, native_reward, native_done):
-        expected_shape = (self.env.num_envs,)
+        expected_shape = native_reward.shape
         for name, value in (("reward", model_reward), ("done", model_done)):
             if not isinstance(value, torch.Tensor) or value.shape != expected_shape:
                 raise RuntimeError(f"Model {name} must be a tensor of shape {expected_shape}")
@@ -249,6 +272,8 @@ class SuperMimicRunner:
         if hasattr(self.adapter, "candidate_comparison"):
             for key, value in self.candidate_counts.items():
                 metrics[f"candidate_{key}_rate"] = value / count if count else 0.0
+            disagreements = self.candidate_counts["surrogate_only"] + self.candidate_counts["native_only"]
+            metrics["candidate_agreement_rate"] = (count - disagreements) / count if count else 0.0
         if self.reward_matches_native:
             metrics["native_reward_max_error"] = self.max_reward_error
         return metrics
@@ -298,9 +323,21 @@ class SuperMimicRunner:
             # Overflow flags persist until a world resets. A few worlds with a
             # physics overflow are excluded from world-model fitting until they
             # reset; many at once means the task's nconmax/njmax are too small.
-            overflow = self.env.sim.data.overflow
+            overflow = self.adapter.step_overflow
             physics = torch.bitwise_and(overflow, ~CONTACT_MATCH_OVERFLOW) != 0
-            if bool((overflow != 0).any()):
+            # The controller can produce a finite emergency command after detecting
+            # a nonfinite IK velocity. Its latched termination still invalidates the row.
+            finite = (
+                torch.isfinite(post).all(-1)
+                & torch.isfinite(reward)
+                & ~self.env.termination_manager.get_term("nonfinite")
+            )
+            valid = finite & ~physics
+            training_rows = slice(0, self.training_worlds)
+            comparison_rows = slice(None)
+            training_count = self.training_worlds
+            comparison_count = self.env.num_envs
+            if bool(((overflow != 0) | ~finite).any()):
                 overflowed = int(physics.sum())
                 if overflowed > max(1, self.env.num_envs // 100):
                     codes = sorted(set(overflow[physics].tolist()))
@@ -310,12 +347,15 @@ class SuperMimicRunner:
                     )
                 self.physics_overflow_world_steps += overflowed
                 self.contact_match_overflow_world_steps += int(((overflow != 0) & ~physics).sum())
+                if not bool(valid.all()):
+                    comparison_rows = valid.nonzero().flatten()
+                    comparison_count = len(comparison_rows)
+                    training_count = int(valid[:self.training_worlds].sum())
+                    training_rows = comparison_rows[:training_count]
             # A world whose physics diverged was terminated and reset by the task.
             # Its POST row, like an overflowed world's, is not a trustworthy
             # transition: replace it by the finite PRE state with zero reward and
             # mark it invalid for world-model windows.
-            finite = torch.isfinite(post).all(-1) & torch.isfinite(reward)
-            valid = finite & ~physics
             post = torch.where(valid[:, None], post, state)
             reward = torch.where(valid, reward, 0.0)
             self.diverged_transitions += (~finite).sum()
@@ -335,7 +375,7 @@ class SuperMimicRunner:
             # Compare task-owned analytic reward equations on actual simulator
             # POST states before reset. An explicitly declared imagination
             # surrogate may differ; native replay rewards and terminals stay intact.
-            if diagnose:
+            if diagnose and comparison_count:
                 reconstructed_reward, reconstructed_done = self.mdp.reward(
                     state,
                     action,
@@ -343,10 +383,12 @@ class SuperMimicRunner:
                     context,
                 )
                 self._record_reward_comparison(
-                    reconstructed_reward, reconstructed_done, reward, terminated | truncated
+                    reconstructed_reward[comparison_rows], reconstructed_done[comparison_rows],
+                    reward[comparison_rows], terminated[comparison_rows],
                 )
-            if diagnose and hasattr(self.adapter, "candidate_comparison"):
+            if diagnose and comparison_count and hasattr(self.adapter, "candidate_comparison"):
                 surrogate, native = self.adapter.candidate_comparison(post, context)
+                surrogate, native = surrogate[comparison_rows], native[comparison_rows]
                 for key, value in (
                     ("surrogate", surrogate),
                     ("native", native),
@@ -355,7 +397,10 @@ class SuperMimicRunner:
                 ):
                     self.candidate_counts[key] += int(value.sum().item())
             self.buffer.add(transition)
-            self.agent.observe_transition(transition)
+            if training_count:
+                self.agent.observe_transition({
+                    key: transition[key][training_rows] for key in ("s", "s1", "a", "context", "obs")
+                })
             self.agent.observe_actor_observation(observations["actor"])
             if "log" in extras:
                 self.episode_records.append(
@@ -430,15 +475,49 @@ class SuperMimicRunner:
         self.episode_group_counts = None
         return result
 
+    def _category_metrics(self):
+        """Weight safety incidence and mean episode return by completed episodes."""
+        fields = ("episodes", "successes", "would_stops", "guard_stops", "contact_stops",
+                  "infeasible_stops", "return_sum")
+        groups = {}
+        for record in self.episode_records:
+            for key in record:
+                if key.startswith("Episode_Metrics/type_") and key.endswith("_episodes"):
+                    prefix = key.removesuffix("_episodes")
+                    row = torch.stack([record[f"{prefix}_{field}"] for field in fields])
+                    groups[prefix] = groups.get(prefix, 0) + row
+        if not groups:
+            return {}
+        groups["Episode_Metrics"] = sum(groups.values())
+        rates = ("success_rate", "would_stop_rate", "would_stop_guard_rate", "would_stop_contact_rate",
+                 "would_stop_infeasible_rate", "mean_return")
+        result = {}
+        # Count categories on the device at reset. Read their totals only at log time.
+        for prefix, row in zip(groups, torch.stack(list(groups.values())).tolist(), strict=True):
+            count, *totals = row
+            if count:
+                root = prefix + ("/" if prefix == "Episode_Metrics" else "_")
+                result[root + "episodes"] = int(count)
+                for metric, total in zip(rates, totals, strict=True):
+                    result[root + metric] = total / count
+                    if prefix == "Episode_Metrics" and metric.startswith("would_stop"):
+                        result["Train/" + metric] = total / count
+        return result
+
     def save(self) -> Path:
         path = self.output / f"model_{self.iteration:06d}.pt"
         if path.exists():
             raise FileExistsError(path)
         numpy_state = np.random.get_state()
+        reset = self.env.cfg.events["reset_from_bank"].params
+        bank = reset["bank_path"]
         checkpoint = {
             "algorithm": "supermimic",
             "actor_input_normalization": ACTOR_INPUT_NORMALIZATION,
             "task": self.task,
+            "num_envs": self.env.num_envs,
+            "seed": reset["seed"],
+            "reset_bank": str(Path(bank).resolve()) if bank is not None else None,
             "config": asdict(self.config),
             "run_config": asdict(self.run_config),
             "mdp_contract": self.mdp.contract(),
@@ -467,8 +546,6 @@ class SuperMimicRunner:
         return path
 
     def load(self, path: Path) -> None:
-        saved_environment, _ = checkpoint_environment(path)
-        validate_environment_contract(saved_environment, self.env.cfg, for_resume=True)
         checkpoint = torch.load(path, map_location=self.device, weights_only=True)
         if checkpoint.get("algorithm") != "supermimic" or checkpoint.get("task") != self.task:
             raise ValueError("Checkpoint algorithm/task mismatch")
@@ -546,7 +623,7 @@ class SuperMimicRunner:
                 "pin_replay cannot be resumed after its pin iteration; replay is not checkpointed"
             )
         worlds = self.buffer.num_envs
-        held_out = round(cfg.validation_fraction * worlds)
+        held_out = worlds - self.training_worlds
         if cfg.validation_fraction > 0 and not 0 < held_out < worlds:
             raise ValueError("validation_fraction must hold out at least one world and keep one")
         if round(cfg.exploration_fraction * worlds) + held_out >= worlds:
@@ -571,7 +648,16 @@ class SuperMimicRunner:
             self.collection_fraction += 1.0 / cfg.updates_per_sim_step
             collect_steps = int(self.collection_fraction)
             self.collection_fraction -= collect_steps
+            # Measure the final iteration at synchronized phase boundaries on the shared GPU.
+            timer = _IterationTimer(self.device, self.phase_seconds) if iteration + 1 == end else None
+            if cfg.trim_phase_memory:
+                # Learning has finished using the allocator's cached activation blocks.
+                torch.cuda.empty_cache()
             self.collect(collect_steps)
+            if cfg.trim_phase_memory:
+                trim_idle_graph_memory(self.device)
+            if timer:
+                timer.finish("collection")
             new_transitions = collect_steps * (worlds - held_out)
             if cfg.world_model_schedule == "epochs":
                 self.world_model_fraction += (
@@ -597,9 +683,25 @@ class SuperMimicRunner:
                         metrics[name] = metrics.get(name, 0.0) + value / wm_updates
             if wm_updates:
                 self.agent.check_world_model_updates()
+            if timer:
+                timer.finish("world_model")
             policy_phase = iteration - cfg.world_model_only_iterations
             if policy_phase >= 0 and policy_phase % cfg.policy_update_interval == 0:
-                for key, value in self.agent.update_policy(self.buffer).items():
+                if timer:
+                    # In the hybrid optimizer AdamW steps last, after Muon. This boundary
+                    # includes imagination, backpropagation and both actor optimizer steps.
+                    opt = self.agent.policy_optimizer
+                    hook = getattr(opt, "adamw", opt).register_step_post_hook(
+                        timer.actor_finished
+                    )
+                try:
+                    policy_metrics = self.agent.update_policy(self.buffer)
+                finally:
+                    if timer:
+                        hook.remove()
+                if timer:
+                    timer.finish("critic")
+                for key, value in policy_metrics.items():
                     prefix = "Policy/"
                     if key.startswith("critic_"):
                         prefix = "Critic/"
@@ -633,7 +735,7 @@ class SuperMimicRunner:
                 if self.buffer.pinned is not None:
                     metrics["Train/pinned_replay_steps"] = self.buffer.pinned_size
                     metrics["Train/streaming_replay_steps"] = self.buffer.size
-                metrics.update(aggregate_success_rates(self.episode_records))
+                metrics.update(self._category_metrics())
                 self.episode_records.clear()
                 metrics.update(
                     {
@@ -656,7 +758,11 @@ class SuperMimicRunner:
                         ),
                     }
                 )
+                if timer:
+                    metrics.update({f"Timing/{k}_seconds": v for k, v in self.phase_seconds.items()})
                 self.logger.log(metrics, step=self.iteration)
+                if timer:
+                    timer.finish("diagnostics_and_logging")
                 print(f"SuperMimic iteration={self.iteration} metrics={metrics}", flush=True)
             stopped = stop_requested()
             if self.iteration % cfg.save_interval == 0 or self.iteration == end or stopped:

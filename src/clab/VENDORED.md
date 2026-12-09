@@ -36,13 +36,6 @@ Paths below are relative to `src/clab/` in both repositories.
 
 ## Pending (WP2)
 
-The retained algorithms still contain two imports from the deleted ARX registry.
-
-| Caller | Unresolved import | Use |
-| --- | --- | --- |
-| `algorithms/ppo/runner.py`, `ClabPpoRunner.__init__` | `from clab.tasks.registry import load_task` | Constructs the imagined-reward adapter. |
-| `algorithms/ppo/train.py`, `train` | `from clab.tasks.registry import register_mjlab_tasks` | Registers the old training tasks with mjlab. |
-
-Training also relies on the old task object's adapter and environment factory methods.
-WP2 will connect those callers to the KUKA RL layer. To inspect the original ARX
-implementation, use `git show main:<path>`.
+WP1 connects the retained SuperMimic runner to the KUKA adapter. Removing the ARX
+PPO runner and trainer resolves both imports of the deleted task registry.
+The ARX implementations remain available with `git show main:<path>`.

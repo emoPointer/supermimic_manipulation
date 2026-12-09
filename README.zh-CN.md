@@ -11,6 +11,28 @@ uv run clab tasks
 uv run clab expert box_in_bin --seeds 0 3 --num-envs 4
 ```
 
+使用训练和留出重置库，运行装箱策略的训练与评估。
+
+```bash
+uv run clab resets collect --task box_in_bin --per-category 4000 --out banks/box_in_bin/train.pt
+uv run clab resets collect --task box_in_bin --per-category 256 --seed-start 1000000 \
+  --out banks/box_in_bin/held_out.pt
+uv run clab train supermimic --task box_in_bin --smoke --output runs/box-smoke
+uv run clab eval policy --task box_in_bin --checkpoint runs/box-smoke/model_000003.pt \
+  --bank banks/box_in_bin/held_out.pt --episodes-per-category 2 --clab-seeds 1
+```
+
+E1 的两个分支从同一个世界模型检查点出发，分别保留和关闭采集噪声。
+恢复训练时，`--iterations` 指额外迭代次数。每个分支恢复网络、归一化统计量和优化器状态，再重新采集回放数据。
+
+```bash
+uv run clab train supermimic --task box_in_bin --iterations 1000 --output runs/e1-model
+uv run clab train supermimic --resume runs/e1-model/model_001000.pt --iterations 9000 \
+  --action-noise-after-model-phase 0.1 --output runs/e1-a
+uv run clab train supermimic --resume runs/e1-model/model_001000.pt --iterations 9000 \
+  --action-noise-after-model-phase 0 --output runs/e1-b
+```
+
 训练和适配器的开发安排见 [KUKA 移植计划](docs/kuka_port.md)。下文的 ARX5 实验结果和命令对应
 [main 分支](https://github.com/emoPointer/supermimic_manipulation/tree/main)。
 

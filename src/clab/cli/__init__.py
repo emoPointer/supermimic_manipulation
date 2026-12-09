@@ -1,4 +1,4 @@
-"""List the KUKA tasks and measure the scripted expert in the simulated cell.
+"""Run KUKA experts, collect reset banks, train SuperMimic and evaluate saved actors.
 
     clab tasks
     clab expert box_in_bin --seeds 0 63 --num-envs 16
@@ -54,7 +54,7 @@ def _report_batch(task, env, clearance, seeds):
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Parse the command line and print the task list or per-seed expert results."""
+    """Dispatch a command in the simulated KUKA cell."""
     parser = argparse.ArgumentParser(prog="clab")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("tasks", help="list tasks by tier, horizon and instruction")
@@ -64,7 +64,21 @@ def main(argv: list[str] | None = None) -> None:
                      help="inclusive episode-seed interval (default: seed 0)")
     run.add_argument("--num-envs", type=int, default=16, help="maximum parallel worlds")
     run.add_argument("--device", default="cuda:0")
+    from clab.cli import evaluate, resets, train
+
+    for group, command, module in (
+        ("train", "supermimic", train),
+        ("eval", "policy", evaluate),
+        ("resets", "collect", resets),
+    ):
+        sub = commands.add_parser(group).add_subparsers(required=True)
+        action = sub.add_parser(command)
+        module.add_arguments(action)
+        action.set_defaults(handler=module.run)
     args = parser.parse_args(argv)
+    if hasattr(args, "handler"):
+        args.handler(args)
+        return
     if args.command == "tasks":
         for tier, names in TIERS.items():
             print(f"{tier}:")

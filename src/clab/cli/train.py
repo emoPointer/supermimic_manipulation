@@ -1,0 +1,104 @@
+"""Train a KUKA SuperMimic actor from a reset bank and write checkpoints under runs/.
+
+    clab train supermimic --task box_in_bin --reset-bank banks/box_in_bin/train.pt
+
+Collection budgets count 20 Hz policy steps. The normal profile collects 10,240
+real transitions per iteration, distributed across the requested parallel worlds.
+Resume restores the saved algorithm, run settings, seed and reset bank. Use
+`--seed` or `--reset-bank` to override them, or to supply a custom setting for
+a checkpoint saved before these fields were recorded. For example,
+`clab train supermimic --resume model.pt --iterations 20 --action-noise-after-model-phase 0`
+refills replay and trains for 20 additional iterations.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+
+def add_arguments(parser):
+    parser.add_argument("--task", help="training task (defaults to the saved task on resume)")
+    parser.add_argument("--reset-bank", type=Path, help="training bank (defaults to the saved bank on resume)")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--num-envs", type=int,
+                        help="parallel worlds (set explicitly for older checkpoints with a custom count)")
+    parser.add_argument("--seed", type=int, help="experiment seed (default: saved seed on resume, otherwise 0)")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--cuda-graph-mode", choices=("auto", "plain", "substeps"), default="substeps")
+    parser.add_argument("--smoke", action="store_true", help="train, save, reload and update a tiny model")
+    parser.add_argument("--iterations", type=int, help="number of iterations, additional on resume")
+    parser.add_argument("--log-interval", type=int)
+    parser.add_argument("--buffer-steps", type=int, help="time rows retained for each world")
+    parser.add_argument("--policy-batch-size", type=int, help="imagined trajectories per actor update")
+    parser.add_argument("--world-model-only-iterations", type=int)
+    parser.add_argument("--trim-phase-memory", action="store_true",
+                        help="release idle simulator and learning workspaces between phases")
+    parser.add_argument("--no-compile", action="store_true", help="run model and policy updates eagerly")
+    parser.add_argument("--resume", type=Path, help="restore a checkpoint and refill replay")
+    parser.add_argument("--optimizer", choices=("muon", "adam"), help="learning optimizer (default: muon)")
+    parser.add_argument("--action-noise", type=float, help="collection noise standard deviation (default: 0.1)")
+    parser.add_argument("--action-noise-after-model-phase", type=float,
+                        help="collection noise after world-model warmup (default: inherit --action-noise)")
+
+
+def run(args):
+    from dataclasses import replace
+
+    from clab.algorithms.supermimic.config import SuperMimicConfig
+    from clab.algorithms.supermimic.runner import RunConfig
+    from clab.algorithms.supermimic.train import smoke_profile, train
+
+    worlds = args.num_envs if args.num_envs is not None else (32 if args.smoke else 1024)
+    task = args.task
+    seed = args.seed
+    bank = args.reset_bank
+    if args.resume:
+        import torch
+
+        saved = torch.load(args.resume, map_location="cpu", weights_only=True, mmap=True)
+        algorithm = SuperMimicConfig(**saved["config"])
+        run_cfg = RunConfig(**saved["run_config"])
+        task = task or saved["task"]
+        if args.num_envs is None:
+            worlds = saved.get("num_envs", worlds)
+        if seed is None:
+            seed = saved.get("seed")
+        if bank is None and saved.get("reset_bank") is not None:
+            bank = Path(saved["reset_bank"])
+        del saved
+    else:
+        if task is None:
+            raise SystemExit("--task is required for a new training run")
+        algorithm = SuperMimicConfig()
+        run_cfg = RunConfig(updates_per_sim_step=worlds / 10_240)
+        if args.smoke:
+            algorithm, run_cfg = smoke_profile(algorithm, run_cfg)
+    if args.policy_batch_size is not None:
+        algorithm = replace(algorithm, policy_batch_size=args.policy_batch_size)
+    if args.optimizer is not None:
+        algorithm = replace(algorithm, optimizer=args.optimizer)
+    overrides = {
+        key: getattr(args, key)
+        for key in ("iterations", "log_interval", "buffer_steps", "world_model_only_iterations",
+                    "action_noise", "action_noise_after_model_phase")
+        if getattr(args, key) is not None
+    }
+    if args.trim_phase_memory:
+        overrides["trim_phase_memory"] = True
+    if args.no_compile:
+        overrides.update(compile_world_model=False, compile_policy_update=False)
+    output = args.output or Path("runs") / f"{task}-{datetime.now():%Y%m%d-%H%M%S-%f}"
+    return train(
+        task,
+        reset_bank=bank or Path("banks") / task / "train.pt",
+        output=output,
+        algorithm=algorithm,
+        run=replace(run_cfg, **overrides),
+        num_envs=worlds,
+        seed=0 if seed is None else seed,
+        device=args.device,
+        resume=args.resume,
+        cuda_graph_mode=args.cuda_graph_mode,
+        smoke=args.smoke,
+    )

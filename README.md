@@ -11,6 +11,29 @@ uv run clab tasks
 uv run clab expert box_in_bin --seeds 0 3 --num-envs 4
 ```
 
+Train and evaluate the box policy with the corresponding expert reset banks.
+
+```bash
+uv run clab resets collect --task box_in_bin --per-category 4000 --out banks/box_in_bin/train.pt
+uv run clab resets collect --task box_in_bin --per-category 256 --seed-start 1000000 \
+  --out banks/box_in_bin/held_out.pt
+uv run clab train supermimic --task box_in_bin --smoke --output runs/box-smoke
+uv run clab eval policy --task box_in_bin --checkpoint runs/box-smoke/model_000003.pt \
+  --bank banks/box_in_bin/held_out.pt --episodes-per-category 2 --clab-seeds 1
+```
+
+For E1, train the world model once and fork both collection-noise settings from
+its checkpoint. `--iterations` counts additional iterations on resume. Each fork
+restores the networks, normalizers and optimizer states and refills its replay.
+
+```bash
+uv run clab train supermimic --task box_in_bin --iterations 1000 --output runs/e1-model
+uv run clab train supermimic --resume runs/e1-model/model_001000.pt --iterations 9000 \
+  --action-noise-after-model-phase 0.1 --output runs/e1-a
+uv run clab train supermimic --resume runs/e1-model/model_001000.pt --iterations 9000 \
+  --action-noise-after-model-phase 0 --output runs/e1-b
+```
+
 The [KUKA port plan](docs/kuka_port.md) tracks training and adapter work. The original
 ARX5 results and commands below describe the [main branch](https://github.com/emoPointer/supermimic_manipulation/tree/main).
 

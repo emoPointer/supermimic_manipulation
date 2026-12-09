@@ -1,4 +1,4 @@
-"""Exercise the KUKA command help and the printed task inventory without a simulator.
+"""Exercise the KUKA command interface and per-episode evaluation reports on CPU.
 
     pytest tests/test_cli.py
 """
@@ -65,3 +65,118 @@ def test_expert_seed_batches_and_success_hold(monkeypatch, capsys):
         f"seed={seed} success={ok} min_tcp_m=0.300000 min_body_floor_m=0.200000 "
         "min_finger_floor_m=0.100000" for seed, ok in [(4, 1), (5, 0), (6, 1)]
     ]
+
+
+def test_smoke_builds_box_training_profile(monkeypatch):
+    from clab.algorithms.supermimic import train as training
+
+    calls = []
+    monkeypatch.setattr(training, "train", lambda task, **settings: calls.append((task, settings)))
+    main(["train", "supermimic", "--task", "box_in_bin", "--smoke"])
+    task, settings = calls.pop()
+    assert task == "box_in_bin" and settings["num_envs"] <= 64
+    assert str(settings["reset_bank"]) == "banks/box_in_bin/train.pt"
+    assert settings["run"].iterations > settings["run"].world_model_only_iterations
+    assert settings["smoke"]
+
+
+@pytest.mark.parametrize(("options", "optimizer", "noise", "after"), [
+    ([], "muon", 0.1, None),
+    (["--optimizer", "muon", "--action-noise", "0.25"], "muon", 0.25, None),
+    (["--optimizer", "adam", "--action-noise", "0.2", "--action-noise-after-model-phase", "0"],
+     "adam", 0.2, 0.0),
+])
+def test_train_optimizer_and_noise_options(monkeypatch, options, optimizer, noise, after):
+    from clab.algorithms.supermimic import train as training
+
+    calls = []
+    monkeypatch.setattr(training, "train", lambda task, **settings: calls.append(settings))
+    main(["train", "supermimic", "--task", "box_in_bin", *options])
+    settings, = calls
+    assert settings["algorithm"].optimizer == optimizer
+    assert settings["run"].action_noise == noise
+    assert settings["run"].action_noise_after_model_phase == after
+
+
+@pytest.mark.parametrize(("metadata", "flags", "expected_bank"), [
+    ({}, [], "banks/box_in_bin/train.pt"),
+    ({"seed": 7, "reset_bank": "first.pt"}, ["--seed", "0", "--reset-bank", "second.pt"], "second.pt"),
+])
+def test_resume_seed_and_bank_defaults_and_overrides(tmp_path, monkeypatch, metadata, flags, expected_bank):
+    import torch
+
+    from clab.algorithms.supermimic import train as training
+
+    checkpoint = tmp_path / "model.pt"
+    torch.save({"task": "box_in_bin", "config": {}, "run_config": {}, **metadata}, checkpoint)
+    calls = []
+    monkeypatch.setattr(training, "train", lambda task, **settings: calls.append(settings))
+    main(["train", "supermimic", "--resume", str(checkpoint), *flags])
+    settings, = calls
+    assert settings["seed"] == 0 and str(settings["reset_bank"]) == expected_bank
+
+
+def test_eval_counts_first_episode_only(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from clab.cli.evaluate import _rollout
+    from clab.env import make
+
+    class Env:
+        device, num_envs, max_episode_length = "cpu", 2, 3
+
+        def __init__(self):
+            self.event_manager = SimpleNamespace(get_term_cfg=lambda _: SimpleNamespace(params={}))
+            self.termination_manager = SimpleNamespace(get_term=lambda name: self.terms[name])
+
+        def step(self, action):
+            self.t += 1
+            # World zero stops immediately. Its next episode succeeds while world one runs.
+            self.terms["impedance_stopped"][:] = torch.tensor([self.t == 1, False])
+            self.terms["success"][:] = torch.tensor([self.t == 2, self.t == 3])
+            self.extras = {"stop_causes": {
+                "guard": self.terms["impedance_stopped"],
+                "contact": torch.zeros(2, dtype=torch.bool),
+                "infeasible": torch.zeros(2, dtype=torch.bool),
+            }}
+            return {}, None, self.terms["success"] | self.terms["impedance_stopped"], False, {}
+
+    def reset(env, seeds):
+        env.t = 0
+        env.obs_buf = {}
+        env.terms = {key: torch.zeros(2, dtype=torch.bool) for key in
+                     ("impedance_stopped", "success", "nonfinite")}
+
+    env = Env()
+    monkeypatch.setattr(make, "reset_episodes", reset)
+    result = _rollout(env, lambda _: None, [(0, 10_000_000), (1, 0)])
+    assert result[0]["guard_stops"] == result[0]["stops"] == 1 and result[0]["successes"] == 0
+    assert result[1]["successes"] == 1 and result[1]["stop_rate"] == 0
+
+
+def test_eval_compound_stop_and_pure_nonfinite():
+    import torch
+    from mjlab.envs import ManagerBasedRlEnv
+
+    from clab.cli.evaluate import _rollout
+    from clab.control.actions import arm_term
+    from clab.rl.env_cfg import make_train_env_cfg
+
+    cfg = make_train_env_cfg("box_in_bin", 2, play=True, forced_category=0, episode_seeds=[0, 1])
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        def actor(obs):
+            arm = arm_term(env)
+            arm.would_stop_guard[0] = arm.would_stop_contact[0] = True
+            arm.controller.posture[:, 0] = float("nan")
+            return torch.zeros(2, 7)
+
+        row = _rollout(env, actor, [(0, 0), (0, 1)])[0]
+        assert row["episodes"] == row["nonfinite"] == 2
+        assert row["stops"] == row["guard_stops"] == row["contact_stops"] == 1
+        assert row["successes"] == row["infeasible_stops"] == 0
+        assert row["stop_rate"] == 0.5
+    finally:
+        env.close()

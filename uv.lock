@@ -1832,8 +1832,8 @@ dependencies = [
     { name = "rsl-rl-lib" },
     { name = "scipy" },
     { name = "tensorboard" },
-    { name = "tensordict" },
     { name = "torch" },
+    { name = "trimesh" },
     { name = "wandb" },
     { name = "warp-lang" },
 ]
@@ -1857,8 +1857,8 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14,<0.16" },
     { name = "scipy", specifier = ">=1.11" },
     { name = "tensorboard" },
-    { name = "tensordict" },
     { name = "torch", specifier = "==2.9.1", index = "https://download.pytorch.org/whl/cu128" },
+    { name = "trimesh" },
     { name = "wandb", specifier = ">=0.23,<1" },
     { name = "warp-lang" },
 ]
