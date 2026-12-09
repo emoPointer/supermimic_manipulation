@@ -1782,3 +1782,96 @@ error was 4.77e-7. Divergences, physics and contact-match overflow counts were
 all zero across 75,776 real transitions. This is a 255-input integration check.
 The full matched historical comparisons use 195 inputs on both sides.
 The merged CPU suite passed 143 tests with 17 GPU tests deselected.
+
+## 2026-12-10 JST — integrated collection and learning performance
+
+The 255-input learner before the collection merge (`5f96b50`) ran five
+iterations at 1,024 worlds, with the first model-only, 95 model updates and
+four full actor updates. The final logging iteration took 1.479 s collecting,
+0.620 s fitting, 0.223 s for imagination/actor, 0.043 s for the critic and
+0.282 s logging. Diagnostics and logging amortized to 0.059 s/iteration.
+Raw observation error was 4.77e-7, peak process memory was 14,960 MiB and
+Dynamo recorded zero steady-state recompilations. Run with
+`clab train supermimic --task box_in_bin --num-envs 1024 --iterations 5
+--world-model-only-iterations 1 --seed 0`. A desktop hardware-codec probe
+opened a 388 MiB context during the first attempt. Its monitor terminated
+that attempt; the repeat had exclusive access. The repeat spent 78.83 s in
+compiler callbacks with partially populated disk caches. See
+`runs/wpp1/6d/joint/completion.json` and `runs/wpp1/matrix-joint-r2-monitor.log`.
+
+The hinge comparison used `61fe296` plus the same 6D encoding as `5f96b50`.
+Both used the same saved weights and 255-value actor histories rebuilt from
+200 × 64 measured PRE/action/POST trajectories per task. The measured
+4,096 × 16 actor phases include forward, full backward, gradient clipping
+and the Muon and AdamW steps. For the collection reference the production
+training env ran 20 policy steps with 1,024 worlds, staggered episode ages
+and live category-0 resets. It recorded 53 knob and 51 door resets.
+The same single-GPU reservation covered each individual measurement.
+
+| Task | Earlier actor (s) | Optimized actor (s) | Optimized critic (s) | Collect 10,240 transitions (s) |
+| --- | ---: | ---: | ---: | ---: |
+| knob_turn | 0.6085 | 0.2864 | 0.0406 | 1.2119 |
+| door_open | CUDA OOM | 0.3378 | 0.0504 | 1.1789 |
+
+The earlier door run attempted to allocate 32 MiB for its full box-projection
+tensor and reached 22,656 MiB process memory. A matched one-step comparison
+at 4,096 rows including backward took 96.02 ms before and 23.78 ms after
+(4.04×). Its policy gradients had cosine similarity 0.9999999995.
+Optimized full-horizon door used 8,250 MiB of allocated Torch memory and
+9,468 MiB at the process peak. Full knob used 6,063 MiB allocated after
+versus 10,184 MiB before. Its cold first actor update took 109.13 s after
+versus 335.10 s before. The optimized full door run reused the one-step
+kernel cache, and its first update took 7.59 s. See
+`runs/wpp1/wp4bench/{phase.sh,inputs.sha256,summary.json}`. Run the full
+policy comparisons with `bash runs/wpp1/wp4bench/phase.sh before` and
+`bash runs/wpp1/wp4bench/phase.sh after` in exclusive slots as described
+in those run artifacts.
+
+Fast-forwarded `kuka` to the validated WP-P2 merge `4dbc7d6`.
+Its real FP32 hinge predicate can reuse the measured link frames while
+the 6D native actor continues to read the MuJoCo TCP site. The CLI and
+Python API resolve their replay sizes through the same transition-budget
+function. `uv sync --extra dev`, `uv run ruff check src tests` and
+`CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 uv run pytest -m 'not gpu' -q`
+completed; the latter reported 143 passed, 17 deselected and 11 warnings.
+
+Before starting any of the new-format 50-iteration loss trials, the coordinator
+added P2 to the final branch. The complete 255-input trial series uses the
+same `4dbc7d6` snapshot for all five runs. No new-format curve from the
+previous snapshot entered the comparison.
+
+The two-width gate ran `.venv/bin/python -P runs/wpp1/combined/measure.py
+1024` and the corresponding `2048` command in separate exclusive slots.
+Both used `clab train supermimic --task box_in_bin --iterations 10
+--world-model-only-iterations 1 --buffer-transitions 1024000 --seed 0`.
+The 10,240-transition iteration budget produced 9,730 training examples
+and 510 held-out examples per iteration at either width. Both performed
+190 world-model updates. The default initial 64 vector steps added 65,536
+or 131,072 real transitions before timed iterations.
+
+| Seconds per iteration | 1,024 worlds | 2,048 worlds |
+| --- | ---: | ---: |
+| Collection, mean iterations 3–9 | 1.3149 | 0.8539 |
+| World model | 0.6160 | 0.6137 |
+| Imagination and actor | 0.2074 | 0.2119 |
+| Critic | 0.0453 | 0.0432 |
+| Wall time, mean iterations 3–9 | 2.1837 | 1.7227 |
+| Diagnostics and logging, amortized over ten iterations | 0.0697 | 0.0454 |
+| Final native logging iteration, total measured phases | 2.4657 | 1.9931 |
+
+Sampled collection diagnostics are already included in the collection row.
+The native final iteration measured log/diagnostic times of 0.2799 and
+0.2783 s. With the shared disk cache, the two runs spent 8.037 and 8.014 s
+inside compiler callbacks and reported zero post-warm-up recompiles. Maximum
+process sizes were 11,692 and 13,460 MiB; minimum free device memory was
+11,073 and 9,305 MiB. Both completed with zero divergent transitions,
+physics overflow and contact-match overflow, and raw actor errors of
+4.172e-7 and 5.364e-7. Use 2,048 worlds for the first box training run.
+The full table, source hash, exact arguments, and measurement scopes are
+in `runs/wpp1/combined/phase-table.md`.
+
+The initial post-merge 32-world banana smoke failed before graph capture
+during its first native physics step (Warp CUDA 700). Box at both widths
+completed. WP-P2 measured up to 168 constraints in the initial unplaced
+banana/plate geometry, above the configured 160. The box-only loss trials
+use the frozen, smoke-tested box path at `4dbc7d6`.

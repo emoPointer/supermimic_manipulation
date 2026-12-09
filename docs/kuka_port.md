@@ -210,9 +210,12 @@ phase 1; a one-step latency option comes in phase 5 (eval100-v2 has it). The con
 
 Measured by WP-B on the exclusive 4090 (FP32 controller, substep graphs): 7,049 / 7,014 / 6,547 world-steps/s at
 1,024 worlds for box_in_bin / banana / door_open (10,466 / 10,375 / 8,750 at 2,048), estimated training footprint
-14.9-15.4 GiB at 1,024 and 22.1-23.1 GiB at 2,048. **`num_envs` = 1,024** until the performance gate fits 2,048
-(contact capacities sized to measured use, replay sized in transitions). One training run at a time on the GPU.
-Collection of 10,240 transitions per iteration as on `main` (10 steps per world at 1,024).
+14.9-15.4 GiB at 1,024 and 22.1-23.1 GiB at 2,048 before the capacity and replay changes.
+**Use `--num-envs 2048` for the first box_in_bin training run and both E1 forks.**
+The combined gate measured 1.723 s per ordinary joint iteration at 2,048 worlds and 2.184 s at
+1,024. Process peaks were 13,460 and 11,692 MiB respectively. Both collected 10,240 transitions
+per iteration (5 or 10 vector steps), with a 1,024,000-transition replay, 2,048-window model batches
+and 4,096 imagined starts. Run one training process at a time on the GPU.
 Policy-step profile at 1,024 worlds (box_in_bin, 150 ms): physics 66 ms, auto-reset 27 ms (door 48 ms), GPU idle
 gaps 32 ms, SVD 4.6 ms, the CPU cabinet-damping loop < 1 %. The native SVD stays.
 
