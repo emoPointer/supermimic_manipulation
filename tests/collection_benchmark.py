@@ -52,14 +52,7 @@ def make_cfg(args, task):
     if not bound:
         native = _relative_env_cfg(task, args.worlds)
         cfg.scene = native.scene
-        # The same harness also runs against f6cfa51, before measured training sizes.
-        cfg.sim = (
-            env_cfg.collection_sim_cfg(task)
-            if hasattr(env_cfg, "collection_sim_cfg")
-            else native.sim
-        )
-        if hasattr(env_cfg, "collection_startup_scene"):
-            cfg.scene = env_cfg.collection_startup_scene(task, cfg.scene)
+        cfg.sim = native.sim
         cfg.episode_length_s = task.horizon_s
         cfg.events["reset_from_bank"].params["task"] = task
         cfg.terminations["success"].params["predicate"] = task.success

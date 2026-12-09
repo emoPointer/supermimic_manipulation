@@ -1547,8 +1547,9 @@ allocator trimming under GPU contention. The measurements below use the same
 `runs/gpu_exclusive.lock`, waited for an empty compute-process list, sampled
 process and device memory every 0.5 s, and released the lock after its block.
 The monitor discarded the original box capacity probe (foreign PID 3410831)
-and two 1,024-world training attempts (3432531 and 3465291). It terminated
-only its own measurement process.
+and two 1,024-world training attempts (3432531 and 3465291). A corrected banana control was
+also discarded when WP-C PID 4062606 appeared during startup. The monitor terminated its own
+worker and repeated the corrected 1,024-world control in full.
 
 ### Collection changes
 
@@ -1600,9 +1601,9 @@ sampled all 50 physics ticks of every policy step. The scripted expert started
 from native layouts with `vary(1.0)` and Gaussian noise with standard deviation
 0.1 in raw relative-action coordinates. The second rollout used uniform random
 relative actions from all five reset categories. The expert finished in 32/32
-worlds for box, banana and shelf, and 30/32 for knob. The two failed knob
-expert worlds are included in its measured peaks. The rollouts had zero physics and sensor overflow flags after
-initialization. Shelf emitted contact-match warnings during graph warmup at its
+worlds for box, banana, shelf and door, and 30/32 for knob. The knob peaks include the two
+failed expert worlds. The rollouts recorded zero physics and sensor overflows
+after initialization. Shelf emitted contact-match warnings during graph warmup at its
 default overlapping poses, before the measured rollout reset.
 
 The original full shelf binding also creates 250 contacts and 764 constraint
@@ -1619,7 +1620,16 @@ also matched, ranging from 0.0212091 to 0.0387895.
 | box_in_bin | 20,000 | 16 / 64 | 17 / 67 | 256 / 1,024 | 48 / 168 |
 | banana | 32,000 | 14 / 57 | 16 / 64 | 256 / 1,024 | 40 / 160 |
 | shelf_place | 20,000 | 43 / 144 | 43 / 144 | 256 / 1,024 | 112 / 360 |
+| door_open | 20,000 | 16 / 65 | 18 / 70 | 256 / 1,024 | 48 / 176 |
 | knob_turn | 19,000 | 8 / 41 | 11 / 48 | 256 / 1,024 | 28 / 120 |
+
+The door training bank arrived during the gate with 4,000 rows in each of its
+four saved categories. The 32-world random rollout included all four plus the
+native layout. Each group had six or seven worlds. With the measured 48/176
+capacity, the merged native 255-input door passed graph initialization, a
+mixed reset and five real steps at 32, 1,024 and 2,048 worlds. Maximum raw
+actor errors were 4.47e-7, 5.96e-7 and 5.96e-7 respectively. Both overflow
+counts stayed zero. The original cold cabinet position fits this allocation.
 
 The training CLI accepts `--buffer-transitions`, rounded down to complete
 parallel-world rows. Its default of 1,024,000 transitions gives 1,000 rows at
@@ -1630,11 +1640,11 @@ and its 16 iterations are unchanged.
 
 ### Native layout distributions
 
-`python tests/layout_distributions.py box_in_bin banana door_open shelf_place knob_turn --device cuda:0 --banks BANK_ROOT --samples 4096 --output runs/p2/final-layouts.json`
+`python tests/layout_distributions.py box_in_bin banana door_open shelf_place knob_turn --device cuda:0 --banks BANK_ROOT --samples 4096 --output runs/p2/all-banks-layouts.json`
 compared 4,096 masked-pool category-zero draws (seed 19) with 4,096 independent
-direct native draws (seed 97) for each task. Maximal two-sample KS distances
+direct native draws (seed 97) for each task, using all five complete banks. Maximal two-sample KS distances
 across x, y, z and yaw were 0.0264 for the box, 0.0266 for its bin, 0.0249 for
-the banana, 0.0198 for its plate, 0.0212 for the door cabinet, 0.0178 for the
+the banana, 0.0198 for its plate, 0.0171 for the door cabinet, 0.0178 for the
 shelf bowl, 0.0181 for the shelf, and 0.0232 for the knob. The maximum over all
 32 comparisons was below the approximate Bonferroni-adjusted 5% two-sample
 cutoff of 0.0418. All height distributions matched exactly. Each pair of lines
@@ -1664,13 +1674,18 @@ frame error 3.65e-7. Both frozen timing snapshots applied the same patch, with
 SHA-256 `f611d27622196d347449ca231122a515ca340a8041cc667780aa43d7f737b49f`
 for the resulting box observer. The raw actor-coordinate limit stayed at 1e-5.
 
-Each box process used the following arguments in its respective source snapshot.
+The full banana, door and knob bindings come from `61fe296`. Their two pinned
+snapshots use the identical native observer module (`rl/measurements.py`,
+SHA-256 `6bbaefc2a2e0761e95d071bf1f6ddd76ba7f09b7764637604e2f6384442a0595`).
+All historical comparisons used 39 coordinates per actor frame and five frames.
+The completed `box_in_bin` and `banana` processes used these arguments in
+their respective snapshots.
 The baseline used its default 1,000 replay rows, and WP-P2 used the new default
 of 1,024,000 transitions. Seed, bank, physics, learning settings, diagnostics
 and phase-memory trimming were identical.
 
 ```bash
-clab train supermimic --task box_in_bin --reset-bank "$BANK_ROOT/box_in_bin/train.pt" \
+clab train supermimic --task "$TASK" --reset-bank "$BANK_ROOT/$TASK/train.pt" \
   --num-envs "$WORLDS" --iterations 10 --world-model-only-iterations 1 \
   --cuda-graph-mode substeps --seed 0 --optimizer muon --action-noise 0.1 \
   --policy-batch-size 2048 --no-compile --trim-phase-memory --log-interval 1 --output "$OUT"
@@ -1682,23 +1697,36 @@ Each width collected 102,400 transitions in ten training iterations after its
 The memory monitor sampled the entire CLI process from launch through its final
 checkpoint. Torch's allocator peak excludes allocations owned by Warp and CUDA.
 
-| Box worlds | Collection version | Final collection (s) | World-steps/s | Peak process (MiB) | Peak device (MiB) | Peak Torch (MiB) | Replay (MiB) |
-|---:|---|---:|---:|---:|---:|---:|---:|
-| 1,024 | Before | 1.832 | 5,590 | 9,396 | 10,691 | 7,838 | 2,140 |
-| 1,024 | After | 1.601 | 6,396 | 9,878 | 11,173 | 7,862 | 2,140 |
-| 2,048 | Before | 1.349 | 7,590 | 15,784 | 17,079 | 9,987 | 4,279 |
-| 2,048 | After | 1.104 | 9,278 | 10,830 | 12,125 | 7,879 | 2,140 |
+| Task | Worlds | Version | Final collection s | Mean collection s | Median collection s | Final steps/s | Ten-iteration steps/s | Final iteration s |
+|---|---|---|---|---|---|---|---|---|
+| box_in_bin | 1024 | before | 1.832 | 1.804 | 1.821 | 5590 | 5677 | 15.956 |
+| box_in_bin | 1024 | after | 1.601 | 1.584 | 1.598 | 6396 | 6465 | 15.818 |
+| box_in_bin | 2048 | before | 1.349 | — | — | 7590 | — | 15.720 |
+| box_in_bin | 2048 | after | 1.104 | 1.061 | 1.069 | 9278 | 9650 | 15.538 |
+| banana | 1024 | before | 2.013 | 1.983 | 2.000 | 5086 | 5164 | 18.875 |
+| banana | 1024 | after | 1.796 | 1.763 | 1.789 | 5703 | 5807 | 18.553 |
+| banana | 2048 | before | 1.453 | 1.419 | 1.432 | 7048 | 7214 | 18.185 |
+| banana | 2048 | after | 1.193 | 1.155 | 1.169 | 8582 | 8863 | 17.925 |
 
-At 2,048 worlds the optimized process peaked at 10.58 GiB (11.36 decimal GB).
-The unmodified collection implementation also fit under 21 GB in this measured
-profile with allocator trimming. The per-process peak decreased by 4,954 MiB.
-At 1,024 worlds the process grew by 482 MiB. Optimized collection throughput
-increased 45.1% from 1,024 to 2,048 on the synchronized final iteration.
-Mean collection across all ten iterations was 1.804 s before and 1.584 s after
-at 1,024 worlds, and 1.061 s after at 2,048. The baseline 2,048 run used the
-runner's final-iteration timer only. All four runs finished with zero
-divergence, physics overflow and contact-match overflow. Across all four the
-largest measured raw actor-frame error was 3.58e-7.
+| Task | Worlds | Version | Process peak MiB | Device peak MiB | Torch peak MiB | Replay MiB | Min free MiB | Physics overflows | Contact match overflows | Diverged transitions |
+|---|---|---|---|---|---|---|---|---|---|---|
+| box_in_bin | 1024 | before | 9396 | 10691 | 7838 | 2140 | 13369 | 0 | 0 | 0 |
+| box_in_bin | 1024 | after | 9878 | 11173 | 7862 | 2140 | 12887 | 0 | 0 | 0 |
+| box_in_bin | 2048 | before | 15784 | 17079 | 9987 | 4279 | 6981 | 0 | 0 | 0 |
+| box_in_bin | 2048 | after | 10830 | 12125 | 7879 | 2140 | 11935 | 0 | 0 | 0 |
+| banana | 1024 | before | 9002 | 10297 | 7223 | 2362 | 13763 | 0 | 0 | 0 |
+| banana | 1024 | after | 9444 | 10739 | 7239 | 2362 | 13321 | 0 | 0 | 0 |
+| banana | 2048 | before | 16250 | 17545 | 9593 | 4725 | 6515 | 0 | 0 | 0 |
+| banana | 2048 | after | 10470 | 11765 | 7256 | 2362 | 12295 | 0 | 0 | 0 |
+
+All eight training processes completed with zero physics overflow, sensor
+overflow or divergence. At 2,048 worlds the optimized process used 10.58 GiB
+for box and 10.22 GiB for banana. Both baselines also fit within the 21 GB
+budget with allocator trimming. At 1,024 worlds the optimized process used
+482 MiB more for box and 442 MiB more for banana. At 2,048 it used 4,954
+and 5,780 MiB less, respectively. The 2,048-world box baseline retained
+only the synchronized final-iteration collection timer. The compiled,
+255-input production comparison appears in the separate integrated gate below.
 
 ### Training statistics
 
@@ -1708,31 +1736,114 @@ rollouts ended before the episode horizon, so all completions were successes
 from category 4. The event counts and their exposure distinguish that observation
 from a full-horizon evaluation.
 
-| Worlds | Version | Mean native reward/step | Successes / completed | Successes per 1,000 transitions | New episodes, categories 0 through 4 |
-|---:|---|---:|---:|---:|---|
-| 1,024 | Before | 0.109836 | 49 / 49 | 0.479 | 8, 6, 9, 12, 14 |
-| 1,024 | After | 0.107887 | 42 / 42 | 0.410 | 6, 7, 6, 17, 6 |
-| 2,048 | Before | 0.124709 | 82 / 82 | 0.801 | 15, 22, 16, 20, 9 |
-| 2,048 | After | 0.126064 | 71 / 71 | 0.693 | 11, 14, 15, 16, 15 |
+| Task | Worlds | Version | Mean native reward | Successes / completed | Successes / 1,000 transitions | New episodes by category | Successes by category |
+|---|---|---|---|---|---|---|---|
+| box_in_bin | 1024 | before | 0.109836 | 49 / 49 | 0.479 | 8, 6, 9, 12, 14 | 0, 0, 0, 0, 49 |
+| box_in_bin | 1024 | after | 0.107887 | 42 / 42 | 0.410 | 6, 7, 6, 17, 6 | 0, 0, 0, 0, 42 |
+| box_in_bin | 2048 | before | 0.124709 | 82 / 82 | 0.801 | 15, 22, 16, 20, 9 | 0, 0, 0, 0, 82 |
+| box_in_bin | 2048 | after | 0.126064 | 71 / 71 | 0.693 | 11, 14, 15, 16, 15 | 0, 0, 0, 0, 71 |
+| banana | 1024 | before | 0.089803 | 44 / 44 | 0.430 | 7, 11, 12, 11, 3 | 0, 0, 0, 0, 44 |
+| banana | 1024 | after | 0.090729 | 43 / 43 | 0.420 | 5, 6, 8, 16, 8 | 0, 0, 0, 0, 43 |
+| banana | 2048 | before | 0.110098 | 60 / 60 | 0.586 | 11, 15, 7, 15, 12 | 0, 0, 0, 0, 60 |
+| banana | 2048 | after | 0.109241 | 55 / 55 | 0.537 | 7, 10, 13, 13, 12 | 0, 0, 0, 0, 55 |
 
-Paired by world, the mean reward difference (after minus before) was −0.001948
-at 1,024 worlds (approximate 95% CI −0.006703 to +0.002807) and +0.001355 at
-2,048 (−0.002216 to +0.004926). Initial category counts were bitwise equal at
-each width, respectively [209,185,228,195,207] and [412,398,417,390,431].
-A conditional permutation test of the new category counts (20,000 draws,
-seed 42) gave p=0.273 and p=0.573. This is one matched training seed per
-width. The confidence intervals describe variation across worlds in these runs.
+| Task | Worlds | Reward difference | 95% CI across paired worlds | Initial category TV | New category TV | New category randomized p |
+|---|---|---|---|---|---|---|
+| box_in_bin | 1024 | -0.001948 | -0.006703 to 0.002807 | 0.000 | 0.204 | 0.273 |
+| box_in_bin | 2048 | 0.001355 | -0.002216 to 0.004926 | 0.000 | 0.118 | 0.573 |
+| banana | 1024 | 0.000926 | -0.004852 to 0.006703 | 0.000 | 0.240 | 0.154 |
+| banana | 2048 | -0.000856 | -0.004591 to 0.002878 | 0.000 | 0.138 | 0.579 |
 
-### Final box policy trace
+Each comparison used seed 0 and 102,400 post-warmup transitions. Reward
+intervals describe paired variation across worlds in these runs. Initial
+category counts matched exactly within each task and width. TV is the total
+variation distance between category histograms. The new-category test
+conditions on pooled counts and uses 20,000 random assignments (seed 42).
 
-With 20 policy steps, reset worlds staggered through the native horizon and
-the full box observer, the optimized step averaged 121.25 ms at 1,024 worlds
-and 159.61 ms at 2,048. The corresponding reset times were 0.518 and 0.540 ms
-(56 and 114 completed worlds). CUPTI uncovered time fell from 25.16 to 7.18 ms
-and from 22.93 to 7.27 ms. At each width, the traced optimized full step
-included a reset and emitted zero host scalar reads, nonzero operations,
-device-to-host copies or stream synchronizations. The benchmark synchronizes
-the device once after the call to delimit the trace.
+### Policy-step components
+
+The FP32 profile used twenty steady steps of random relative
+actions with staggered episode ages. For each pinned source, run
+`python tests/collection_benchmark.py step TASK --worlds N --trace --bank BANK --output OUT.json`.
+The door rows use the completed 16,000-row training bank and all five categories.
+The uninstrumented wall-time pass is separate from the nested CUDA-event
+component pass. SVD before is the actual eager call span. SVD after times
+the same ten native solves on the final Jacobian and is included in the
+control-and-scene time. The CUPTI uncovered interval is the complement of
+the union of all recorded device work in one traced step. Neither CUPTI
+nor component pass intervals should be added to uninstrumented wall time.
+Step-only profiles use PyTorch's FP32 matmul default. The real training
+controls use the learner's configured TF32. Env steps/s count world-steps.
+
+| Task | Worlds | Version | Wall | Physics | Auto-reset | SVD | Uncovered | Env s / 10,240 | Env steps/s | Resets / 20 steps |
+|---|---|---|---|---|---|---|---|---|---|---|
+| box_in_bin | 1024 | before | 140.31 | 96.35 | 4.016 | 5.31 | 25.16 | 1.403 | 7298 | 55 |
+| box_in_bin | 1024 | after | 121.25 | 83.30 | 0.518 | 3.88 | 7.18 | 1.212 | 8445 | 56 |
+| box_in_bin | 2048 | before | 180.81 | 119.36 | 3.769 | 8.80 | 22.93 | 0.904 | 11327 | 113 |
+| box_in_bin | 2048 | after | 159.61 | 103.95 | 0.540 | 7.48 | 7.27 | 0.798 | 12831 | 114 |
+| banana | 1024 | before | 141.30 | 105.92 | 3.535 | 4.86 | 25.36 | 1.413 | 7247 | 34 |
+| banana | 1024 | after | 124.73 | 97.78 | 0.481 | 3.89 | 7.52 | 1.247 | 8210 | 34 |
+| banana | 2048 | before | 194.66 | 134.32 | 4.192 | 8.53 | 28.35 | 0.973 | 10521 | 68 |
+| banana | 2048 | after | 168.17 | 117.47 | 0.542 | 7.80 | 8.35 | 0.841 | 12178 | 68 |
+| door_open | 1024 | before | 144.65 | 99.13 | 3.764 | 4.86 | 31.53 | 1.447 | 7079 | 79 |
+| door_open | 1024 | after | 131.84 | 89.55 | 0.466 | 3.83 | 7.93 | 1.318 | 7767 | 78 |
+| door_open | 2048 | before | 190.49 | 120.97 | 3.958 | 8.70 | 30.03 | 0.952 | 10751 | 135 |
+| door_open | 2048 | after | 173.63 | 104.56 | 0.497 | 7.41 | 7.42 | 0.868 | 11795 | 135 |
+
+| Task | Worlds | Version | Action | Control + scene | Forward + sense | Terminations | Reward | Capture | Observations | Other |
+|---|---|---|---|---|---|---|---|---|---|---|
+| box_in_bin | 1024 | before | 0.81 | 32.32 | 3.66 | 0.17 | 3.25 | 0.34 | 0.99 | 0.89 |
+| box_in_bin | 1024 | after | 0.42 | 35.38 | 3.29 | 0.10 | 2.63 | 0.06 | 0.89 | 0.08 |
+| box_in_bin | 2048 | before | 0.53 | 48.13 | 4.72 | 0.16 | 3.20 | 0.28 | 0.81 | 0.71 |
+| box_in_bin | 2048 | after | 0.45 | 53.59 | 4.20 | 0.10 | 4.81 | 0.09 | 0.85 | 0.10 |
+| banana | 1024 | before | 0.83 | 33.19 | 4.20 | 0.12 | 4.19 | 0.33 | 1.15 | 0.78 |
+| banana | 1024 | after | 0.41 | 35.55 | 3.81 | 0.07 | 3.11 | 0.06 | 1.01 | 0.09 |
+| banana | 2048 | before | 0.65 | 52.35 | 5.50 | 0.13 | 4.44 | 0.32 | 0.92 | 0.77 |
+| banana | 2048 | after | 0.48 | 55.83 | 4.78 | 0.07 | 5.54 | 0.07 | 1.08 | 0.14 |
+| door_open | 1024 | before | 0.81 | 32.17 | 3.80 | 0.08 | 3.50 | 5.72 | 0.97 | 0.81 |
+| door_open | 1024 | after | 0.40 | 35.09 | 3.60 | 0.04 | 2.64 | 2.99 | 0.93 | 0.09 |
+| door_open | 2048 | before | 0.87 | 48.15 | 4.81 | 0.08 | 3.59 | 7.71 | 0.86 | 0.77 |
+| door_open | 2048 | after | 0.44 | 53.73 | 4.05 | 0.05 | 4.76 | 5.35 | 1.12 | 0.09 |
+
+| Task | Worlds | Version | Reset worlds | ATen item | ATen nonzero | D2H API | Stream synchronize | Device synchronize in env.step | Scalar diagnostic stacks |
+|---|---|---|---|---|---|---|---|---|---|
+| box_in_bin | 1024 | before | 3 | 18 | 1 | 27 | 85 | 0 | 0 |
+| box_in_bin | 1024 | after | 3 | 0 | 0 | 0 | 0 | 0 | 0 |
+| box_in_bin | 2048 | before | 6 | 18 | 1 | 27 | 85 | 0 | 0 |
+| box_in_bin | 2048 | after | 8 | 0 | 0 | 0 | 0 | 0 | 0 |
+| banana | 1024 | before | 1 | 18 | 1 | 27 | 88 | 0 | 0 |
+| banana | 1024 | after | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| banana | 2048 | before | 4 | 18 | 1 | 27 | 89 | 0 | 0 |
+| banana | 2048 | after | 4 | 0 | 0 | 0 | 0 | 0 | 0 |
+| door_open | 1024 | before | 2 | 18 | 1 | 27 | 99 | 0 | 0 |
+| door_open | 1024 | after | 3 | 0 | 0 | 0 | 0 | 0 | 0 |
+| door_open | 2048 | before | 7 | 18 | 1 | 27 | 99 | 0 | 0 |
+| door_open | 2048 | after | 7 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+The trailing device synchronization belongs to the trace boundary. All
+reported after traces included at least one resetting world. Bank restores,
+reward, capture and observation emitted zero scalar reads, nonzero operations,
+device-to-host copies or stream synchronizations on the step thread.
+
+The full-bank door profile at 1,024 worlds averaged 131.84 ms per policy
+step. The knob profile averaged 136.77 ms with 0.478 ms in auto-reset and
+10.67 ms uncovered (56 resets in 20 steps, three in the trace). The earlier
+door control with category zero only averaged 106.49 ms, with 0.449 ms
+in auto-reset and 51 resets in 20 steps. Different starting poses change
+physics work, so the primary table compares matching bank conditions.
+
+The measured commands and original outputs remain under `runs/p2`. From this
+worktree, `bash runs/p2/train_block.sh PHASE WORLDS 0 LABEL TASK` launches one
+ten-iteration control with the lock and process-memory monitor. The four box
+runs use the `matched-before-` and `verified-after-` labels. The banana runs
+use `banana-before-` and `banana-after-` (suffix `-r3` for accepted after
+runs). `bash runs/p2/step_block.sh PHASE TASK WORLDS SUFFIX` launches one
+component profile. Use a fresh label or suffix for a repeat. The native
+statistics probe copies measurements to host after the final checkpoint.
+`python runs/p2/summarize_components.py` reproduces the tables from the
+completed JSON, monitor CSV and TensorBoard files. The final merged
+`uv run ruff check src tests` passed, and `CUDA_VISIBLE_DEVICES='' uv run
+pytest -m "not gpu" -q` passed 146 tests with 19 GPU tests deselected.
 
 The hinge endpoint additionally captures the independent replay-success count,
 native candidate and overflow flags before autoreset. Its returned snapshots

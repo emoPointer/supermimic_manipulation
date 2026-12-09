@@ -37,6 +37,7 @@ from clab.tasks import load_task
 _CONTACT_CAPACITY = {
     "box_in_bin": (48, 168),
     "banana": (40, 160),
+    "door_open": (48, 176),
     "shelf_place": (112, 360),
     "knob_turn": (28, 120),
 }
@@ -44,7 +45,7 @@ _CONTACT_CAPACITY = {
 
 def collection_sim_cfg(task):
     """Size the training contact/constraint workspaces, keeping the native physics preset."""
-    contacts, constraints = _CONTACT_CAPACITY.get(task.name, (task.nconmax, task.njmax))
+    contacts, constraints = _CONTACT_CAPACITY[task.name]
     cfg = sim_cfg(nconmax=contacts, njmax=constraints)
     if task.name == "shelf_place":
         # The bowl's many hulls need the full sensor-match budget independent of
