@@ -77,23 +77,33 @@ def door_success_geometry(hinge_q, hinge_dq):
 
 
 @cache
+@torch.compiler.assume_constant_result
 @torch.inference_mode(False)
 def _door_boxes(parts, device, dtype):
     boxes = [_boxes_on("door_open", name, device, dtype) for name in parts]
     return tuple(torch.cat(items) for items in zip(*boxes, strict=True))
 
 
-def door_contact_margins(fixture_pos, fixture_quat, hinge_q, pads):
-    """Minimum pad clearance against fixed cabinet parts and the hinged door frame and handle."""
+def door_contact_margins(fixture_pos, fixture_quat, hinge_q, pads, mesh_bounds=None):
+    """Minimum probe clearance against fixed cabinet parts and the hinged door frame and handle."""
     body = door_body_pose(fixture_pos, fixture_quat, hinge_q)
     cabinet = fixture_pos, quat_matrix(fixture_quat)
     fixed = pad_gaps_at_pose(
-        pads, cabinet, _door_boxes(("carcass", "display"), fixture_pos.device, fixture_pos.dtype)
+        pads, cabinet, _door_boxes(("carcass", "display"), fixture_pos.device, fixture_pos.dtype),
+        aligned=True,
     )
     dial = _cylinder_gaps(pads, cabinet, part_boxes_on("door_open", "dial", fixture_pos))
-    swung = pad_gaps_at_pose(
-        pads, body, _door_boxes(("door", "handle"), fixture_pos.device, fixture_pos.dtype)
-    )
+    moving = _door_boxes(("door", "handle"), fixture_pos.device, fixture_pos.dtype)
+    hull_gaps = None
+    if mesh_bounds is not None:
+        # All seven moving boxes are aligned with the door. Project the mesh
+        # only once; each box still has its own centre, extents and clearance.
+        lower, upper = mesh_bounds
+        centre, half, _ = moving
+        hull_gaps = (
+            torch.maximum(lower.unsqueeze(-2) - centre, centre - upper.unsqueeze(-2)) - half
+        ).amax(-1)
+    swung = pad_gaps_at_pose(pads, body, moving, hull_gaps, aligned=True)
     return {"released": torch.stack((fixed, dial, swung)).amin(dim=(0, -1)) - 0.001}
 
 

@@ -31,17 +31,76 @@ def cell(request, tmp_path, monkeypatch):
         env.close()
 
 
+@pytest.mark.parametrize(
+    ("task", "state_dim", "context_dim", "delta_dim"),
+    [
+        ("banana", 91, 217, 63),
+        ("shelf_place", 91, 265, 63),
+        ("knob_turn", 78, 157, 53),
+        ("door_open", 78, 187, 53),
+    ],
+)
+@torch.inference_mode()
+def test_easy_task_training_binding(task, state_dim, context_dim, delta_dim):
+    """Exercise the registered measurement, physics capture and imagination on a real step."""
+    from clab.rl.adapter import KukaAdapter
+
+    env = ManagerBasedRlEnv(make_train_env_cfg(task, 2, seed=17), device="cpu")
+    try:
+        env.reset()
+        adapter = KukaAdapter(env)
+        mdp = adapter.mdp
+        state, context = adapter.read()
+        action = torch.tensor([[0.25, 0, 0, 0.1, 0, 0, -1], [0, 0.2, 0, 0, 0, 0, 1]])
+        observed, reward, terminated, truncated, _ = env.step(action)
+        post = adapter.post_step()
+        assert not (terminated | truncated).any() and reward.isfinite().all()
+        assert (mdp.state_dim, mdp.context_dim, mdp.delta_dim) == (state_dim, context_dim, delta_dim)
+        assert observed["critic"].shape == (2, state_dim + context_dim + 255)
+        assert adapter.validate_observation(post, context, observed["actor"]) <= 1e-5
+        rebuilt = mdp.integrate(state, mdp.targets(state, post), action, context)
+        torch.testing.assert_close(rebuilt, post, atol=1e-5, rtol=0)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("play", [False, True], ids=["training", "play"])
+def test_shelf_startup_contact_capacity(play):
+    """Check the separated startup pose and the sensor budget under a known overlap."""
+    import mujoco
+    from mjlab.scene import Scene
+
+    cfg = make_train_env_cfg("shelf_place", play=play)
+    model = Scene(cfg.scene, device="cpu").compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    assert data.ncon == 0
+    assert data.nefc <= cfg.sim.njmax
+
+    # Recreate the old overlapping origins to exercise the sensor's high match count.
+    bowl_pos = model.joint("bowl/bowl_free").qposadr[0]
+    data.qpos[bowl_pos:bowl_pos + 3] = 0
+    data.mocap_pos[model.body("shelf/shelf").mocapid[0]] = 0
+    mujoco.mj_forward(model, data)
+
+    # Contact sensors with the MuJoCo 'found' bit report their match count first.
+    contact = model.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT
+    found = (model.sensor_intprm[:, 0] & 1) != 0
+    peak_matches = data.sensordata[model.sensor_adr[contact & found]].max()
+    assert 64 < peak_matches <= cfg.sim.contact_sensor_maxmatch
+
+
 def test_training_boundary(cell):
     env = cell
     arm = arm_term(env)
     play = arm.cfg.stop_mode == "terminate"
     observations = env.get_observations()
     assert arm.controller.dtype == (torch.float64 if play else torch.float32)
-    assert observations["actor"].shape == (4, 195)
-    assert observations["critic"].shape[-1] == 446
-    assert torch.equal(observations["critic"][:, -195:], observations["actor"])
+    assert observations["actor"].shape == (4, 255)
+    assert observations["critic"].shape[-1] == 506
+    assert torch.equal(observations["critic"][:, -255:], observations["actor"])
     clean = actor_observation(env, "box_in_bin")
-    newest = observations["actor"][:, -39:]
+    newest = observations["actor"][:, -51:]
     if play:
         assert torch.equal(newest, clean)
     else:
@@ -227,6 +286,12 @@ def test_real_wm_moments_exclude_invalid_and_held_out_worlds(tmp_path, monkeypat
         assert replay["valid"][2].tolist() == [False, False, False, True]
         assert wm.in_norm.count == wm.out_norm.count == 4
         assert runner.agent.policy.obs_norm.count == 12
+
+        env.sim.data.overflow[:2] = 2
+        with pytest.raises(RuntimeError, match="Physics capacity overflow in 2 worlds"):
+            runner.collect(3)
+        assert runner.sim_steps == 6
+        assert runner.agent.world_model_updates == 0
         runner.close()
     finally:
         env.close()
@@ -340,17 +405,10 @@ def test_runner_weights_stop_rates_and_returns_by_completed_episodes():
 
     from clab.algorithms.supermimic.runner import SuperMimicRunner
 
-    fields = ("episodes", "successes", "would_stops", "guard_stops", "contact_stops",
-              "infeasible_stops", "return_sum")
-
-    def record(rows):
-        return {f"Episode_Metrics/type_{i}_{k}": torch.tensor(v)
-                for i, values in enumerate(rows) for k, v in zip(fields, values, strict=True)}
-
     empty = (0,) * 7
-    batch_a = record([(2, 1, 1, 1, 1, 0, 7.0), empty, empty])
-    batch_b = record([empty, (1, 0, 1, 0, 0, 1, 2.0), empty])
-    rates = SuperMimicRunner._category_metrics(SimpleNamespace(episode_records=[batch_a, batch_b]))
+    batch_a = torch.tensor([(2, 1, 1, 1, 1, 0, 7.0), empty, empty])
+    batch_b = torch.tensor([empty, (1, 0, 1, 0, 0, 1, 2.0), empty])
+    rates = SuperMimicRunner._log_values(SimpleNamespace(episode_records=[batch_a, batch_b]), {})
     assert rates["Episode_Metrics/type_0_mean_return"] == 3.5
     assert rates["Train/would_stop_rate"] == 2 / 3
     assert rates["Train/would_stop_guard_rate"] == rates["Train/would_stop_contact_rate"] == 1 / 3

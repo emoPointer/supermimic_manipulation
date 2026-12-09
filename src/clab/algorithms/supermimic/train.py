@@ -30,6 +30,16 @@ from .networks import ACTOR_INPUT_NORMALIZATION
 from .runner import RunConfig, SuperMimicRunner, finite_tensors
 
 
+def with_replay_budget(run: RunConfig, num_envs: int, *, source_num_envs=1024, buffer_transitions=None):
+    """Resolve replay capacity in whole vector steps, preserving its transition budget."""
+    capacity = run.buffer_steps * source_num_envs if buffer_transitions is None else buffer_transitions
+    return replace(
+        run,
+        buffer_steps=capacity // num_envs,
+        streaming_buffer_steps=run.streaming_buffer_steps * source_num_envs // num_envs,
+    )
+
+
 def smoke_profile(algorithm: SuperMimicConfig, run: RunConfig):
     """Tiny networks and budgets for a quick update, save and reload check."""
     algorithm = replace(
@@ -88,10 +98,11 @@ def train(
     checkpoint and runs one more update.
     """
     algorithm = algorithm or SuperMimicConfig()
-    run = run or RunConfig(updates_per_sim_step=num_envs / 10_240)
     adapter_options = dict(adapter_options or {})
     if num_envs < 1 or any(value is not None and value < 1 for value in (nconmax, njmax)):
         raise ValueError("Environment count and physics capacities must be positive")
+    if run is None:
+        run = with_replay_budget(RunConfig(updates_per_sim_step=num_envs / 10_240), num_envs)
     if not device.startswith("cuda") or not torch.cuda.is_available():
         raise ValueError("SuperMimic training requires an available CUDA device")
     bank = Path(reset_bank).resolve(strict=True)
@@ -138,11 +149,12 @@ def train(
             "parameters_normalizers_state_reward": "float32",
             "mlp_autocast": algorithm.amp,
             "controller_ik": "float32",
+            "triton_default_fp_fusion": False if run.compile_world_model or run.compile_policy_update else None,
             "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32,
             "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
         },
         "torch_compile": run.compile_world_model,
-        "torch_compile_scope": "world_model_rollout_loss" if run.compile_world_model else None,
+        "torch_compile_scope": "compiled_fit_step_in_captured_window_update" if run.compile_world_model else None,
         "torch_compile_options": (
             {"fullgraph": True, "dynamic": False, "mode": "default"}
             if run.compile_world_model
@@ -164,6 +176,7 @@ def train(
         ],
     }
     env = runner = None
+    torch.cuda.reset_peak_memory_stats(device)
     started = perf_counter()
     stop = False
 
@@ -195,7 +208,8 @@ def train(
         )
         if resume:
             runner.load(Path(resume).resolve(strict=True))
-        checkpoint, completed = runner.run(stop_requested=lambda: stop)
+        with runner.compiler:
+            checkpoint, completed = runner.run(stop_requested=lambda: stop)
         report = {
             "completed_budget": completed,
             "checkpoint": str(checkpoint),
@@ -215,7 +229,15 @@ def train(
             "world_model_updates": runner.agent.world_model_updates,
             "wall_seconds": perf_counter() - started,
             "last_iteration_phase_seconds": runner.phase_seconds,
+            "first_learning_phase_seconds": runner.first_learning_seconds,
+            "sampled_collection_diagnostics_seconds": runner.collection_diagnostic_seconds,
+            "iteration_logging_seconds": runner.logging_seconds,
+            "amortized_diagnostics_and_logging_seconds": (
+                runner.collection_diagnostic_seconds + runner.logging_seconds
+            ) / runner.timed_iterations,
+            **runner.compiler.metrics(),
             "torch_peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+            "torch_peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
             "limitation": "No convergence, held-out evaluation, contact-hold or full-capacity claim",
         }
         if smoke and completed:

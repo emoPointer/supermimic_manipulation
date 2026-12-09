@@ -60,25 +60,28 @@ class BoxInBinMDP(KukaMDP):
         )
 
     def _candidate(self, s, c):
+        return self._contact_candidate(s, c, self._geometry(s), self._placed(s, c))
+
+    def _contact_candidate(self, s, c, hand, placed):
         g = self.state.get
         box = g(s, "object_position"), six_to_matrix(g(s, "object_rotation"))
         fixture = (
             self.context.get(c, "fixture_position"),
             six_to_matrix(self.context.get(c, "fixture_rotation")),
         )
-        hand = self._geometry(s)
         # The printed box's sole collider is centred and aligned in its root.
         mesh_gaps = hand.mesh_gaps_on_box_axes(*box, s.new_tensor(_BOX_HALF))
         contacts = box_contact_margins_at_pose(box, fixture, hand.collision_boxes(), mesh_gaps)
         clear = contacts["released"]
         released = straight_through_gate(clear > 0, clear, 0.002)
         supported = self._gate(contacts["supported"], 0.002)
-        return self._placed(s, c) * self._stable(s) * supported * released
+        return placed * self._stable(s) * supported * released
 
-    def _grasp(self, s):
+    def _grasp(self, s, geom=None):
         """Grasp proxy: a pinch across the box, at the box width, with material between the pads."""
         g = self.state.get
-        geom = self._geometry(s)
+        if geom is None:
+            geom = self._geometry(s)
         opening = self.gripper.opening(geom)
         # For a symmetric box, the midpoint between both pad centres must be inside
         # its finite collider. The width band rejects an open or fully closed hand.
@@ -102,16 +105,29 @@ class BoxInBinMDP(KukaMDP):
         return holding, opening
 
     def _task_reward(self, s, a, s1, c):
+        tcp = IiwaKinematics.tcp_pose(self.state.get(s1, "arm_q"))
+        return self._reward_at_pose(s, a, s1, c, tcp, self._geometry(s1), self._placed(s1, c))
+
+    def _imagined_terms(self, s, a, s1, c, frames, tcp):
+        hand = self.gripper.from_flange(
+            *IiwaKinematics.flange_from_frames(frames), self.state.get(s1, "gripper_q")
+        )
+        placed = self._placed(s1, c)
+        candidate = self._contact_candidate(s1, c, hand, placed)
+        reward = self._reward_at_pose(s, a, s1, c, tcp, hand, placed)
+        return candidate, reward
+
+    def _reward_at_pose(self, s, a, s1, c, tcp_pose, hand, placed):
         g = self.state.get
-        tcp, tcp_R = IiwaKinematics.tcp_pose(g(s1, "arm_q"))
+        tcp, tcp_R = tcp_pose
         obj = g(s1, "object_position")
         grasp, grasp_R = box_grasp_pose(
             obj, quat_from_matrix(six_to_matrix(g(s1, "object_rotation")))
         )
         distance = (tcp - grasp).norm(dim=-1) + 0.05 * grasp_angle(tcp_R, grasp_R)
-        holding, opening = self._grasp(s1)
+        holding, opening = self._grasp(s1, hand)
         open_hand = self._gate(opening - (_BOX_WIDTH + self.grip_tolerance), 0.002)
-        placed = self._placed(s1, c).detach()
+        placed = placed.detach()
         reaching = distance_reward(distance) * torch.maximum(open_hand, holding) * (1 - placed)
 
         fixture = self.context.get(c, "fixture_position")
@@ -122,8 +138,10 @@ class BoxInBinMDP(KukaMDP):
         progress = ((opening - _BOX_WIDTH) / (2 * self.release_clearance)).clamp(0, 1)
         # Gate the command penalty on PRE: dropping the object in this transition
         # cannot erase the cost. At the expert's placement height opening is free.
-        held_before, _ = self._grasp(s)
-        early = (held_before * (1 - self._placed(s, c))).detach() * self._commands_open(a)
+        with torch.no_grad():
+            held_before, _ = self._grasp(s)
+            early_gate = held_before * (1 - self._placed(s, c))
+        early = early_gate * self._commands_open(a)
         return (
             0.2 * reaching
             + 0.2 * transport

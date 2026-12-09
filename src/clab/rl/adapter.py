@@ -4,7 +4,8 @@ Before stepping, call `adapter = KukaAdapter(env)` or `state, context = capture_
 For training, call `install_capture(cfg)` before constructing the env and use a
 native success termination exposing its counter and candidate. The bare CLab
 expert env has no termination term; an env-local recorder tracks its native
-predicate after sensing and clears the hold on reset.
+predicate after sensing and clears the hold on reset. Hinge replay separately
+counts the imagined clearance predicate; the native predicate ends real episodes.
 
 All sampled values stay on the simulation device. Position and angular/linear
 velocity are in iiwa_link_0 (m, rad, s); CoMs are body-local, principal inertias
@@ -18,10 +19,18 @@ from mjlab.managers.metrics_manager import MetricsTermCfg
 from mjlab.managers.recorder_manager import RecorderManager, RecorderTerm, RecorderTermCfg
 
 from clab.env.make import success_steps
+from clab.rl.capture import HingeCapture
 from clab.rl.kuka_mdp import Fields, KukaMDP
 from clab.rl.tasks import TASK_BINDINGS
 
-__all__ = ["Fields", "KukaAdapter", "KukaMDP", "NativeSuccessHold", "capture_state", "install_capture"]
+__all__ = [
+    "Fields",
+    "KukaAdapter",
+    "KukaMDP",
+    "NativeSuccessHold",
+    "capture_state",
+    "install_capture",
+]
 
 
 class NativeSuccessHold(RecorderTerm):
@@ -50,20 +59,35 @@ class NativeSuccessHold(RecorderTerm):
         self.reset(env_ids)
 
 
-def _success_hold(env, task):
-    if "success" in env.termination_manager.active_terms:
-        return env.termination_manager.get_term_cfg("success").func
-    # make_env() has no success term. Use its post-sense evaluation timing even
-    # when a caller only samples a subset of transitions.
-    key = "kuka_success_hold"
+def _recorder(env, key, cfg):
     recorder = env.recorder_manager
     if key not in recorder:
-        cfg = RecorderTermCfg(func=NativeSuccessHold, params={"predicate": task.success})
         if recorder.active_terms:
-            recorder._terms[key] = NativeSuccessHold(cfg, env)
+            recorder._terms[key] = cfg.func(cfg, env)
         else:
             env.recorder_manager = RecorderManager({key: cfg}, env)
     return env.recorder_manager.get_term(key)
+
+
+def _success_hold(env, task):
+    if "success" in env.termination_manager.active_terms:
+        return env.termination_manager.get_term_cfg("success").func
+    cfg = RecorderTermCfg(func=NativeSuccessHold, params={"predicate": task.success})
+    return _recorder(env, "kuka_success_hold", cfg)
+
+
+class _HingeReplayHold(RecorderTerm):
+    @torch.inference_mode(False)
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.counter = torch.zeros(env.num_envs, dtype=torch.int32, device=env.device)
+
+    @torch.no_grad()
+    def record_post_step(self):
+        _binding(self._env).completed_state()
+
+    def record_post_reset(self, env_ids):
+        self.counter[env_ids] = 0
 
 
 def _task(env):
@@ -72,10 +96,38 @@ def _task(env):
     return reset.params["task"]
 
 
+def _make_mdp(env, binding, **imagination):
+    task = _task(env)
+    # The native expert CLI adds ten seconds to its unused env timeout.
+    # For its bare scene, use the actual benchmark horizon.
+    horizon = (
+        env.max_episode_length
+        if env.termination_manager.active_terms
+        else round(task.horizon_s / env.step_dt)
+    )
+    return TASK_BINDINGS[task.name].mdp(
+        binding.gripper,
+        binding.context_fields,
+        max_steps=horizon,
+        action_cfg=binding.arm.cfg,
+        required_steps=binding.success.required_steps,
+        **imagination,
+    )
+
+
 def _binding(env):
     if not hasattr(env, "_kuka_mdp_capture"):
         task = _task(env)
-        env._kuka_mdp_capture = TASK_BINDINGS[task.name].capture(env, _success_hold(env, task))
+        binding = TASK_BINDINGS[task.name].capture(env, _success_hold(env, task))
+        binding.mdp = _make_mdp(env, binding)
+        if isinstance(binding, HingeCapture):
+            hold_cfg = RecorderTermCfg(func=_HingeReplayHold)
+            if hasattr(env, "_kuka_transition"):
+                binding.replay_hold = _HingeReplayHold(hold_cfg, env)
+                env._kuka_transition.hinge_hold = binding.replay_hold
+            else:
+                binding.replay_hold = _recorder(env, "hinge_replay_hold", hold_cfg)
+        env._kuka_mdp_capture = binding
     return env._kuka_mdp_capture
 
 
@@ -89,12 +141,19 @@ def capture_state(env):
 class _TransitionCapture:
     def __init__(self, cfg, env):
         self.step = -1
+        self.hinge_hold = None
         env._kuka_transition = self
+
+    def reset(self, env_ids):
+        # mjlab builds the new critic observation after metric reset, before
+        # recorder post_reset. Only the terminal snapshot keeps the previous streak.
+        if self.hinge_hold is not None:
+            self.hinge_hold.counter[env_ids] = 0
 
     @torch.no_grad()
     def __call__(self, env):
         binding = _binding(env)
-        self.state = binding.state()
+        self.state = binding.completed_state()
         self.native_candidate = binding.success.candidate.clone()
         self.overflow = env.sim.data.overflow.clone()
         self.step = env.common_step_counter
@@ -123,28 +182,25 @@ class KukaAdapter:
                 )
             self.before_reset = env._kuka_transition
         self.binding = _binding(env)
-        task = _task(env)
-        # The native expert CLI adds ten seconds to its unused env timeout.
-        # For its bare scene, use the actual benchmark horizon.
-        horizon = (
-            env.max_episode_length
-            if env.termination_manager.active_terms
-            else round(task.horizon_s / env.step_dt)
-        )
-        self.mdp = TASK_BINDINGS[task.name].mdp(
-            self.binding.gripper,
-            self.binding.context_fields,
-            max_steps=horizon,
-            action_cfg=self.binding.arm.cfg,
-            required_steps=self.binding.success.required_steps,
-            **imagination,
-        )
+        if imagination:
+            self.binding.mdp = _make_mdp(env, self.binding, **imagination)
+        self.mdp = self.binding.mdp
 
     @property
     def native_candidate(self):
         return self.binding.success.candidate
 
-    def read(self):
+    @property
+    def native_counter(self):
+        return self.binding.success.counter
+
+    def read(self, observations=None):
+        if observations is not None:
+            # mjlab packed these exact measurements after the last step/reset.
+            state, context, _ = observations["critic"].split(
+                (self.mdp.state_dim, self.mdp.context_dim, self.mdp.obs_dim), -1
+            )
+            return state, context
         return capture_state(self.env)
 
     @property
@@ -163,18 +219,21 @@ class KukaAdapter:
             return self.binding.state()
         if snapshot.step != self.env.common_step_counter:
             raise RuntimeError("No pre-autoreset snapshot for the current step")
-        return snapshot.state.clone()
+        return snapshot.state
 
-    def candidate_comparison(self, post, context):
+    def candidate_comparison(self, post, context, *, surrogate=None):
         snapshot = self.before_reset
         native = self.native_candidate if snapshot is None else snapshot.native_candidate
-        return self.mdp._candidate(post, context).detach() > 0.5, native.clone()
+        if surrogate is None:
+            surrogate = self.mdp._candidate(post, context)
+        return surrogate.detach() > 0.5, native
 
-    def validate_observation(self, state, context, observations, *, atol=1e-5):
-        """Check the newest deployable frame, including the sampled actor noise bounds.
+    def observation_errors(self, state, context, observations):
+        """Return on-device maxima for frame reconstruction and excess sampled noise.
 
-        The native term reads the TCP site and tendon directly. Calling its clean
-        function leaves mjlab's five-frame history and its noise generator untouched.
+        The native term measures the TCP site pose and tendon length directly.
+        Reading its clean frame leaves
+        mjlab's five-frame history and its noise generator untouched.
         """
         if observations.shape != (len(state), self.mdp.obs_dim):
             raise ValueError(f"Expected a ({len(state)}, {self.mdp.obs_dim}) actor history")
@@ -182,6 +241,7 @@ class KukaAdapter:
         newest = observations[..., -predicted.shape[-1] :]
         actor = self.env.cfg.observations.get("actor")
         reference = newest
+        noise_error = newest.new_zeros(())
         if actor is not None and actor.enable_corruption:
             frame = actor.terms["frame"]
             reference = frame.func(self.env, **frame.params)
@@ -189,9 +249,14 @@ class KukaAdapter:
             noise = frame.noise
             low = newest.new_tensor(noise.n_min)
             high = newest.new_tensor(noise.n_max)
-            if not bool(((residual >= low - atol) & (residual <= high + atol)).all()):
-                raise RuntimeError("Actor frame exceeds configured observation noise bounds")
-        error = (predicted - reference).abs().amax().item()
+            noise_error = torch.maximum(low - residual, residual - high).amax().clamp_min(0)
+        return (predicted - reference).abs().amax(), noise_error
+
+    def validate_observation(self, state, context, observations, *, atol=1e-5):
+        """Synchronously validate one observation for adapter tests or interactive use."""
+        error, noise = torch.stack(self.observation_errors(state, context, observations)).tolist()
+        if not noise <= atol:
+            raise RuntimeError("Actor frame exceeds configured observation noise bounds")
         if not error <= atol:
             raise RuntimeError(f"Actor frame max absolute error {error:.9g} exceeds {atol}")
         return error

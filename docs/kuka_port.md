@@ -138,14 +138,24 @@ therefore includes the controller state, split by whether it depends on the plan
   boxes from the compiled model's gripper chain, guard margins (`WorkspaceGuard.update`'s margin math).
   Acceptance: actor observations rebuilt from captured real states match the env's to <= 1e-5; the setpoint
   replica matches the running controller to <= 1e-9 in float64 over random trajectories, including saturation.
+  For packed float32 replay states, match the source controller's dtype in the replica.
+  WP4a measured <= 1e-5 against both the float32 training controller and the float64
+  evaluation controller. The learner sets `TRITON_DEFAULT_FP_FUSION=0` before compiling
+  CUDA updates and stores those kernels under `clab-no-fma` in the Inductor cache.
 
 ### Observations
 
-- **Actor** (deployable: only what the real client has), 5-frame history, per frame 39: object pose in target
-  frame (6: position + axis-angle), previous action (7), arm `q` (7), gripper driver angle (1), TCP pose in base (6),
-  object pose in TCP frame (6), target pose in TCP frame (6). Tasks may append extras (drawer slide, hinge angle).
-  Small noise in training (`enable_corruption`), none in evaluation.
-- **Critic**: rollout state + context + actor observation (privileged).
+- **Actor** uses five frames of 51 values (255 total) for the easy suite. Tasks with additional
+  observations retain their task-specific extras. Each frame contains the object pose in the target
+  frame (9), previous action (7), arm joint positions (7), gripper driver angle (1), TCP pose
+  in the base frame (9), object pose in the TCP frame (9), and target pose in the TCP frame (9).
+  Articulated tasks use the corresponding moving key and goal frames. Each pose stores its
+  position in metres followed by the first and second columns of its rotation matrix, in
+  that order. The six rotation entries vary continuously through half turns. Real and
+  imagined actor observations use the same packing function. Training adds small observation
+  noise. Evaluation uses clean observations.
+- **Critic** combines rollout state, context and actor observation. The world model predicts
+  shortest-turn rotation-vector increments.
 
 ### Rewards (native; imagination recomputes the same terms analytically from imagined states)
 
@@ -171,8 +181,10 @@ Imagination-only shaping keeps what `main` learned the hard way (`git show main:
 reward and success"); apply all of it from the start, not after the failure reappears:
 
 1. Success surrogate: native geometry, hard forward, sigmoid straight-through backward, actor gradient scaled by
-   0.02 (critic sees the full +10); the 0.5 s hold as an analytic counter. "Released" = both pads clear the object
-   by 1 mm (pad boxes from `rl/kinematics.py`), not an opening threshold.
+   0.02 (critic sees the full +10); the 0.5 s hold as an analytic counter. For box_in_bin all 12 moving gripper
+   collision geoms must clear the box by more than 1 mm. Use the four pad boxes and all eight moving meshes.
+   Test the mesh enclosures and the support of their true convex hulls along the box face normals. Estimate bin support by proximity (at most 1 mm) to the
+   floor or a wall. The other tasks' contact proxies are listed in `docs/kuka_tasks.md`.
 2. Reaching pays only an open hand or a grasp (a closed hand beside the object otherwise earns reaching and the
    policy never opens).
 3. Grasp proxies (object between the pads, pads in the closed-on-object band) are straight-through, so losing the

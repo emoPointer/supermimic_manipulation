@@ -8,8 +8,8 @@ import torch
 
 from clab.expert import fold_yaw, top_down
 from clab.rl.task_geometry import (
+    _minimum_piece_gap,
     _rest_margins,
-    pad_gaps_at_pose,
     part_boxes_on,
     quat_matrix,
     safe_atan2,
@@ -80,6 +80,6 @@ def shelf_contact_margins(obj_pos, obj_quat, fixture_pos, fixture_quat, pads):
         half,
     )
     pose = obj_pos, quat_matrix(obj_quat)
-    shelf_gap = pad_gaps_at_pose(solid, pose, bowl).amin(-1)
-    pad_gap = pad_gaps_at_pose(pads, pose, bowl).amin(-1)
+    shelf_gap = _minimum_piece_gap(solid, pose, bowl)
+    pad_gap = _minimum_piece_gap(pads, pose, bowl)
     return dict(supported=0.001 - shelf_gap, released=pad_gap - 0.001)

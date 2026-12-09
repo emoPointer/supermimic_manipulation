@@ -97,8 +97,9 @@ class ReplayBuffer:
         self.ptr = self.size = 0
 
     @torch.no_grad()
-    def add(self, transition: dict) -> None:
-        # Validate every field before mutating the ring so a rejected row is atomic.
+    def add(self, transition: dict, *, check_values: bool = True) -> None:
+        # Direct callers check values before mutating the ring. Online collection
+        # checks its device flags together before a learner can consume the rows.
         for key, storage in self.data.items():
             if key in ("episode_step", "valid") and key not in transition:
                 continue
@@ -113,11 +114,11 @@ class ReplayBuffer:
                 if value.dtype != torch.bool:
                     raise ValueError(f"Replay {key!r} must be boolean")
             elif key == "episode_step":
-                if value.is_floating_point() or value.dtype == torch.bool or (value < 0).any():
+                if value.is_floating_point() or value.dtype == torch.bool or (check_values and (value < 0).any()):
                     raise ValueError("Replay episode_step must be nonnegative integer")
-            elif not value.is_floating_point() or not torch.isfinite(value).all():
+            elif not value.is_floating_point():
                 raise ValueError(f"Replay {key!r} must contain finite floating-point values")
-            elif not torch.isfinite(value.to(dtype=storage.dtype)).all():
+            elif check_values and not torch.isfinite(value.to(dtype=storage.dtype)).all():
                 raise ValueError(f"Replay {key!r} cannot be represented in {storage.dtype}")
         defaults = {"episode_step": self._episode_step, "valid": self._all_valid}
         for key, storage in self.data.items():
@@ -151,7 +152,7 @@ class ReplayBuffer:
         return [first, batch_size - first]
 
     def sample_windows(
-        self, batch_size: int, window: int, segment=None, env_range=None, newest=None
+        self, batch_size: int, window: int, segment=None, env_range=None, newest=None, keys=None
     ) -> dict:
         """Uniform over valid window starts of all (or one named) segment(s).
 
@@ -186,8 +187,9 @@ class ReplayBuffer:
                 env = torch.randint(low, high, (count,), device=self.device)
             ages = start[:, None] + torch.arange(window, device=self.device)
             rows = (ptr - size + ages) % capacity
-            parts.append({key: values[rows, env[:, None]] for key, values in data.items()})
-        out = {key: torch.cat([part[key] for part in parts]) for key in parts[0]}
+            columns = data if keys is None else dict.fromkeys((*keys, "terminated", "truncated", "valid"))
+            parts.append({key: data[key][rows, env[:, None]] for key in columns})
+        out = parts[0] if len(parts) == 1 else {key: torch.cat([p[key] for p in parts]) for key in parts[0]}
         done = out["terminated"] | out["truncated"]
         # The terminal transition remains valid. Only later rows cross a reset.
         # An invalid row (diverged physics) and everything after it are masked.
@@ -196,7 +198,7 @@ class ReplayBuffer:
         out["done"] = done
         return out
 
-    def sample_starts(self, batch_size: int, reset_fraction: float = 0.0) -> dict:
+    def sample_starts(self, batch_size: int, reset_fraction: float = 0.0, keys=None) -> dict:
         """Uniform replay rows, with ``reset_fraction`` of them episode-start rows."""
         segments = [s for s in self._segments() if s[2]]
         if type(batch_size) is not int or batch_size < 1 or not segments:
@@ -204,8 +206,9 @@ class ReplayBuffer:
                 "Replay imagination starts require positive batch_size and nonempty data"
             )
         resets = round(batch_size * reset_fraction)
-        parts = self._reset_rows(segments, resets) if resets else []
-        uniform = batch_size - sum(len(part["s"]) for part in parts)
+        columns = tuple(self.data) if keys is None else keys
+        parts = [self._reset_rows(segments, resets, columns)] if resets else []
+        uniform = batch_size - resets
         counts = self._split(uniform, [size for _, _, size, _ in segments])
         for (data, ptr, size, capacity), count in zip(segments, counts, strict=True):
             if not count:
@@ -214,26 +217,34 @@ class ReplayBuffer:
             env = torch.randint(self.num_envs, (count,), device=self.device)
             rows = (ptr - size + age) % capacity
             # The task observation already includes its validated, episode-local history.
-            parts.append({key: values[rows, env] for key, values in data.items()})
-        return {key: torch.cat([part[key] for part in parts]) for key in parts[0]}
+            parts.append({key: data[key][rows, env] for key in columns})
+        return parts[0] if len(parts) == 1 else {key: torch.cat([p[key] for p in parts]) for key in columns}
 
-    def _reset_rows(self, segments, count):
-        """``count`` rows drawn uniformly among stored episode starts (none if absent)."""
-        found = []
+    def _reset_rows(self, segments, count, columns):
+        """Draw reset rows by rank, or uniform rows if the ring contains no episode start."""
+        flags = []
         for data, ptr, size, capacity in segments:
             rows = (ptr - size + torch.arange(size, device=self.device)) % capacity
-            age, env = (data["episode_step"][rows] == 0).nonzero(as_tuple=True)
-            found.append((data, rows[age], env))
-        total = sum(len(env) for _, _, env in found)
-        if not total:
-            return []
-        pick = torch.randint(total, (count,), device=self.device)
-        parts, offset = [], 0
-        for data, rows, env in found:
-            chosen = pick[(pick >= offset) & (pick < offset + len(env))] - offset
-            offset += len(env)
-            if len(chosen):
-                parts.append(
-                    {key: values[rows[chosen], env[chosen]] for key, values in data.items()}
-                )
-        return parts
+            flags.append((data["episode_step"][rows] == 0).flatten())
+        cumulative = torch.cat(flags).cumsum(0)
+        total = cumulative[-1]
+        ranks = (torch.rand(count, device=self.device, dtype=torch.float64) * total).long()
+        indices = torch.searchsorted(cumulative, ranks, right=True)
+        indices = torch.where(total > 0, indices, torch.randint(len(cumulative), (count,), device=self.device))
+        # Gather the fixed-size candidate batch from each segment. A device mask
+        # chooses its source without synchronizing for variable-length indices.
+        result = {}
+        offset = 0
+        for data, ptr, size, capacity in segments:
+            length = size * self.num_envs
+            local = (indices - offset).clamp(0, length - 1)
+            rows = (ptr - size + local // self.num_envs) % capacity
+            env = local % self.num_envs
+            for key in columns:
+                gathered = data[key][rows, env]
+                if offset:
+                    choose = (indices >= offset).reshape(count, *([1] * (gathered.ndim - 1)))
+                    gathered = torch.where(choose, gathered, result[key])
+                result[key] = gathered
+            offset += length
+        return result

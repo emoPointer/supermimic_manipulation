@@ -112,3 +112,78 @@ def test_checkpoint_resumes_exact_next_step(tmp_path, kind):
     for (original, _, _), (loaded, _, _) in zip(_networks(agent), _networks(resumed), strict=True):
         for param, restored in zip(original.parameters(), loaded.parameters(), strict=True):
             torch.testing.assert_close(param, restored, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["muon", "adam"])
+def test_captured_updates_follow_schedule_and_restored_buffers(kind):
+    """Replay fresh samples, a changed LR, and a checkpoint against uncaptured optimizer steps."""
+    from copy import deepcopy
+
+    from clab.algorithms.supermimic.wm_graph import WorldModelUpdateGraph
+
+    mdp = SimpleNamespace(
+        state_dim=3,
+        delta_dim=3,
+        obs_dim=4,
+        action_dim=2,
+        context_dim=1,
+        input_dim=6,
+        critic_dim=8,
+        error_floor=[0.01] * 3,
+        command_inputs=lambda s, a, c: (torch.cat((s, a, c), dim=-1), None, None),
+        integrate_command=lambda s, delta, a, command, tendon: s + delta,
+        state_error=lambda pred, target: pred - target,
+    )
+    cfg = SuperMimicConfig(
+        optimizer=kind,
+        wm_hidden=(16, 8),
+        policy_hidden=(4,),
+        critic_hidden=(4,),
+        wm_window=2,
+        wm_batch_size=8,
+        amp="none",
+    )
+    torch.manual_seed(180)
+    expected = SuperMimicAgent(mdp, cfg, "cuda")
+    captured = SuperMimicAgent(mdp, cfg, "cuda")
+    captured.load_state_dict(expected.state_dict())
+    # Hold the forward kernels identical on both sides to isolate graph replay.
+    captured._world_model_graph = WorldModelUpdateGraph(captured.device, cfg.learning_rate)
+    losses, expected_losses = [], []
+    for i, rate in enumerate((2e-4, 2e-4, 7e-4, 1e-4, 1e-4, 3e-4)):
+        windows = {
+            k: torch.randn(8, 2, width, device="cuda")
+            for k, width in (("s", 3), ("s1", 3), ("a", 2), ("context", 1))
+        }
+        windows["mask"] = torch.rand(8, 2, device="cuda") > 0.2
+        buffer = SimpleNamespace(sample_windows=lambda *args, batch=windows, **kwargs: batch)
+        for agent in (expected, captured):
+            agent.set_learning_rate(rate)
+            if i == 2:
+                agent.wm.in_norm.mean.add_(0.05)
+                agent.wm.out_norm.var.mul_(0.8)
+        reference = expected.update_world_model(buffer)
+        result = captured.update_world_model(buffer)
+        losses.append(result["wm_loss"])
+        expected_losses.append(reference["wm_loss"])
+        torch.testing.assert_close(reference, result, rtol=3e-5, atol=3e-7)
+        for a, b in zip(expected.wm.parameters(), captured.wm.parameters(), strict=True):
+            torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-7)
+        if i == 2:
+            # Loading into the live agent replaces the step and momentum allocations.
+            # Use a new state dict to ensure old captured tensor addresses go stale.
+            captured._world_model_ok.fill_(False)
+            captured.load_state_dict(deepcopy(expected.state_dict()))
+            assert captured._world_model_graph.graph is None
+    captured.check_world_model_updates()
+    torch.testing.assert_close(torch.stack(losses), torch.stack(expected_losses))
+    assert captured.world_model_updates == expected.world_model_updates == 6
+
+    def moments(agent):
+        state = agent.wm_optimizer.state_dict()
+        if kind == "muon":
+            return (state["muon"]["state"], state["adamw"]["state"])
+        return state["state"]
+
+    torch.testing.assert_close(moments(captured), moments(expected), rtol=3e-5, atol=3e-7)

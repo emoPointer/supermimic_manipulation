@@ -51,9 +51,37 @@ class RunningNorm(nn.Module):
             raise ValueError("Normalizer eps must be positive and finite")
         self.register_buffer("mean", torch.zeros(dim))
         self.register_buffer("var", torch.ones(dim))
-        self.register_buffer("count", torch.zeros(()))
-        self.max_count = max_count
+        # Tens of millions of samples no longer have unit spacing in FP32.
+        # Keep both the count and its stopping threshold integral until weighting.
+        self.register_buffer("count", torch.zeros((), dtype=torch.int64))
+        self.max_count = math.ceil(max_count)
         self.eps = eps
+
+    @torch.no_grad()
+    def update_masked(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """Merge a collection block (time, worlds, features) and return its device-side finite flag."""
+        x = x.float()
+        # As in sequential updates, include the whole vector step crossing max_count.
+        per_step = valid.sum(-1)
+        prior_count = per_step.cumsum(0) - per_step
+        valid = valid & ((self.count + prior_count < self.max_count)[:, None])
+        mask = valid[..., None]
+        count = valid.sum()
+        denominator = count.clamp_min(1)
+        mean = torch.where(mask, x, 0).sum((0, 1)) / denominator
+        var = torch.where(mask, x - mean, 0).square().sum((0, 1)) / denominator
+        total = self.count + count
+        delta = mean - self.mean
+        combined_mean = self.mean + delta * (count / total.clamp_min(1))
+        combined_var = (
+            self.var * self.count + var * count + delta.square() * self.count * count / total.clamp_min(1)
+        ) / total.clamp_min(1)
+        finite = (count == 0) | (torch.isfinite(combined_mean).all() & torch.isfinite(combined_var).all())
+        apply = (count > 0) & finite
+        self.mean.copy_(torch.where(apply, combined_mean, self.mean))
+        self.var.copy_(torch.where(apply, combined_var.clamp_min(0), self.var))
+        self.count.copy_(torch.where(apply, total, self.count))
+        return finite
 
     @torch.no_grad()
     def update(self, x: torch.Tensor) -> None:
@@ -100,10 +128,12 @@ class WorldModel(nn.Module):
         self.in_norm = RunningNorm(mdp.input_dim, normalizer_max_count)
         self.out_norm = RunningNorm(mdp.delta_dim, normalizer_max_count, eps=1e-4)
 
-    def step(self, state, action, context):
-        features = self.mdp.inputs(state, action, context)
+    def predict_delta(self, features):
         delta = run_mlp(self.net, self.in_norm(features), self.amp)
-        delta = delta * self.out_norm.std() + self.out_norm.mean
+        return delta * self.out_norm.std() + self.out_norm.mean
+
+    def step(self, state, action, context):
+        delta = self.predict_delta(self.mdp.inputs(state, action, context))
         return self.mdp.integrate(state, delta, action, context)
 
 
@@ -139,27 +169,28 @@ class WorldModelEnsemble(nn.Module):
         self.in_norm = RunningNorm(mdp.input_dim, normalizer_max_count)
         self.out_norm = RunningNorm(mdp.delta_dim, normalizer_max_count, eps=1e-4)
 
-    def _predict(self, state, action, context):
-        features = self.in_norm(self.mdp.inputs(state, action, context))
-        return torch.stack([run_mlp(net, features, self.amp) for net in self.nets])
-
-    def _integrate(self, state, normalized, action, context):
-        delta = normalized * self.out_norm.std() + self.out_norm.mean
-        return self.mdp.integrate(state, delta, action, context)
-
-    def step(self, state, action, context, member=None):
+    def predict_delta(self, features, member=None):
+        features = self.in_norm(features)
         if member is None:
-            normalized = self._predict(state, action, context).mean(0)
+            normalized = torch.stack([run_mlp(net, features, self.amp) for net in self.nets]).mean(0)
         else:
-            features = self.in_norm(self.mdp.inputs(state, action, context))
             normalized = run_mlp(self.nets[member], features, self.amp)
-        return self._integrate(state, normalized, action, context)
+        return normalized * self.out_norm.std() + self.out_norm.mean
 
-    def imagine(self, state, action, context, index):
-        predictions = self._predict(state, action, context)
+    def imagine_delta(self, features, index):
+        features = self.in_norm(features)
+        predictions = torch.stack([run_mlp(net, features, self.amp) for net in self.nets])
         disagreement = predictions.std(0).mean(-1)
         chosen = predictions.gather(0, index[None, :, None].expand(1, *predictions.shape[1:]))[0]
-        return self._integrate(state, chosen, action, context), disagreement
+        return chosen * self.out_norm.std() + self.out_norm.mean, disagreement
+
+    def step(self, state, action, context, member=None):
+        delta = self.predict_delta(self.mdp.inputs(state, action, context), member)
+        return self.mdp.integrate(state, delta, action, context)
+
+    def imagine(self, state, action, context, index):
+        delta, disagreement = self.imagine_delta(self.mdp.inputs(state, action, context), index)
+        return self.mdp.integrate(state, delta, action, context), disagreement
 
 
 class Policy(nn.Module):

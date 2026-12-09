@@ -47,6 +47,8 @@ def collection_sim_cfg(task):
     contacts, constraints = _CONTACT_CAPACITY.get(task.name, (task.nconmax, task.njmax))
     cfg = sim_cfg(nconmax=contacts, njmax=constraints)
     if task.name == "shelf_place":
+        # The bowl's many hulls need the full sensor-match budget independent of
+        # the measured rollout contact/constraint workspaces.
         cfg.contact_sensor_maxmatch = task.nconmax
     return cfg
 
@@ -79,7 +81,7 @@ def make_train_env_cfg(
     forced_category=None,
     episode_seeds=None,
 ) -> ManagerBasedRlEnvCfg:
-    """Build box_in_bin for training or evaluation; bank=None supplies native category zero."""
+    """Build a registered KUKA task. With no bank, resets use native category zero."""
     task = load_task(task_name)
     if task.name not in TASK_BINDINGS:
         raise ValueError(f"No SuperMimic training environment defined for {task.name}")

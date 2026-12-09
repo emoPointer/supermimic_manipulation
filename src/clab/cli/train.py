@@ -49,7 +49,7 @@ def run(args):
 
     from clab.algorithms.supermimic.config import SuperMimicConfig
     from clab.algorithms.supermimic.runner import RunConfig
-    from clab.algorithms.supermimic.train import smoke_profile, train
+    from clab.algorithms.supermimic.train import smoke_profile, train, with_replay_budget
 
     worlds = args.num_envs if args.num_envs is not None else (32 if args.smoke else 1024)
     task = args.task
@@ -91,11 +91,9 @@ def run(args):
     }
     if worlds < 1:
         raise ValueError("--num-envs must be positive")
-    capacity = args.buffer_transitions
-    if capacity is None:
-        capacity = run_cfg.buffer_steps * replay_worlds
-    overrides["buffer_steps"] = capacity // worlds
-    overrides["streaming_buffer_steps"] = run_cfg.streaming_buffer_steps * replay_worlds // worlds
+    run_cfg = with_replay_budget(
+        run_cfg, worlds, source_num_envs=replay_worlds, buffer_transitions=args.buffer_transitions
+    )
     if args.trim_phase_memory:
         overrides["trim_phase_memory"] = True
     if args.no_compile:
