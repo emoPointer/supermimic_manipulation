@@ -39,6 +39,7 @@ class RunConfig:
     save_interval: int = 1_000
     log_interval: int = 50
     action_noise: float = 0.1
+    action_noise_after_model_phase: float | None = None
     compile_world_model: bool = True
     compile_policy_update: bool = True
     # At the first policy-update iteration keep the replay as a fixed segment
@@ -133,6 +134,9 @@ class RunConfig:
             raise ValueError("Require buffer_steps >= warmup_steps >= wm_window")
         if not math.isfinite(self.action_noise) or self.action_noise < 0:
             raise ValueError("action_noise must be finite and nonnegative")
+        noise = self.action_noise_after_model_phase
+        if noise is not None and (not math.isfinite(noise) or noise < 0):
+            raise ValueError("action_noise_after_model_phase must be finite and nonnegative")
         if type(self.diagnostic_interval) is not int or self.diagnostic_interval < 1:
             raise ValueError("diagnostic_interval must be a positive integer")
 
@@ -272,6 +276,10 @@ class SuperMimicRunner:
 
         if warmup:
             report_warmup(0)
+        noise = self.run_config.action_noise
+        after = self.run_config.action_noise_after_model_phase
+        if self.iteration >= self.run_config.world_model_only_iterations and after is not None:
+            noise = after
         for index in range(steps):
             state, context = self.adapter.read()
             obs = self.observations["actor"].clone()
@@ -280,7 +288,7 @@ class SuperMimicRunner:
                 observation_error = self.adapter.validate_observation(state, context, obs)
                 self.max_observation_error = max(self.max_observation_error, observation_error)
             action = self.agent.policy(obs)
-            action = action + self.run_config.action_noise * torch.randn_like(action)
+            action = action + noise * torch.randn_like(action)
             action = self._explore(action)
             if not bool(torch.isfinite(action).all()):
                 raise RuntimeError(f"Non-finite real action at vector step {self.sim_steps}")
