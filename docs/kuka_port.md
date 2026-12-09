@@ -128,6 +128,10 @@ therefore includes the controller state, split by whether it depends on the plan
   boxes from the compiled model's gripper chain, guard margins (`WorkspaceGuard.update`'s margin math).
   Acceptance: actor observations rebuilt from captured real states match the env's to <= 1e-5; the setpoint
   replica matches the running controller to <= 1e-9 in float64 over random trajectories, including saturation.
+  For packed float32 replay states, match the source controller's dtype in the replica.
+  WP4a measured <= 1e-5 against both the float32 training controller and the float64
+  evaluation controller. Compiling the FP32 replica requires `TRITON_DEFAULT_FP_FUSION=0`
+  and a separate Inductor cache from kernels compiled with fusion enabled.
 
 ### Observations
 
@@ -136,6 +140,12 @@ therefore includes the controller state, split by whether it depends on the plan
   object pose in TCP frame (6), target pose in TCP frame (6). Tasks may append extras (drawer slide, hinge angle).
   Small noise in training (`enable_corruption`), none in evaluation.
 - **Critic**: rollout state + context + actor observation (privileged).
+
+For each actor pose, choose the unit quaternion with its largest-magnitude
+component positive, then convert it to an axis-angle vector. This keeps
+nearby top-down poses on the same branch at 180°. Angles can exceed π.
+Use this convention in the real actor and in imagination. The world model's
+rotation increments still use the shortest turn.
 
 ### Rewards (native; imagination recomputes the same terms analytically from imagined states)
 

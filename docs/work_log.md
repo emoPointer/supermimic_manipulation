@@ -292,3 +292,244 @@ inactive worlds. The audit passed in 244.29 s. The per-step measurements are in
 The expert comparison scores one-step candidates. At replay start the counter
 comes from native success. An imagined step uses the surrogate candidate, so
 the two counters can differ on these endpoints.
+
+## 2026-12-10 JST — WP4a banana, shelf place and controller precision
+
+The free-object adapter identifies the native task from its live object and
+fixture or takes an explicit task name. It works with native and bank-named
+resets. It obtains the loose body, fixture and ordered collider names from
+each task's parts manifest. A CPU check compiled the
+native entities and compared every selected object and fixture collider name,
+including order. Counts were 6 for box/bin, 25 for banana/plate and 41 for
+bowl/shelf. Per-world friction still begins with the 12 gripper colliders and
+ends with the table top. Each collider contributes its three MuJoCo coefficients.
+
+### Field layouts
+
+The 91 state and 63 delta columns, 7 actions, 39-column actor frame, five-frame
+history and first 102 input columns follow the WP2 table above. Context starts
+at input column 102. The training controller dtype is now an MDP setting.
+
+| Field | Banana context | Banana input | Shelf context | Shelf input |
+| --- | --- | --- | --- | --- |
+| fixture_position | 0–3 | 102–105 | 0–3 | 102–105 |
+| fixture_rotation | 3–9 | 105–111 | 3–9 | 105–111 |
+| body_mass | 9–17 | 111–119 | 9–17 | 111–119 |
+| body_inertia | 17–41 | 119–143 | 17–41 | 119–143 |
+| body_ipos | 41–65 | 143–167 | 41–65 | 143–167 |
+| geom_friction | 65–179 | 167–281 | 65–227 | 167–329 |
+| arm_damping | 179–186 | 281–288 | 227–234 | 329–336 |
+| arm_armature | 186–193 | 288–295 | 234–241 | 336–343 |
+| arm_frictionloss | 193–200 | 295–302 | 241–248 | 343–350 |
+| gripper_damping | 200–208 | 302–310 | 248–256 | 350–358 |
+| gripper_gain | 208–209 | 310–311 | 256–257 | 358–359 |
+| payload | 209–210 | 311–312 | 257–258 | 359–360 |
+| cabinet_D | 210–217 | 312–319 | 258–265 | 360–367 |
+
+| Task | Context | Model input | Critic |
+| --- | ---: | ---: | ---: |
+| banana | 217 | 319 | 503 |
+| shelf_place | 265 | 367 | 551 |
+
+### Task rewards and geometry
+
+Banana reaches for the expert's middle-section pinch. Its 39–51 mm opening
+band includes the measured 44.49–45.38 mm expert grasps. A held fruit earns
+transport toward the orientation-dependent expert goal, centred on the plate
+using its rotated footprint. Opening is rewarded near the plate when the
+footprint is centred and a hull sample is within 8 mm of the finite landing
+surface (5 mm expert gap plus 3 mm servo tolerance). Reaching stops there.
+Support for success still requires a sample within 1 mm of the plate.
+
+Shelf place reaches for the rim segment selected by the expert. The 4–14 mm
+opening band covers the observed 6.25–10.87 mm rim grasps and the pads must
+straddle bowl material. Away from the board the transport score includes the
+expert's 270 mm TCP carry height. Over the board it follows the foot-compensated
+landing goal. The held bowl can tilt during opening. Final success uses the
+native 10° upright limit, board footprint, ±3 mm bottom-centre height band and
+the support and release margins. Both tasks retain the 0.03 m/s and 0.5 rad/s
+imagined speed caps and the shared ten-step bonus. Their WP-D release tests
+require all four pads to clear every object collider enclosure by more than
+1 mm. The box task retains its separate 12-collider release test.
+
+The opening bonus has zero forward progress while the object is held. Its
+straight-through derivative spans the measured grasp band so the imagined actor
+can begin to open at the landing region. In the held-grasp tests the full reward
+derivative along increasing opening was +14.285712 reward/m at 45.044 mm for
+banana and +16.666668 reward/m at 6.564 mm for shelf. The derivative of this
+term is zero outside the landing region and after full opening credit.
+
+The closest bowl contact and banana hull point are selected without retaining
+all other candidates in the backward pass. Replaying WP-D's stored expert
+trajectories gave the original native-limit candidate counts: 11,757 joint
+positives and 21 native-only on 20,480 banana endpoints, and 3,817 joint
+positives and 25 native-only on 12,800 shelf endpoints. All exact state-based
+conditions matched. These are WP-D geometry checks on its original trajectories.
+
+### Actor rotations
+
+One shelf endpoint had a direct and reconstructed object-in-TCP rotation
+only 2.26e-7 rad apart. Principal axis-angle chose opposite axes at the half
+turn, giving a 5.90877 rad raw coordinate difference. The actor now chooses
+the quaternion whose largest-magnitude component is positive before computing
+axis-angle. This represents the exact orientation and moves the sign boundary
+away from the frequent top-down half turns. Actor angles can reach 3π/2. The
+world model still uses the principal rotation vector for physical increments.
+Real observations and imagination use the same actor function. Previously
+generated actor frames must be regenerated for this convention. The
+actor-loading contract records the sign convention in `coordinates`.
+
+### Setpoint precision
+
+The adapter takes the live controller's setpoint dtype. The standalone MDP
+defaults to the upstream evaluation dtype (FP64). Training uses the copied WP-B
+FP32 controller. The source SHA-256 of `proto/impedance.py` is
+`3751226511a4f41d399f570a236218946814bd0f415761a8e45aa6bbca830211`.
+The action and its graph helper are also copied from the tested WP-B prototype.
+
+The measured FP32 accumulator reached a maximum elementwise
+`abs(R.transpose(-1,-2) @ R - I)` of 2.82526e-5. Orthogonalizing its stored
+columns changes the real controller memory. The FP32 replica keeps both
+measured columns and reconstructs the third by cross product. The 3×3
+controller products retain native operation order across replay batch sizes and
+the MLP's TF32 settings. No additional replay columns are required.
+
+A 12,800-row FP32 diagnostic compared the same captured inputs and actions
+against the real FP32 endpoints. Eager max velocity error was 5.36325e-6.
+Default Triton floating-point contraction raised the compiled error to
+2.17376e-5 with 127 rows above 1e-5. With `TRITON_DEFAULT_FP_FUSION=0`,
+full-graph compilation gave 5.36977e-6 and zero rows above tolerance. Set
+this variable before compiling training transitions and use a fresh
+`TORCHINDUCTOR_CACHE_DIR` when changing it to avoid reusing earlier kernels.
+
+The fresh end-to-end runs used 32 scripted-relative and 32 random-walk
+worlds, layout seeds 17–80 and action seed 219. Each precision ran for 200
+policy steps. In both runs the previous action, clock and streak were exact.
+The eager command maxima were identical for the MLP TF32 switch off and on.
+The largest raw actor coordinate error was 2.86103e-6 in both cases.
+
+| Source and replica | Max position | Max rotation-column entry | Max velocity | Max tendon |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 training, eager | 0 | 1.46218e-7 | 8.94722e-6 | 6.85454e-7 |
+| FP32 training, fullgraph with fusion disabled | 5.96047e-8 | 1.46218e-7 | 8.94722e-6 | 6.85454e-7 |
+| FP64 evaluation, eager | 5.96047e-8 | 5.96047e-8 | 2.76929e-6 | 6.85454e-7 |
+
+### Reproduction
+
+Run from `proto/` with the sibling KUKA package and assets. The reference
+tests use that installed package throughout. Use fresh run and compiler cache
+directories when repeating the recorded runs.
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1
+P=../../CLab-kuka/.venv/bin/python
+"$P" -m pytest --rootdir=. -s -q test_setpoint_precision.py
+"$P" -m pytest --rootdir=. -s -q test_kuka_mdp.py::test_actor_axis_angle_across_half_turn test_free_object_rewards.py test_task_geometry.py
+"$P" -m pytest --rootdir=. -s -q --basetemp=../runs/wp4_experts test_free_object_mdp.py
+"$P" -m pytest --rootdir=. -s -q test_kuka_mdp.py::test_randomized_context_and_terminal_snapshot test_kuka_mdp.py::test_positive_candidate_survives_autoreset
+export TRITON_DEFAULT_FP_FUSION=0 TORCHINDUCTOR_COMPILE_THREADS=1
+export TORCHINDUCTOR_CACHE_DIR="$(mktemp -d)"
+"$P" test_free_object_mdp.py bench shelf_place
+"$P" test_free_object_mdp.py bench banana
+../../CLab-kuka/.venv/bin/ruff check ../src .
+```
+
+The precision nodes were run separately. Training passed in 81.64 s and
+evaluation passed in 58.38 s. The final CPU gradient, half-turn and geometry
+suite passed 19 tests in 8.31 s. The CPU kinematics and task geometry regressions
+passed 16 cases.
+
+The production task factory loaded the read-only actor contract without
+installing a recorder. Four live factory, randomized-physics and terminal
+snapshot tests passed in 18.08 s. In the positive-candidate test, an autoreset
+cleared both worlds' live counters. The saved terminal candidate was
+`[True, False]` and the saved streak was `[1, 0]`.
+In this prototype the tests call the KUKA capture installer explicitly. When
+moving the adapter into the training package, point the retained task factory's
+`configure_supermimic` at that installer.
+
+### Task acceptance
+
+Each mixed trace contains 12,800 real transitions (64 worlds × 200 steps).
+The object, fixture, TCP site and measured tendon supply the independent actor
+reference. The actor and integration maxima below are identical with TF32 on
+and off. The setpoint columns describe the upstream FP64 evaluation controller,
+with states stored in FP32. The dedicated training-dtype trace is reported above.
+
+| Maximum error on the mixed trace | Banana | Shelf place |
+| --- | ---: | ---: |
+| Raw actor frame | 3.33786e-6 | 1.43051e-6 |
+| Predicted fields after measured delta integration | 2.98023e-7 | 2.98023e-7 |
+| Setpoint position / rotation entries | 5.96046e-8 / 5.96046e-8 | 5.96046e-8 / 5.96046e-8 |
+| Setpoint velocity | 2.29944e-6 | 4.24916e-6 |
+| Tendon target | 6.85453e-7 | 6.85453e-7 |
+| Previous action / clock / success count | 0 / 0 / 0 | 0 / 0 / 0 |
+
+The expert audit used nominal dynamics, relative actions converted from the
+standard expert, layout seeds 0–255, and four batches of 64. It saves the full
+per-world states, native condition flags and speeds. Only active world-steps
+through the tenth consecutive native hit or episode horizon contribute. Shelf
+used the native graph step. Banana used the native eager step to preserve the
+plate sensor's 50-substep contact history.
+
+Shelf place yielded 63,382 joint negatives, 3 surrogate-only, 190 native-only
+and 2,370 joint positives over 65,945 active steps. All 256 experts completed
+the native hold. The three surrogate-only angular speeds were 0.10128, 0.10400
+and 0.10186 rad/s (native cap 0.1). All passed native x, y, height, tilt, linear
+speed, support and release. In all 190 native-only steps the sole failing
+imagined condition was pad clearance. In 130 cases the estimated clearance was
+positive and below 1 mm. In the other 60 the pad and a bowl enclosure overlapped
+or touched. The estimated signed gap ranged from −1.694 to +0.938 mm across
+182 episodes, with median +0.160 mm.
+
+Banana yielded 61,704 joint negatives, 384 surrogate-only, 182 native-only
+and 2,631 joint positives over 64,901 active steps. All 256 experts completed
+the native hold. Every surrogate-only step failed only the native angular-speed
+limit (measured 0.10014–0.49566 rad/s). Every native-only step failed only the
+imagined release clearance. The estimated gap was positive but below 1 mm in 56
+cases and nonpositive in 126. The median was −0.732 mm (range −7.206 to +0.997 mm).
+There were zero disagreements attributable to the native plate-contact history,
+height, footprint, robot touch or linear speed on these rollouts.
+
+Both audits reconstructed their combined candidates from the individual
+conditions with zero mismatches. A final CPU replay of the four banana
+cohorts matched every GPU disagreement by layout seed, step, direction and
+failed condition (566/566).
+
+Both task MDPs also completed one unchanged eight-step world-model update
+and one 16-step actor/critic update on 20 × 8 rows of their respective
+mixed traces. This CPU interface test used the same small MLPs, seed and
+zero replay reward placeholders as WP2. World-model loss and policy gradient
+norm were 24.206326 / 0.024394 for banana and 27.342901 / 0.037927 for shelf.
+
+The gradient test differentiated a 16-step return through a randomly
+initialized world model on four worlds, with seven action dimensions per
+step. The table reports the CUDA derivatives on the final implementation.
+
+| Task | Finite derivatives | Max absolute derivative | Min absolute gripper derivative at zero | Min absolute saturated pose derivative |
+| --- | ---: | ---: | ---: | ---: |
+| banana | 448/448 | 0.29774204 | 1.1177215e-4 | 0.0046443148 |
+| shelf_place | 448/448 | 1.5386305 | 3.096927e-5 | 0.0046443148 |
+
+### Compiled transition timing
+
+Each measurement includes inputs, integration, reward with the action bound,
+termination and history advancement for 4,096 rows. The MLP is excluded.
+Both runs used an FP32 replica, `torch.compile(fullgraph=True)`, fusion disabled,
+three warmups per mode and ten alternating CUDA-event samples per mode.
+Both timings were contended. The RTX 4090 reported 100% utilization immediately
+before launch with three other compute processes for banana and five for shelf.
+The exclusive GPU lock was absent before both launches.
+
+| Task | Eager median [range], ms | Compiled median [range], ms | Peak PyTorch allocation |
+| --- | --- | --- | ---: |
+| banana | 120.612 [56.935, 163.932] | 21.319 [16.795, 30.503] | 199.8 MiB |
+| shelf_place | 120.367 [66.079, 137.389] | 37.543 [31.271, 51.796] | 192.9 MiB |
+
+For both tasks, eager and compiled maxima by output were 2.981e-8 for model
+inputs, 5.961e-8 for the next state, 3.815e-6 for reward, zero for termination
+and 1.193e-6 for the observation. The initial banana compile failed because
+AOT assigned duplicate constant sources to repeated accesses of the hull
+tensor. Caching the hull and its footprint centre as a tuple resolved the
+full-graph compile. Fresh compilation and benchmarking took 108.92 s for
+banana and 115.00 s for shelf.

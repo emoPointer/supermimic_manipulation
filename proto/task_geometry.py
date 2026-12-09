@@ -147,6 +147,11 @@ def pad_gaps_at_pose(pads, pose, boxes):
     delta = (inverse @ (centres[:, None] - pad_pos[:, :, None]).unsqueeze(-1)).squeeze(-1)
     relative = inverse @ part_rot[:, None]
     ha, hb = pad_half.unsqueeze(-2), half
+    return _obb_pair_gap(delta, relative, ha, hb).amin(-1)
+
+
+def _obb_pair_gap(delta, relative, ha, hb):
+    """Signed SAT distance for paired OBBs with the displacement expressed in the first OBB."""
     a_faces = delta.abs() - ha - (relative.abs() @ hb.unsqueeze(-1)).squeeze(-1)
     b_faces = (
         (relative.transpose(-1, -2) @ delta.unsqueeze(-1)).squeeze(-1).abs()
@@ -155,7 +160,7 @@ def pad_gaps_at_pose(pads, pose, boxes):
     )
     # Nine edge cross products. Parallel edges yield no axis and must not masquerade
     # as a zero gap when boxes overlap.
-    basis = torch.eye(3, dtype=obj_pos.dtype, device=obj_pos.device)[:, None, :]
+    basis = torch.eye(3, dtype=delta.dtype, device=delta.device)[:, None, :]
     cross = torch.linalg.cross(
         basis.expand(*relative.shape[:-2], 3, 3, 3),
         relative.transpose(-1, -2).unsqueeze(-3).expand(*relative.shape[:-2], 3, 3, 3),
@@ -168,7 +173,31 @@ def pad_gaps_at_pose(pads, pose, boxes):
     radii_b = ((axes @ relative).abs() @ hb.unsqueeze(-1)).squeeze(-1)
     edge_gaps = (projection - radii_a - radii_b).masked_fill(length <= 1e-7, -torch.inf)
     gap = torch.maximum(a_faces.amax(-1), b_faces.amax(-1))
-    return torch.maximum(gap, edge_gaps.amax(-1)).amin(-1)
+    return torch.maximum(gap, edge_gaps.amax(-1))
+
+
+def _minimum_piece_gap(probes, pose, boxes):
+    """Select the closest pair in small blocks; differentiate only its signed distance."""
+    p, R, half = probes
+    obj, rot = pose
+    c_local, h, r_local = boxes
+    c = obj[:, None] + c_local @ rot.mT
+    B = rot[:, None] @ r_local
+    # The shelf has 37 bowl colliders. A 16-step tape of every cross-axis
+    # test at 4,096 worlds would dwarf the learned transition network.
+    with torch.no_grad():
+        distances = []
+        for k in range(0, h.shape[0], 8):
+            chunk = slice(k, k + 8)
+            inv = R.mT[:, :, None]
+            t = (inv @ (c[:, None, chunk] - p[:, :, None]).unsqueeze(-1)).squeeze(-1)
+            distances.append(_obb_pair_gap(t, inv @ B[:, None, chunk], half[:, None], h[chunk]))
+        pair = torch.cat(distances, dim=-1).flatten(1).argmin(-1)
+    probe, piece = pair // h.shape[0], pair % h.shape[0]
+    row = torch.arange(obj.shape[0], device=obj.device)
+    inv = R[row, probe].mT
+    t = (inv @ (c[row, piece] - p[row, probe]).unsqueeze(-1)).squeeze(-1)
+    return _obb_pair_gap(t, inv @ B[row, piece], half[probe], h[piece])
 
 
 def box_grasp_pose(obj_pos, obj_quat):
@@ -245,9 +274,14 @@ def banana_grasp_pose(obj_pos, obj_quat):
 
 
 @cache
-@torch.inference_mode(False)
-def _banana_hull(device, dtype):
-    return torch.tensor(banana.HULL_POINTS, dtype=dtype, device=device)
+@torch.compiler.assume_constant_result
+def _banana_geometry(device, dtype):
+    """Cache the scan landmarks together so repeated AOT calls own distinct output slots."""
+    with torch.inference_mode(False):
+        return (
+            torch.tensor(banana.HULL_POINTS, dtype=dtype, device=device),
+            torch.tensor(banana.FOOTPRINT_CENTRE, dtype=dtype, device=device),
+        )
 
 
 def _banana_surface(radius):
@@ -260,11 +294,16 @@ def _banana_surface(radius):
 def banana_goal(obj_quat, fixture_pos):
     """Centre the rotated footprint and solve for the root height clearing every hull vertex."""
     rot = quat_matrix(obj_quat)
-    points = _banana_hull(obj_quat.device, obj_quat.dtype) @ rot.transpose(-1, -2)
-    centre = rot @ fixture_pos.new_tensor(banana.FOOTPRINT_CENTRE)
+    hull, footprint = _banana_geometry(obj_quat.device, obj_quat.dtype)
+    centre = rot @ footprint
     xy = fixture_pos[:, :2] - centre[:, :2]
-    radius = (points[..., :2] + xy[:, None] - fixture_pos[:, None, :2]).norm(dim=-1)
-    z = fixture_pos[:, 2] + ((_banana_surface(radius) - points[..., 2]).amax(-1) + banana.PLACE_GAP)
+    with torch.no_grad():
+        points = hull @ rot.mT
+        radius = (points[..., :2] + xy[:, None] - fixture_pos[:, None, :2]).norm(dim=-1)
+        lowest = (_banana_surface(radius) - points[..., 2]).argmax(-1)
+    point = (rot @ hull[lowest].unsqueeze(-1)).squeeze(-1)
+    radius = (point[..., :2] + xy - fixture_pos[:, :2]).norm(dim=-1)
+    z = fixture_pos[:, 2] + (_banana_surface(radius) - point[..., 2] + banana.PLACE_GAP)
     return torch.cat((xy, z[:, None]), -1), None
 
 
@@ -282,17 +321,31 @@ def banana_success_geometry(obj_pos, fixture_pos, linear_vel, angular_vel):
     return _simple_geometry(banana_success_margins(obj_pos, fixture_pos, linear_vel, angular_vel))
 
 
+def banana_surface_gap(obj_pos, obj_quat, fixture_pos, fixture_quat):
+    """Minimum hull-sample discrepancy from the finite plate surface, in metres."""
+    rot = quat_matrix(obj_quat)
+    hull, _ = _banana_geometry(obj_quat.device, obj_quat.dtype)
+    fixture_rot = quat_matrix(fixture_quat)
+    delta = obj_pos - fixture_pos
+
+    def surface_distance(points):
+        r = points[..., :2].norm(dim=-1)
+        return torch.maximum((points[..., 2] - _banana_surface(r)).abs(), r - banana.RIM_R)
+
+    with torch.no_grad():
+        points = (delta[:, None] + hull @ rot.mT) @ fixture_rot
+        nearest = surface_distance(points).argmin(-1)
+    point = delta + (rot @ hull[nearest].unsqueeze(-1)).squeeze(-1)
+    return surface_distance((fixture_rot.mT @ point.unsqueeze(-1)).squeeze(-1))
+
+
 def banana_contact_margins(obj_pos, obj_quat, fixture_pos, fixture_quat, pads):
     """Vertex proximity to the finite plate floor/rim profile; collision history is unobserved."""
-    rot = quat_matrix(obj_quat)
-    points = (obj_pos - fixture_pos)[:, None] + _banana_hull(
-        obj_quat.device, obj_quat.dtype
-    ) @ rot.transpose(-1, -2)
-    points = points @ quat_matrix(fixture_quat)
-    r = points[..., :2].norm(dim=-1)
-    gap = torch.maximum((points[..., 2] - _banana_surface(r)).abs(), r - banana.RIM_R).amin(-1)
+    gap = banana_surface_gap(obj_pos, obj_quat, fixture_pos, fixture_quat)
     released = (
-        pad_gaps(pads, obj_pos, obj_quat, part_boxes_on("banana", "banana", obj_pos)).amin(-1)
+        _minimum_piece_gap(
+            pads, (obj_pos, quat_matrix(obj_quat)), part_boxes_on("banana", "banana", obj_pos)
+        )
         - 0.001
     )
     return dict(supported=0.001 - gap, released=released)
@@ -372,8 +425,8 @@ def shelf_contact_margins(obj_pos, obj_quat, fixture_pos, fixture_quat, pads):
         half,
     )
     pose = obj_pos, quat_matrix(obj_quat)
-    shelf_gap = pad_gaps_at_pose(solid, pose, bowl).amin(-1)
-    pad_gap = pad_gaps_at_pose(pads, pose, bowl).amin(-1)
+    shelf_gap = _minimum_piece_gap(solid, pose, bowl)
+    pad_gap = _minimum_piece_gap(pads, pose, bowl)
     return dict(supported=0.001 - shelf_gap, released=pad_gap - 0.001)
 
 

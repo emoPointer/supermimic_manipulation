@@ -11,8 +11,10 @@ cache and MuJoCo's log may be written in the working directory.
 
 import csv
 import statistics
+import sys
 from collections import Counter
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -61,7 +63,7 @@ def _relative_env_cfg(task, worlds=64):
 
 
 def _expert_action(expert, arm):
-    absolute = expert.act().double()
+    absolute = expert.act().to(arm.controller.setpoint_position.dtype)
     p, R = arm.controller.tcp_pose(arm.joint_state()[0])
     delta_p = (absolute[:, :3] - p) / arm.cfg.position_scale
     delta_R = rotation_from_vector(absolute[:, 3:6]) @ R.mT
@@ -69,19 +71,18 @@ def _expert_action(expert, arm):
     return torch.cat((delta_p.clamp(-1, 1), delta_r.clamp(-1, 1), absolute[:, 6:]), -1).float()
 
 
-def _direct_actor_frame(env):
-    from kuka_mdp import actor_frame
+def _direct_actor_inputs(env, entities):
     from mjlab.utils.lab_api.math import matrix_from_quat
 
-    box, bin_ = (env.scene[name].data for name in ("box", "bin"))
+    obj, fixture = (env.scene[name].data for name in entities)
     arm = arm_term(env)
     site = env.sim.mj_model.site("robot/" + names.TCP_SITE).id
     tendon = env.sim.mj_model.tendon("robot/" + names.GRIPPER_TENDON).id
-    return actor_frame(
-        box.root_link_pos_w,
-        matrix_from_quat(box.root_link_quat_w),
-        bin_.root_link_pos_w,
-        matrix_from_quat(bin_.root_link_quat_w),
+    return (
+        obj.root_link_pos_w,
+        matrix_from_quat(obj.root_link_quat_w),
+        fixture.root_link_pos_w,
+        matrix_from_quat(fixture.root_link_quat_w),
         env.action_manager.action,
         arm.joint_state()[0],
         env.sim.data.ten_length[:, tendon, None],
@@ -90,7 +91,34 @@ def _direct_actor_frame(env):
     )
 
 
-def _mixed_trace(env, task, adapter):
+def _direct_actor_frame(env, entities=("box", "bin")):
+    from kuka_mdp import actor_frame
+
+    return actor_frame(*_direct_actor_inputs(env, entities))
+
+
+def test_actor_axis_angle_across_half_turn():
+    from kuka_mdp import actor_frame, rotation_vector
+
+    axis = torch.tensor([0.94, 0.34, 0.0003], dtype=torch.float64)
+    axis = axis / axis.norm()
+    angles = axis.new_tensor([torch.pi - 1e-7, torch.pi + 1e-7])
+    rotations = rotation_from_vector(angles[:, None] * axis)
+    pos = axis.new_zeros(2, 3)
+    joints = axis.new_zeros(2, 7)
+    basis = torch.eye(3, dtype=axis.dtype).expand_as(rotations)
+    frame = actor_frame(pos, basis, pos, basis, joints, joints, joints[:, :1], pos, rotations)
+    tcp_angle = frame[:, 24:27]
+    torch.testing.assert_close(tcp_angle, angles[:, None] * axis, atol=2e-14, rtol=0)
+    torch.testing.assert_close(rotation_from_vector(tcp_angle), rotations, atol=2e-14, rtol=0)
+    principal = rotation_vector(rotations)
+    torch.testing.assert_close(principal[0], -principal[1], atol=2e-14, rtol=0)
+    torch.testing.assert_close(rotation_from_vector(principal), rotations, atol=2e-14, rtol=0)
+
+
+def _mixed_trace(env, task, adapter, entities=("box", "bin"), direct_readings=None):
+    from kuka_mdp import actor_frame
+
     rng = torch.Generator(device=env.device).manual_seed(219)
     reset_episodes(env, list(range(17, 17 + env.num_envs)))
     expert, arm = task.expert(env), arm_term(env)
@@ -109,7 +137,10 @@ def _mixed_trace(env, task, adapter):
         action[:random_rows] = noise
         env.step(action)
         s1, _ = adapter.read()
-        rows.append((s, action, s1, c, _direct_actor_frame(env)))
+        direct = _direct_actor_inputs(env, entities)
+        if direct_readings is not None:
+            direct_readings.append(tuple(x.clone() for x in direct))
+        rows.append((s, action, s1, c, actor_frame(*direct)))
     return tuple(torch.stack(column) for column in zip(*rows, strict=True))
 
 
@@ -379,14 +410,46 @@ def test_box_grasp_release_and_success():
     torch.testing.assert_close(done, s.new_tensor((0, 1, 1, 1)))
 
 
+def _task_factory(task_name, monkeypatch):
+    """Bind the proto module to the checked-in production task factory for this test."""
+    import capture
+
+    import clab
+    import clab.tasks
+
+    # The installed core provides the hardware and native tasks; this checkout
+    # supplies the SuperMimic factory until the core is vendored.
+    source = Path(__file__).resolve().parents[1] / "src" / "clab"
+    for package, path in ((clab, source), (clab.tasks, source / "tasks")):
+        monkeypatch.setattr(package, "__path__", [*package.__path__, str(path)])
+    from clab.tasks.base import ManipulationTask
+
+    monkeypatch.setitem(sys.modules, f"clab.tasks.{task_name}.supermimic", capture)
+    task = ManipulationTask()
+    task.name = task_name
+    task.supermimic_adapter = "KukaAdapter"
+    return task
+
+
+@pytest.mark.parametrize(
+    ("task_name", "obj", "fixture", "task_colliders"),
+    (
+        ("box_in_bin", "box", "bin", 6),
+        ("banana", "banana", "plate", 25),
+        ("shelf_place", "bowl", "shelf", 41),
+    ),
+)
 @torch.inference_mode()
-def test_randomized_context_and_terminal_snapshot():
-    from capture import KukaAdapter, NativeSuccessHold, install_capture
+def test_randomized_context_and_terminal_snapshot(
+    task_name, obj, fixture, task_colliders, monkeypatch
+):
+    from capture import NativeSuccessHold, install_capture
     from clab.eval.dynamics import EvalDynamics, EvalDynamicsCfg
     from mjlab.managers.termination_manager import TerminationTermCfg
 
-    task = load_task("box_in_bin")
+    task = load_task(task_name)
     cfg = _relative_env_cfg(task, worlds=2)
+    cfg.events["reset_from_bank"] = cfg.events.pop("reset")
     cfg.auto_reset = True
     cfg.terminations = {
         "success": TerminationTermCfg(func=NativeSuccessHold, params={"predicate": task.success}),
@@ -399,16 +462,24 @@ def test_randomized_context_and_terminal_snapshot():
     try:
         seeds = [47, 53]
         reset_episodes(env, seeds)
-        adapter = KukaAdapter(env)
+        factory = _task_factory(task_name, monkeypatch)
+        recorder = env.recorder_manager
+        contract = factory.supermimic_contract(env)
+        assert not hasattr(env, "_kuka_mdp_capture") and env.recorder_manager is recorder
+        adapter = factory.make_supermimic_adapter(env)
         mdp = adapter.mdp
+        assert mdp.contract() == contract and contract["task"] == task_name
+        assert "largest quaternion component positive" in contract["coordinates"]
         _, nominal = adapter.read()
+        assert nominal.shape == (2, 103 + 3 * (12 + task_colliders + 1))
+        body = f"{obj}/{obj}"
         dr = EvalDynamics(env, EvalDynamicsCfg())
         params = [dr.sample(seed) for seed in seeds]
         dr.apply(params)
         _, randomized = adapter.read()
         c = mdp.context.get
         mass_factor = c(nominal, "body_mass").new_tensor(
-            [[p["objects"]["box/box"]["mass"], *p["link_mass"]] for p in params]
+            [[p["objects"][body]["mass"], *p["link_mass"]] for p in params]
         )
         torch.testing.assert_close(
             c(randomized, "body_mass"), c(nominal, "body_mass") * mass_factor
@@ -420,7 +491,7 @@ def test_randomized_context_and_terminal_snapshot():
             c(randomized, "body_inertia").reshape(2, 8, 3), inertia * mass_factor[:, :, None]
         )
         com = c(nominal, "body_ipos").clone()
-        com[:, :3] += randomized.new_tensor([p["objects"]["box/box"]["com"] for p in params])
+        com[:, :3] += randomized.new_tensor([p["objects"][body]["com"] for p in params])
         torch.testing.assert_close(c(randomized, "body_ipos"), com)
         for field, key in (
             ("arm_armature", "joint_armature"),
@@ -436,7 +507,7 @@ def test_randomized_context_and_terminal_snapshot():
         friction[:, pads] *= randomized.new_tensor([p["finger_friction"] for p in params])[
             :, None, None
         ]
-        # The box, bin and table follow the twelve finger collision geoms.
+        # The object, fixture and table follow the twelve finger collision geoms.
         friction[:, len(mdp.gripper.geom_ids) :] *= randomized.new_tensor(
             [p["surface_friction"] for p in params]
         )[:, None, None]
@@ -448,14 +519,14 @@ def test_randomized_context_and_terminal_snapshot():
         post = adapter.post_step()
         live, _ = adapter.read()
         torch.testing.assert_close(post, live, atol=1e-6, rtol=0)
-        box = env.scene["box"].data
+        physical = env.scene[obj].data
         torch.testing.assert_close(
             mdp.state.get(live, "object_velocity"),
-            torch.cat((box.root_link_lin_vel_w, box.root_link_ang_vel_w), dim=-1),
+            torch.cat((physical.root_link_lin_vel_w, physical.root_link_ang_vel_w), dim=-1),
             atol=1e-5,
             rtol=0,
         )
-        direct = _direct_actor_frame(env)
+        direct = _direct_actor_frame(env, (obj, fixture))
         history = direct.repeat(1, 5)
         assert adapter.validate_observation(live, randomized, history) <= 1e-5
         _, _, _, timeout, _ = env.step(a)
@@ -470,7 +541,7 @@ def test_randomized_context_and_terminal_snapshot():
         surrogate, native = adapter.candidate_comparison(post, randomized)
         assert not (surrogate | native).any()
         print(
-            "2 randomized worlds: all 11 physical context fields verified;"
+            f"{task_name}, 2 randomized worlds: all 11 physical context fields verified;"
             " two terminal snapshots retained through autoreset",
             flush=True,
         )
@@ -478,15 +549,47 @@ def test_randomized_context_and_terminal_snapshot():
         env.close()
 
 
-def _rollout_inputs(rows, device):
+@torch.inference_mode()
+def test_positive_candidate_survives_autoreset():
+    from capture import KukaAdapter, NativeSuccessHold, install_capture
+    from mjlab.managers.termination_manager import TerminationTermCfg
+
+    cfg = _relative_env_cfg(load_task("banana"), worlds=2)
+    cfg.auto_reset = True
+    cfg.terminations = {
+        "success": TerminationTermCfg(
+            func=NativeSuccessHold,
+            params={"predicate": lambda env: torch.arange(env.num_envs, device=env.device) == 0},
+        ),
+        "one_step": TerminationTermCfg(func=lambda env: env.episode_length_buf >= 1, time_out=True),
+    }
+    install_capture(cfg)
+    env = ManagerBasedRlEnv(cfg, device="cuda:0")
+    try:
+        reset_episodes(env, [47, 53])
+        adapter = KukaAdapter(env)
+        _, context = adapter.read()
+        env.step(torch.zeros(2, 7, device=env.device))
+        post = adapter.post_step()
+        _, native = adapter.candidate_comparison(post, context)
+        assert native.tolist() == [True, False]
+        assert adapter.mdp.state.get(post, "success_count").flatten().tolist() == [1, 0]
+        assert not adapter.native_candidate.any()
+        assert not adapter.mdp.state.get(adapter.read()[0], "success_count").any()
+    finally:
+        env.close()
+
+
+def _rollout_inputs(rows, device, mdp=None):
     from box_in_bin_mdp import BoxInBinMDP
     from capture import BOX_CONTEXT_FIELDS
     from clab.cell.robot import robot_spec
     from kinematics import GripperKinematics, IiwaKinematics
     from kuka_mdp import Fields, matrix_to_six
 
-    gripper = GripperKinematics(robot_spec(actuation="torque").compile(), prefix="")
-    mdp = BoxInBinMDP(gripper, Fields(BOX_CONTEXT_FIELDS))
+    if mdp is None:
+        gripper = GripperKinematics(robot_spec(actuation="torque").compile(), prefix="")
+        mdp = BoxInBinMDP(gripper, Fields(BOX_CONTEXT_FIELDS))
     s = torch.zeros(rows, mdp.state_dim, device=device)
     c = torch.zeros(rows, mdp.context_dim, device=device)
     rng = torch.Generator(device=device).manual_seed(621)
@@ -509,8 +612,13 @@ def _rollout_inputs(rows, device):
 
 @pytest.mark.parametrize("device", ("cpu", "cuda"))
 def test_imagined_gradients(device):
+    _check_imagined_gradients(_rollout_inputs(4, device))
+
+
+def _check_imagined_gradients(inputs):
     torch.manual_seed(87)
-    mdp, s, c = _rollout_inputs(4, device)
+    mdp, s, c = inputs
+    device = s.device
     mlp = torch.nn.Sequential(
         torch.nn.Linear(mdp.input_dim, 64), torch.nn.SiLU(), torch.nn.Linear(64, mdp.delta_dim)
     ).to(device)
@@ -545,8 +653,8 @@ def test_imagined_gradients(device):
     assert grad[:, 0, 6].abs().min() > 0 and grad[:, 1:3].abs().min() > 0
 
 
-def benchmark_imagination():
-    mdp, s, c = _rollout_inputs(4096, "cuda")
+def benchmark_imagination(mdp=None):
+    mdp, s, c = _rollout_inputs(4096, "cuda", mdp)
     obs = mdp.observe(s, c).repeat(1, 5)
     torch.manual_seed(151)
     a = torch.randn(4096, 7, device=s.device)
