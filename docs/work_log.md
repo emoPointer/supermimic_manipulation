@@ -1940,3 +1940,70 @@ On 12,800 recorded door rows the old TF32 path reached 5.47e-4; the
 full-precision reference reached 8.94e-7. On the 12,800 knob rows the
 maximum was 9.02e-7 in both modes. The new regression exercises native
 key and goal frames at 1,024 rows for both tasks.
+
+The corrected checkout `1464072` then completed
+`clab train supermimic --task door_open --num-envs 1024 --iterations 3
+--world-model-only-iterations 1 --seed 0 --log-interval 1
+--reset-bank runs/wpp1/wp4-banks/door_open_tiny.pt`, followed by the
+door save/reload smoke and both CUDA-width hinge regression cases. Final
+synchronized phases were 1.4564 s collection, 0.6011 s world model,
+0.3302 s actor including backward and optimizer, 0.0518 s critic and
+0.2592 s diagnostics/logging. First model/actor phases including
+compilation were 58.46 and 90.28 s. At 4,096 × 16 the door actor used
+22.7% of collection time. Its native error was 5.96e-7; 96,256 real
+transitions, 57 model updates and two policy updates completed with zero
+divergences, physics and contact-match overflows, and zero recompiles after
+warm-up. The process peaked at 19,478 MiB with 3,287 MiB free. The door
+smoke reloaded and updated with an error of 5.36e-7. Both CUDA native-pose
+regressions passed. The full CPU check on this tree reported 146 passed,
+19 GPU cases deselected and 11 warnings. Raw outputs are under
+`runs/wpp1/wp4bench/door-corrected-1024`, `door-corrected-smoke` and
+`runs/wpp1/hinge-door-corrected.log`.
+
+## 2026-12-10 JST — matched 50-iteration box loss curves
+
+All five 255-input runs completed 50 iterations, 950 world-model updates and
+577,536 real transitions at 1,024 worlds. Each used a fresh process, seed 0,
+the same full bank and source `4dbc7d6`. The later startup and precise
+collider-product fixes affect banana and door. No run in this comparison
+used either task. SHA-256 prefixes were identical for the five sets of
+`agent.yaml / mdp.json / env.yaml`: `61b6bd96 / 7f7348d4 / 783b0b2f`.
+Only `compile_world_model` and `compile_policy_update` differed among the
+resolved RunConfig fields. None of the trials recorded divergent transitions,
+contact-match or physics overflows.
+
+```bash
+# Run once per trial in its exclusive GPU slot, pointing PYTHONPATH at
+# the source from git archive 4dbc7d6. Use --no-compile for the eager trials.
+.venv/bin/python -P tests/learning_gate.py --task box_in_bin \
+  --reset-bank banks/box_in_bin/train.pt --num-envs 1024 --iterations 50 \
+  --seed 0 --output runs/wpp1/6d/matched-compiled
+MPLBACKEND=Agg .venv/bin/python runs/wpp1/compare.py \
+  runs/wpp1/6d/matched-{eager-1,eager-2,eager-3,compiled,compiled-2} runs/wpp1/6d
+```
+
+| Trial | Iteration 1 loss | Iteration 50 loss | Wall time (s) |
+| --- | ---: | ---: | ---: |
+| Eager 1 | 22.6613 | 1.7223 | 353.83 |
+| Eager 2 | 22.3973 | 1.9850 | 353.04 |
+| Eager 3 | 22.7210 | 1.8707 | 350.88 |
+| Compiled 1 | 22.5356 | 1.8366 | 112.72 |
+| Compiled 2 | 22.3257 | 1.8403 | 112.05 |
+
+The 50-point RMS log-loss distances between eager repeats were
+0.049331, 0.054536 and 0.056073. Compiled repeats differed by 0.048351.
+Cross-mode distances ranged from 0.044665 to 0.056160, median 0.052090
+(eager median 0.054536). The maximum cross-mode distance exceeded the
+largest eager-repeat distance by 0.000086. The distance between mean log
+curves was 0.034132 versus the estimated repeat-noise scale of 0.032551,
+a ratio of 1.049. As a descriptive check, four of the ten possible
+assignments of two of these five complete curves to the compiled group
+had equally large or larger group-mean distances. The observed difference
+is on the scale of repeat variation; five runs give limited precision
+for an equivalence bound.
+
+The first attempt at eager trial 3 encountered a second GPU PID from a
+desktop codec probe. The exclusive monitor stopped that attempt. The table
+uses its fresh, fully exclusive retry (monitor `matrix-eager-3-r2`).
+The completed 50×5 measurements and all ten pairwise distances are in
+`runs/wpp1/6d/{curve-all.csv,curve-all.png,comparison.txt}`.
