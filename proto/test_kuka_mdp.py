@@ -2,7 +2,8 @@
 
 From proto/ with CLab-kuka's environment active and CUDA available, run
 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest --rootdir=. -s -q test_kuka_mdp.py`.
-Run `python test_kuka_mdp.py` for the eager and compiled 4,096-row GPU timing.
+Run `TRITON_DEFAULT_FP_FUSION=0 python test_kuka_mdp.py` with a fresh Inductor
+cache for the eager and compiled 4,096-row FP32 training transition.
 The environment uses CLab's 20 Hz impedance policy step. Poses are in
 iiwa_link_0, lengths in metres and angles in radians. The expert comparison
 writes a per-step disagreement CSV in pytest's temporary directory. Pytest's
@@ -14,6 +15,7 @@ import statistics
 import sys
 from collections import Counter
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -91,10 +93,13 @@ def _direct_actor_inputs(env, entities):
     )
 
 
-def _direct_actor_frame(env, entities=("box", "bin")):
+def _direct_actor_frame(env, entities=("box", "bin"), direct_readings=None):
     from kuka_mdp import actor_frame
 
-    return actor_frame(*_direct_actor_inputs(env, entities))
+    direct = _direct_actor_inputs(env, entities)
+    if direct_readings is not None:
+        direct_readings.append(tuple(x.clone() for x in direct))
+    return actor_frame(*direct)
 
 
 def test_actor_axis_angle_across_half_turn():
@@ -116,9 +121,21 @@ def test_actor_axis_angle_across_half_turn():
     torch.testing.assert_close(rotation_from_vector(principal), rotations, atol=2e-14, rtol=0)
 
 
-def _mixed_trace(env, task, adapter, entities=("box", "bin"), direct_readings=None):
-    from kuka_mdp import actor_frame
-
+def _mixed_trace(
+    env,
+    task,
+    adapter,
+    entities=("box", "bin"),
+    direct_readings=None,
+    *,
+    frame_reader=None,
+    step=None,
+):
+    if frame_reader is None:
+        frame_reader = partial(
+            _direct_actor_frame, entities=entities, direct_readings=direct_readings
+        )
+    step = env.step if step is None else step
     rng = torch.Generator(device=env.device).manual_seed(219)
     reset_episodes(env, list(range(17, 17 + env.num_envs)))
     expert, arm = task.expert(env), arm_term(env)
@@ -135,12 +152,9 @@ def _mixed_trace(env, task, adapter, entities=("box", "bin"), direct_readings=No
         noise[:, :3] = 0.50 * noise[:, :3] + (center[:random_rows] - p) / 0.04
         noise[:, 3:6] = 0.40 * noise[:, 3:6] + rotvec(home_R[:random_rows] @ R.mT) / 0.15
         action[:random_rows] = noise
-        env.step(action)
+        step(action)
         s1, _ = adapter.read()
-        direct = _direct_actor_inputs(env, entities)
-        if direct_readings is not None:
-            direct_readings.append(tuple(x.clone() for x in direct))
-        rows.append((s, action, s1, c, actor_frame(*direct)))
+        rows.append((s, action, s1, c, frame_reader(env)))
     return tuple(torch.stack(column) for column in zip(*rows, strict=True))
 
 
@@ -163,8 +177,9 @@ def _check_mixed(mdp, trace):
 
     features = mdp.inputs(state, action, context)
     g, f = mdp.state.get, mdp.input.get
-    torch.testing.assert_close(features[:, :82], state[:, :82], rtol=0, atol=0)
-    torch.testing.assert_close(features[:, 102:], context, rtol=0, atol=0)
+    model_end = mdp.state.slices["previous_action"].start
+    torch.testing.assert_close(features[:, :model_end], state[:, :model_end], rtol=0, atol=0)
+    torch.testing.assert_close(features[:, -mdp.context_dim :], context, rtol=0, atol=0)
     measured_turn = rotation_vector(
         six_to_matrix(g(post, "setpoint_rotation").double())
         @ six_to_matrix(g(state, "setpoint_rotation").double()).mT
@@ -205,6 +220,7 @@ def _check_mixed(mdp, trace):
     assert state_err[: mdp.state.slices["command_velocity"].stop].max() <= 1e-6
     assert state_err[mdp.state.slices["previous_action"].start :].max() == 0
     assert state_err.max() <= 1e-5
+    return field_errors
 
 
 @torch.inference_mode()
@@ -589,7 +605,7 @@ def _rollout_inputs(rows, device, mdp=None):
 
     if mdp is None:
         gripper = GripperKinematics(robot_spec(actuation="torque").compile(), prefix="")
-        mdp = BoxInBinMDP(gripper, Fields(BOX_CONTEXT_FIELDS))
+        mdp = BoxInBinMDP(gripper, Fields(BOX_CONTEXT_FIELDS), controller_dtype=torch.float32)
     s = torch.zeros(rows, mdp.state_dim, device=device)
     c = torch.zeros(rows, mdp.context_dim, device=device)
     rng = torch.Generator(device=device).manual_seed(621)
@@ -619,6 +635,7 @@ def _check_imagined_gradients(inputs):
     torch.manual_seed(87)
     mdp, s, c = inputs
     device = s.device
+    initial = s
     mlp = torch.nn.Sequential(
         torch.nn.Linear(mdp.input_dim, 64), torch.nn.SiLU(), torch.nn.Linear(64, mdp.delta_dim)
     ).to(device)
@@ -642,7 +659,8 @@ def _check_imagined_gradients(inputs):
         alive = alive * (1 - done)
         obs = mdp.advance_obs(obs, post, a[t], c)
         s = post
-    (grad,) = torch.autograd.grad(ret.sum(), a)
+    variables = (a, initial) if initial.requires_grad else (a,)
+    grad, *initial_grad = torch.autograd.grad(ret.sum(), variables)
     print(
         f"{device} 16-step action derivatives finite={grad.isfinite().sum().item()}/{grad.numel()} "
         f"max_abs={grad.abs().max().item():.8g} boundary_grip_min_abs="
@@ -651,10 +669,14 @@ def _check_imagined_gradients(inputs):
     )
     assert grad.isfinite().all() and obs.isfinite().all()
     assert grad[:, 0, 6].abs().min() > 0 and grad[:, 1:3].abs().min() > 0
+    return initial_grad
 
 
 def benchmark_imagination(mdp=None):
-    mdp, s, c = _rollout_inputs(4096, "cuda", mdp)
+    benchmark_transition(*_rollout_inputs(4096, "cuda", mdp))
+
+
+def benchmark_transition(mdp, s, c):
     obs = mdp.observe(s, c).repeat(1, 5)
     torch.manual_seed(151)
     a = torch.randn(4096, 7, device=s.device)
@@ -700,6 +722,23 @@ def benchmark_imagination(mdp=None):
     print(f"max_abs_by_output={errors}", flush=True)
     for x, y in zip(compiled, eager, strict=True):
         torch.testing.assert_close(x, y, atol=1e-4, rtol=1e-4)
+
+
+def test_actor_axis_at_a_half_turn():
+    """Independent float32 readings either side of pi keep the same actor axis."""
+    import math
+
+    from kuka_mdp import actor_frame
+
+    angles = torch.tensor([math.pi - 2e-7, math.pi + 2e-7])
+    axes = torch.tensor([[0.0, 1.0, 0.0]]) * angles[:, None]
+    rotations = rotation_from_vector(axes)
+    pos, joints = torch.zeros(2, 3), torch.zeros(2, 7)
+    basis = torch.eye(3).expand_as(rotations)
+    encoded = actor_frame(pos, basis, pos, basis, joints, joints, joints[:, :1], pos, rotations)
+    encoded = encoded[:, 24:27]
+    torch.testing.assert_close(encoded, axes, rtol=0, atol=5e-7)
+    torch.testing.assert_close(rotation_from_vector(encoded), rotations, rtol=0, atol=5e-7)
 
 
 def test_outer_link_contact_and_bin_support():

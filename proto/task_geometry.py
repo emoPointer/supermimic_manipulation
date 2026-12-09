@@ -129,7 +129,7 @@ def pad_gaps(pads, obj_pos, obj_quat, boxes):
     return pad_gaps_at_pose(pads, (obj_pos, quat_matrix(obj_quat)), boxes)
 
 
-def pad_gaps_at_pose(pads, pose, boxes):
+def pad_gaps_at_pose(pads, pose, boxes, mesh_face_gaps=None):
     """Smallest signed separating-axis gap per probe box against a union of part boxes, metres.
 
     Probe boxes have world centres (N,P,3), rotations (N,P,3,3), half extents (P,3).
@@ -147,7 +147,11 @@ def pad_gaps_at_pose(pads, pose, boxes):
     delta = (inverse @ (centres[:, None] - pad_pos[:, :, None]).unsqueeze(-1)).squeeze(-1)
     relative = inverse @ part_rot[:, None]
     ha, hb = pad_half.unsqueeze(-2), half
-    return _obb_pair_gap(delta, relative, ha, hb).amin(-1)
+    gap = _obb_pair_gap(delta, relative, ha, hb)
+    if mesh_face_gaps is not None:
+        # Each projection refines its own obstacle before taking the union.
+        gap = torch.maximum(gap, mesh_face_gaps)
+    return gap.amin(-1)
 
 
 def _obb_pair_gap(delta, relative, ha, hb):
@@ -503,6 +507,7 @@ def knob_success_geometry(fixture_pos, fixture_quat, hinge_q, hinge_dq):
 
 
 @cache
+@torch.compiler.assume_constant_result
 @torch.inference_mode(False)
 def _knob_profile(device, dtype):
     """Outer radial profile of the task's collision mesh; each slice is a coaxial circle."""
@@ -541,20 +546,28 @@ def _cylinder_gaps(pads, pose, boxes):
     return torch.maximum(pad_gaps_at_pose(pads, pose, boxes), radial)
 
 
-def knob_release_margin(fixture_pos, fixture_quat, hinge_q, pads):
-    """Signed 1 mm clearance of all pads against the fixed base/collar and rotating knob/stripe."""
+def knob_grip_gaps(knob, probes):
+    """Per-probe gap to the moving grip, including the skirt, in metres."""
+    position, _ = knob
+    grip_boxes = part_boxes_on("knob_turn", "knob", position)
+    profile = _knob_profile(position.device, position.dtype)
+    return torch.maximum(
+        pad_gaps_at_pose(probes, knob, grip_boxes), _radial_face_gaps(probes, knob, profile)
+    )
+
+
+def knob_release_margin(fixture_pos, fixture_quat, hinge_q, pads, grip_mesh_gaps=None):
+    """Signed 1 mm clearance of all supplied probes from the fixed and turning fixture parts."""
     base = (fixture_pos, quat_matrix(fixture_quat))
     knob = knob_key_frame(fixture_pos, fixture_quat, hinge_q)
-    grip_profile = _knob_profile(fixture_pos.device, fixture_pos.dtype)
     base_boxes = part_boxes_on("knob_turn", "base", fixture_pos)
     block_boxes = tuple(t[:1] for t in base_boxes)
     collar_boxes = tuple(t[1:] for t in base_boxes)
     block = pad_gaps_at_pose(pads, base, block_boxes)
     collar = _cylinder_gaps(pads, base, collar_boxes)
-    grip_boxes = part_boxes_on("knob_turn", "knob", fixture_pos)
-    grip = torch.maximum(
-        pad_gaps_at_pose(pads, knob, grip_boxes), _radial_face_gaps(pads, knob, grip_profile)
-    )
+    grip = knob_grip_gaps(knob, pads)
+    if grip_mesh_gaps is not None:
+        grip = torch.maximum(grip, grip_mesh_gaps)
     stripe = pad_gaps_at_pose(pads, knob, part_boxes_on("knob_turn", "stripe", fixture_pos))
     return torch.stack((block, collar, grip, stripe)).amin(dim=(0, -1)) - 0.001
 
@@ -613,23 +626,32 @@ def door_success_geometry(hinge_q, hinge_dq):
 
 
 @cache
+@torch.compiler.assume_constant_result
 @torch.inference_mode(False)
 def _door_boxes(parts, device, dtype):
     boxes = [_boxes_on("door_open", name, device, dtype) for name in parts]
     return tuple(torch.cat(items) for items in zip(*boxes, strict=True))
 
 
-def door_contact_margins(fixture_pos, fixture_quat, hinge_q, pads):
-    """Minimum pad clearance against fixed cabinet parts and the hinged door frame and handle."""
+def door_contact_margins(fixture_pos, fixture_quat, hinge_q, pads, mesh_bounds=None):
+    """Minimum probe clearance against fixed cabinet parts and the hinged door frame and handle."""
     body = door_body_pose(fixture_pos, fixture_quat, hinge_q)
     cabinet = fixture_pos, quat_matrix(fixture_quat)
     fixed = pad_gaps_at_pose(
         pads, cabinet, _door_boxes(("carcass", "display"), fixture_pos.device, fixture_pos.dtype)
     )
     dial = _cylinder_gaps(pads, cabinet, part_boxes_on("door_open", "dial", fixture_pos))
-    swung = pad_gaps_at_pose(
-        pads, body, _door_boxes(("door", "handle"), fixture_pos.device, fixture_pos.dtype)
-    )
+    moving = _door_boxes(("door", "handle"), fixture_pos.device, fixture_pos.dtype)
+    hull_gaps = None
+    if mesh_bounds is not None:
+        # All seven moving boxes are aligned with the door. Project the mesh
+        # only once; each box still has its own centre, extents and clearance.
+        lower, upper = mesh_bounds
+        centre, half, _ = moving
+        hull_gaps = (
+            torch.maximum(lower.unsqueeze(-2) - centre, centre - upper.unsqueeze(-2)) - half
+        ).amax(-1)
+    swung = pad_gaps_at_pose(pads, body, moving, hull_gaps)
     return {"released": torch.stack((fixed, dial, swung)).amin(dim=(0, -1)) - 0.001}
 
 

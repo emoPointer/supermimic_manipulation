@@ -413,6 +413,27 @@ def test_box_separation_axes():
     torch.testing.assert_close(depth, depth.new_full((1, 1), -0.02))
 
 
+def test_mesh_projection_refines_each_box_before_union():
+    """One box clears the projected hull, the other clears a face of its rotated enclosure."""
+    identity = torch.eye(3)[None]
+    origin = torch.zeros(1, 3)
+    diagonal = g.rotation_z(torch.tensor([math.pi / 4]))
+    probe = origin[:, None], diagonal[:, None], torch.tensor([[1.0, 0.05, 0.04]])
+    centres = torch.tensor([[0.5, 0.5, 0.0], [-0.4, 0.0, 0.0]])
+    half = torch.full((2, 3), 0.05)
+    boxes = centres, half, identity.expand(2, -1, -1)
+    # The hull occupies x in [-1, 0.1] inside its enclosure's long axis. Its
+    # support intervals on the common obstacle axes are known at 45 degrees.
+    c = math.sqrt(0.5)
+    lower = torch.tensor([-1.05 * c, -1.05 * c, -0.04])
+    upper = torch.tensor([0.15 * c, 0.15 * c, 0.04])
+    face_gaps = (torch.maximum(lower - centres, centres - upper) - half).amax(-1)
+    assert face_gaps[0] > 0 and face_gaps[1] < 0
+    assert g.pad_gaps_at_pose(probe, (origin, identity), boxes).item() < 0
+    refined = g.pad_gaps_at_pose(probe, (origin, identity), boxes, face_gaps[None, None])
+    torch.testing.assert_close(refined, refined.new_full((1, 1), 0.3 * c - 0.05))
+
+
 def test_collider_cache_from_inference_to_gradients():
     # Real capture may initialize asset constants in inference mode before an actor backward.
     g.part_boxes.cache_clear()
