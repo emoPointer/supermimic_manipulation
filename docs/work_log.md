@@ -243,3 +243,211 @@ WP-C's box source inputs at integration (SHA-256 prefixes) were `collect.py`
 `075aba6fd9837651`, and `categories.py` `e1b19250bac0eeff`. The train/held-out
 box file SHA-256 prefixes were `52fba1cc9cc8a491` and `c770646f99d2df0e`.
 Collection for the remaining easy tasks continues independently.
+
+## 2026-12-10 · WP-P2 collection performance gate
+
+The baseline source was `f6cfa51`. WP1 had already moved native layout sampling
+into a pool. WP-B's 27 ms box and 48 ms door reset measurements used live
+placement. WP1's 3.725 s collection measurement included runner costs and
+allocator trimming under GPU contention. The measurements below use the same
+4090 under an exclusive compute lock. Each worker acquired the shared
+`runs/gpu_exclusive.lock`, waited for an empty compute-process list, sampled
+process and device memory every 0.5 s, and released the lock after its block.
+The monitor discarded the original box capacity probe (foreign PID 3410831)
+and two 1,024-world training attempts (3432531 and 3465291). It terminated
+only its own measurement process.
+
+### Collection changes
+
+The FP32 training controller uses the same sorted cuSOLVER batched Jacobi SVD
+as Torch 2.9.1. It allocates its workspace before capture and checks convergence
+on device. For three batches of 64 real, random and rank-deficient Jacobians,
+the direct and captured factors were bitwise equal to Torch. A Kineto probe
+found two stream synchronizations and one scalar read per original solve and
+zero in the captured solve. One policy step contains ten solves. The controller
+shares the measured joint frames within each FRI packet. At the policy boundary
+the workspace reward fills a learner-FK cache from the measured joints. Masked
+resets patch the cached TCP for the restarting worlds. The learning-side API is
+`arm.policy_geometry()` (link frames, position, rotation) and
+`arm.policy_tcp_pose()` (position, rotation).
+
+The native controller computes its relative command and cabinet setpoint with
+CLab's own FK. On the GPU, TF32 rounds the accumulated rotation when that chain
+multiplies by each identity mount. The learner's equivalent matrix products
+group the operands differently. Substituting the controller matrix in the actor
+gave a maximum raw rotation-vector difference of 6.28304 radians over the bank,
+including 6.27323 at row 2625. The reset table therefore stores the native
+setpoint and learner endpoint separately. The common observer patch in the
+historical 195-input timing snapshots uses explicit learner FK. The subsequent
+255-input actor uses the native site matrix for its six rotation coordinates.
+
+With training TF32 enabled on the 4090, both the repaired reset-table rotation
+and the live policy endpoint matched learner FK bit-for-bit on all 16,000 box
+bank poses in batches of 16,000, 1,024 and 2,048. The maximum matrix and raw
+principal-vector errors were both zero in all six comparisons. The four-world
+GPU endpoint regression also passed across a native timeout, success and mixed
+bank resets including the half-turn row. It checked the integrated reward,
+termination flags, counters, category totals, unaffected world and the native
+physical command. The corresponding cached call in WP-P1's proposed observer
+passed all ten CPU environment tests when applied to a separate combined snapshot.
+
+The training step forwards the integrated plant, runs the native termination and
+reward computations, and saves the endpoint before applying a device reset mask.
+The captured reset writes native layouts or bank rows, updates controller state,
+seeds the next observation history, and reduces episode outcomes by category.
+Cabinet damping uses the nominal full-mass diagonal precomputed for each bank
+row and the native home pose. All 112,000 diagonal entries in the 16,000-row box
+bank matched the original CPU computation bitwise. Fixed-seed evaluation and
+explicit category selection use the requested native layouts and bank rows.
+
+### Contact and replay memory
+
+`python tests/collection_benchmark.py capacity TASK --worlds 32 --bank BANK --seed 42`
+sampled all 50 physics ticks of every policy step. The scripted expert started
+from native layouts with `vary(1.0)` and Gaussian noise with standard deviation
+0.1 in raw relative-action coordinates. The second rollout used uniform random
+relative actions from all five reset categories. The expert finished in 32/32
+worlds for box, banana and shelf, and 30/32 for knob. The two failed knob
+expert worlds are included in its measured peaks. The rollouts had zero physics and sensor overflow flags after
+initialization. Shelf emitted contact-match warnings during graph warmup at its
+default overlapping poses, before the measured rollout reset.
+
+The original full shelf binding also creates 250 contacts and 764 constraint
+rows when MuJoCo first forwards its overlapping props. That prevented allocation
+of the rollout-sized workspace. The training scene now compiles with two legal,
+separated prop poses on the table (0 contacts, 14 constraint rows). In the
+full binding, the 256-entry support-sensor capacity is independent of the
+112-contact physics capacity. The first seeded reset across 32 worlds
+reproduced baseline qpos, qvel and fixture poses bit-for-bit. First-step rewards
+also matched, ranging from 0.0212091 to 0.0387895.
+
+| Task | Ticks per rollout | Expert peak contacts / constraints | Random peak contacts / constraints | Old capacity | New capacity |
+|---|---:|---:|---:|---:|---:|
+| box_in_bin | 20,000 | 16 / 64 | 17 / 67 | 256 / 1,024 | 48 / 168 |
+| banana | 32,000 | 14 / 57 | 16 / 64 | 256 / 1,024 | 40 / 160 |
+| shelf_place | 20,000 | 43 / 144 | 43 / 144 | 256 / 1,024 | 112 / 360 |
+| knob_turn | 19,000 | 8 / 41 | 11 / 48 | 256 / 1,024 | 28 / 120 |
+
+The training CLI accepts `--buffer-transitions`, rounded down to complete
+parallel-world rows. Its default of 1,024,000 transitions gives 1,000 rows at
+1,024 worlds and 500 at 2,048. The ring and saved run configuration still store
+resolved row counts. Changing the world count on CLI resume preserves the saved
+transition budget. The 1 ms timestep, 50-tick decimation, native Newton solver
+and its 16 iterations are unchanged.
+
+### Native layout distributions
+
+`python tests/layout_distributions.py box_in_bin banana door_open shelf_place knob_turn --device cuda:0 --banks BANK_ROOT --samples 4096 --output runs/p2/final-layouts.json`
+compared 4,096 masked-pool category-zero draws (seed 19) with 4,096 independent
+direct native draws (seed 97) for each task. Maximal two-sample KS distances
+across x, y, z and yaw were 0.0264 for the box, 0.0266 for its bin, 0.0249 for
+the banana, 0.0198 for its plate, 0.0212 for the door cabinet, 0.0178 for the
+shelf bowl, 0.0181 for the shelf, and 0.0232 for the knob. The maximum over all
+32 comparisons was below the approximate Bonferroni-adjusted 5% two-sample
+cutoff of 0.0418. All height distributions matched exactly. Each pair of lines
+below uses the same bin edges.
+
+![Reset pool and live native per-prop position and yaw histograms](media/kuka_reset_layouts.png)
+
+The first explicit training reset preserves the baseline's RNG order. At seed 0
+in 32 box worlds, the categories (7, 6, 6, 3, 10), qpos, both gripper settings
+and the following 16 Torch and NumPy draws matched bitwise. A CPU FIFO stress
+test compared 17,880 consumed rows with a serial reference, including delayed
+cursor observations and repeated resets of all worlds. Every pose, source index,
+gripper setting and category matched. GPU rejection sampling and cursor readback
+run on separate worker streams. An exhausted FIFO can wait for its producer.
+
+### Matched learner controls
+
+The original 2,048-world box control stopped during warmup on the raw actor
+observation check. Bank row 2625 puts the TCP at a half turn. The measured-site
+and measured-joint rotations there differed by only 8.64e-8 radians, but their
+principal rotation vectors differed by 6.27348 radians in one coordinate.
+WP-P1 supplied a common observation patch that computes the TCP orientation
+from measured joints and reconstructs object/fixture orientations from the two
+rotation axes retained in replay. Native site position, tendon and rewards are
+still measured. WP-P1's CPU scan of all 16,000 bank poses found maximum raw
+frame error 3.65e-7. Both frozen timing snapshots applied the same patch, with
+SHA-256 `f611d27622196d347449ca231122a515ca340a8041cc667780aa43d7f737b49f`
+for the resulting box observer. The raw actor-coordinate limit stayed at 1e-5.
+
+Each box process used the following arguments in its respective source snapshot.
+The baseline used its default 1,000 replay rows, and WP-P2 used the new default
+of 1,024,000 transitions. Seed, bank, physics, learning settings, diagnostics
+and phase-memory trimming were identical.
+
+```bash
+clab train supermimic --task box_in_bin --reset-bank "$BANK_ROOT/box_in_bin/train.pt" \
+  --num-envs "$WORLDS" --iterations 10 --world-model-only-iterations 1 \
+  --cuda-graph-mode substeps --seed 0 --optimizer muon --action-noise 0.1 \
+  --policy-batch-size 2048 --no-compile --trim-phase-memory --log-interval 1 --output "$OUT"
+```
+
+Each width collected 102,400 transitions in ten training iterations after its
+64-vector-step warmup. The synchronized runner timer covers the final
+10,240-transition collection phase, including checks and phase-memory trimming.
+The memory monitor sampled the entire CLI process from launch through its final
+checkpoint. Torch's allocator peak excludes allocations owned by Warp and CUDA.
+
+| Box worlds | Collection version | Final collection (s) | World-steps/s | Peak process (MiB) | Peak device (MiB) | Peak Torch (MiB) | Replay (MiB) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1,024 | Before | 1.832 | 5,590 | 9,396 | 10,691 | 7,838 | 2,140 |
+| 1,024 | After | 1.601 | 6,396 | 9,878 | 11,173 | 7,862 | 2,140 |
+| 2,048 | Before | 1.349 | 7,590 | 15,784 | 17,079 | 9,987 | 4,279 |
+| 2,048 | After | 1.104 | 9,278 | 10,830 | 12,125 | 7,879 | 2,140 |
+
+At 2,048 worlds the optimized process peaked at 10.58 GiB (11.36 decimal GB).
+The unmodified collection implementation also fit under 21 GB in this measured
+profile with allocator trimming. The per-process peak decreased by 4,954 MiB.
+At 1,024 worlds the process grew by 482 MiB. Optimized collection throughput
+increased 45.1% from 1,024 to 2,048 on the synchronized final iteration.
+Mean collection across all ten iterations was 1.804 s before and 1.584 s after
+at 1,024 worlds, and 1.061 s after at 2,048. The baseline 2,048 run used the
+runner's final-iteration timer only. All four runs finished with zero
+divergence, physics overflow and contact-match overflow. Across all four the
+largest measured raw actor-frame error was 3.58e-7.
+
+### Training statistics
+
+The statistics below count the ten training iterations after warmup. Success
+is the native predicate held through the task's required duration. These short
+rollouts ended before the episode horizon, so all completions were successes
+from category 4. The event counts and their exposure distinguish that observation
+from a full-horizon evaluation.
+
+| Worlds | Version | Mean native reward/step | Successes / completed | Successes per 1,000 transitions | New episodes, categories 0 through 4 |
+|---:|---|---:|---:|---:|---|
+| 1,024 | Before | 0.109836 | 49 / 49 | 0.479 | 8, 6, 9, 12, 14 |
+| 1,024 | After | 0.107887 | 42 / 42 | 0.410 | 6, 7, 6, 17, 6 |
+| 2,048 | Before | 0.124709 | 82 / 82 | 0.801 | 15, 22, 16, 20, 9 |
+| 2,048 | After | 0.126064 | 71 / 71 | 0.693 | 11, 14, 15, 16, 15 |
+
+Paired by world, the mean reward difference (after minus before) was −0.001948
+at 1,024 worlds (approximate 95% CI −0.006703 to +0.002807) and +0.001355 at
+2,048 (−0.002216 to +0.004926). Initial category counts were bitwise equal at
+each width, respectively [209,185,228,195,207] and [412,398,417,390,431].
+A conditional permutation test of the new category counts (20,000 draws,
+seed 42) gave p=0.273 and p=0.573. This is one matched training seed per
+width. The confidence intervals describe variation across worlds in these runs.
+
+### Final box policy trace
+
+With 20 policy steps, reset worlds staggered through the native horizon and
+the full box observer, the optimized step averaged 121.25 ms at 1,024 worlds
+and 159.61 ms at 2,048. The corresponding reset times were 0.518 and 0.540 ms
+(56 and 114 completed worlds). CUPTI uncovered time fell from 25.16 to 7.18 ms
+and from 22.93 to 7.27 ms. At each width, the traced optimized full step
+included a reset and emitted zero host scalar reads, nonzero operations,
+device-to-host copies or stream synchronizations. The benchmark synchronizes
+the device once after the call to delimit the trace.
+
+The hinge endpoint additionally captures the independent replay-success count,
+native candidate and overflow flags before autoreset. Its returned snapshots
+survive subsequent steps. The masked reset runs the installed transition
+metric's reset before the next observation and any registered post-reset
+recorder afterwards, following the installed task's native manager ordering.
+The fixed bank and native task distributions, unmodified physics preset and
+per-process memory samples apply throughout the comparisons.
+
+`uv run ruff check src tests` passed. `CUDA_VISIBLE_DEVICES='' uv run pytest -m
+"not gpu" -q` passed 112 tests, with 12 GPU tests deselected.

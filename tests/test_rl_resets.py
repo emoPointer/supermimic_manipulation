@@ -162,3 +162,47 @@ def test_pooled_layouts_refill_with_native_states(monkeypatch, task_name):
         assert not env.sim.data.qvel[:].any()
     finally:
         env.close()
+
+
+def test_masked_reset_preserves_survivors_and_unconsumed_rows(monkeypatch):
+    from clab.rl import resets
+
+    monkeypatch.setattr(resets, "_MIN_LAYOUT_BATCH", 4)
+    task = load_task("box_in_bin")
+    env = make_env(task, num_envs=4, device="cpu")
+    try:
+        env.reset()
+        event = ResetFromBank(SimpleNamespace(params={"task": task}), env)
+        event.prepare_masked_pool(task, 19)
+        pool = event.masked_pool
+        # A reference FIFO draws the very same seeded native batches in sequence.
+        reference = resets._LayoutPool(env, task, 19 ^ 0x504F4F4C, capacity=pool.source.size)
+        fields = ("qpos", "mocap_pos", "mocap_quat")
+        addresses = {key: pool.rows[key].data_ptr() for key in fields}
+        refills = 0
+        for mask in ([torch.tensor([False, True, False, True]), torch.ones(4, dtype=torch.bool),
+                      torch.zeros(4, dtype=torch.bool)] * 20):
+            cursor = int(pool.cursor - pool.start)
+            tail = {key: pool.rows[key][cursor:].clone() for key in fields}
+            event.maintain_masked_pool()
+            if int(pool.cursor) % 5 == 0:
+                # A late background cursor reading can trigger an early refill.
+                pool._refill()
+            if cursor and int(pool.cursor - pool.start) == 0:
+                for key, remaining in tail.items():
+                    assert torch.equal(pool.rows[key][:len(remaining)], remaining)
+                refills += 1
+            before = {key: getattr(env.sim.data, key)[:].clone() for key in fields}
+            env.sim.data.qvel[:] = 3
+            event.reset_masked(env, mask)
+            expected = reference.take(int(mask.sum()))
+            for key in fields:
+                actual = getattr(env.sim.data, key)[:]
+                assert torch.equal(actual[mask], expected[key])
+                assert torch.equal(actual[~mask], before[key][~mask])
+                assert pool.rows[key].data_ptr() == addresses[key]
+            assert (env.sim.data.qvel[mask] == 0).all()
+            assert (env.sim.data.qvel[~mask] == 3).all()
+        assert refills >= 3
+    finally:
+        env.close()

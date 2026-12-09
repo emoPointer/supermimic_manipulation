@@ -14,6 +14,7 @@ from clab.control.actions import arm_term
 from clab.env.make import reset_episodes
 from clab.eval.dynamics import DERIVED, FIELDS, EvalDynamics, movable_bodies, sample
 from clab.rl.env_cfg import make_train_env_cfg
+from clab.rl.kinematics import IiwaKinematics
 from clab.rl.randomization import training_ranges
 from clab.rl.terms import actor_observation
 
@@ -82,6 +83,35 @@ def test_training_boundary(cell):
         arm.controller.posture,
         torch.tensor(HOME_POSE_DEG).to(arm.cfg.dtype).deg2rad().expand_as(arm.controller.posture),
     )
+
+
+def test_shelf_startup_capacity_preserves_native_layouts():
+    """Construct the small shelf workspace and compare seeded resets to the original scene."""
+    from dataclasses import replace
+
+    from test_kuka_mdp import _relative_env_cfg
+
+    from clab.rl.env_cfg import collection_sim_cfg, shelf_startup_scene
+    from clab.tasks import load_task
+
+    task = load_task("shelf_place")
+    native = _relative_env_cfg(task, 4)
+    sized = replace(native, scene=shelf_startup_scene(native.scene), sim=collection_sim_cfg(task))
+    states = []
+    for cfg in (native, sized):
+        env = ManagerBasedRlEnv(cfg, device="cpu")
+        try:
+            if cfg is sized:
+                assert env.sim.mj_data.ncon == 0 and env.sim.mj_data.nefc < cfg.sim.njmax
+                assert cfg.sim.contact_sensor_maxmatch == task.nconmax
+            reset_episodes(env, [0, 17, 47, 53])
+            plant = env.sim.data
+            states.append(
+                tuple(x[:].clone() for x in (plant.qpos, plant.mocap_pos, plant.mocap_quat))
+            )
+        finally:
+            env.close()
+    torch.testing.assert_close(states[1], states[0], atol=0, rtol=0)
 
 
 def test_completed_episode_accounting(cell):
@@ -239,6 +269,39 @@ def test_contact_braking_and_nonfinite_are_per_world(cell):
 
 
 @pytest.mark.gpu
+def test_captured_jacobian_svd_matches_native():
+    """All three reduced factors, including their signs/strides, match ATen after replay."""
+    from clab.cell.control import imp_action_cfg
+    from clab.control.impedance import ImpedanceController
+    from clab.cuda_graphs import CapturedJacobianSVD
+
+    stream = torch.cuda.Stream()
+    worlds = 32
+    with torch.cuda.stream(stream):
+        ctrl = ImpedanceController(imp_action_cfg(dtype=torch.float32), worlds, stream.device)
+        rng = torch.Generator(device=stream.device).manual_seed(42)
+        q = torch.randn((worlds, 7), device=stream.device, generator=rng)
+        q[0].zero_()  # Straight arm at the kinematic singularity.
+        frames = ctrl.arm.frames(q)
+        tip, _ = ctrl.arm.tip_pose(frames)
+        jac = ctrl.scale[None, :, None] * ctrl.arm.jacobian(frames, tip)
+        svd = CapturedJacobianSVD(worlds, stream)
+        static = jac.clone()
+        svd(static)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = svd(static)
+        for matrix in (jac, jac * 0):
+            static.copy_(matrix)
+            graph.replay()
+            native = torch.linalg.svd(matrix, full_matrices=False)
+            for actual, expected in zip(captured, native, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_stride=True)
+        stream.synchronize()
+        svd.close()
+
+
+@pytest.mark.gpu
 def test_substep_replay_shares_one_warp_workspace():
     """A warm policy step, including an autoreset, should reuse the captured physics pages."""
     import ctypes
@@ -293,3 +356,310 @@ def test_runner_weights_stop_rates_and_returns_by_completed_episodes():
     assert rates["Train/would_stop_guard_rate"] == rates["Train/would_stop_contact_rate"] == 1 / 3
     assert rates["Episode_Metrics/type_1_would_stop_infeasible_rate"] == 1
     assert not any("type_2" in key for key in rates)
+
+
+def test_masked_manager_reset_matches_sparse(tmp_path, monkeypatch):
+    """Run a mixed terminal step twice, replacing only the sparse mjlab reset with its graph body."""
+    from types import SimpleNamespace
+
+    import mujoco
+    import numpy as np
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from clab.env.make import EPISODE_SEEDS
+    from clab.rl.resets import snapshot
+    from clab.simulation import _MaskedReset
+
+    worlds = 8
+    ids = torch.arange(worlds)
+    seeds = 3 * ids + 1
+    categories = (ids % 3 != 0).long()
+    ending = torch.tensor([0, 1, 2, 4, 6])
+    path = tmp_path / "bank.pt"
+    source = ManagerBasedRlEnv(make_train_env_cfg("box_in_bin", worlds, play=True), device="cpu")
+    try:
+        reset_episodes(source, seeds.tolist())
+        native = snapshot(source, ids)
+        rows = {name: field.clone() for name, field in native.items()}
+        rows["qpos"][:, source.scene["robot"].indexing.joint_q_adr[1]] += (ids + 1) * 0.006
+        rows["gripper_goal"].fill_(0.8)
+        rows["gripper_target"].fill_(0.63)
+        torch.save(
+            dict(
+                task="box_in_bin",
+                categories=["grasped"],
+                states={"grasped": rows},
+                meta=dict(controller="imp", physics_dt=source.physics_dt, policy_dt=source.step_dt),
+            ),
+            path,
+        )
+    finally:
+        source.close()
+
+    class SyncReads(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func not in (
+                torch.ops.aten._local_scalar_dense.default,
+                torch.ops.aten.nonzero.default,
+            )
+            return func(*args, **(kwargs or {}))
+
+    envs = [
+        ManagerBasedRlEnv(make_train_env_cfg("box_in_bin", worlds, bank=path), device="cpu")
+        for _ in range(2)
+    ]
+    try:
+        sparse, masked = envs
+        arm_term(masked).capture_solver = lambda jac: torch.linalg.svd(jac, full_matrices=False)
+        event_cfg = masked.event_manager.get_term_cfg("reset_from_bank")
+        event = event_cfg.func
+        for env in envs:
+            env.reset(seed=31)
+            hold = env.termination_manager.get_term_cfg("success")
+            hold.params["predicate"] = lambda _env: ids == 1
+            hold.func.counter[1] = hold.func.required_steps - 1
+            env.episode_length_buf[[0, 2, 4, 6]] = env.max_episode_length - 1
+            arm_term(env).would_stop_guard[2] = True
+            arm_term(env).would_stop_contact[4] = True
+            env.sim.data.overflow[4] = 2
+        event.prepare_masked_pool(event_cfg.params["task"], 7)
+        # The sparse manager selects bank rows by seed and runs the native sampler
+        # for category zero. Feed the graph the corresponding finite prefix in reset order.
+        sparse.event_manager.get_term_cfg("reset_from_bank").params["category"] = categories
+        sparse.extras[EPISODE_SEEDS] = seeds
+        prefix = event.masked_pool.rows
+        banked = categories[ending].bool()
+        bank_rows = seeds[ending] % worlds
+        prefix["category"][: len(ending)] = categories[ending]
+        prefix["source"][: len(ending)] = torch.where(banked, bank_rows, -1)
+        for key in ("qpos", "mocap_pos", "mocap_quat", "gripper_goal", "gripper_target"):
+            selected = native[key][ending].clone()
+            selected[banked] = rows[key][bank_rows[banked]]
+            prefix[key][: len(ending)] = selected
+
+        def apply_masked(reset_ids):
+            masked.sim.reset(reset_ids)
+            state = SimpleNamespace(env=masked, event=event, mask=masked.reset_buf)
+            with SyncReads():
+                masked.extras["log"].update(_MaskedReset.apply(state))
+            for sensor in masked.scene.sensors.values():
+                sensor._invalidate_cache()
+
+        action = torch.linspace(-1, 1, worlds * 7).view(worlds, 7)
+        steps = []
+        with monkeypatch.context() as graph:
+            graph.setattr(masked, "_reset_idx", apply_masked)
+            graph.setattr(masked.recorder_manager, "record_pre_reset", lambda _ids: None)
+            for env in envs:
+                torch.manual_seed(93)
+                steps.append(env.step(action))
+        baseline, actual = steps
+        torch.testing.assert_close(actual[:4], baseline[:4], rtol=0, atol=0)
+        for name, value in baseline[4]["log"].items():
+            torch.testing.assert_close(
+                torch.as_tensor(actual[4]["log"][name]), torch.as_tensor(value)
+            )
+        torch.testing.assert_close(actual[4]["stop_causes"], baseline[4]["stop_causes"])
+        assert masked.reset_buf.tolist() == [True, True, True, False, True, False, True, False]
+        torch.testing.assert_close(event.category[ending], categories[ending])
+        torch.testing.assert_close(event.source_row[ending], torch.where(banked, bank_rows, -1))
+        assert masked._kuka_transition.overflow[4] == 2 and masked.sim.data.overflow[4] == 0
+        for field in ("state", "native_candidate", "overflow"):
+            torch.testing.assert_close(
+                getattr(masked._kuka_transition, field),
+                getattr(sparse._kuka_transition, field),
+                rtol=0,
+                atol=0,
+            )
+        torch.testing.assert_close(
+            masked.reward_manager._episode_sums, sparse.reward_manager._episode_sums
+        )
+        torch.testing.assert_close(
+            masked.metrics_manager._step_count, sparse.metrics_manager._step_count
+        )
+        torch.testing.assert_close(masked.episode_length_buf, sparse.episode_length_buf)
+        arm = arm_term(masked)
+        q, _ = arm.joint_state()
+        p, r = arm.controller.tcp_pose(q)
+        reset = masked.reset_buf
+        torch.testing.assert_close(arm.policy_tcp_pose(), IiwaKinematics.tcp_pose(q))
+        torch.testing.assert_close(arm.controller.setpoint_position[reset], p[reset])
+        torch.testing.assert_close(arm.controller.setpoint_rotation[reset], r[reset])
+        # Reconstruct cabinet damping from the full nominal mass matrices of the *restored* poses.
+        model = masked.sim.mj_model
+        data = mujoco.MjData(model)
+        mass = np.empty((model.nv, model.nv))
+        for row in ids[reset]:
+            data.qpos[:] = masked.sim.data.qpos[row].numpy()
+            mujoco.mj_forward(model, data)
+            mujoco.mj_fullM(model, data, mass)
+            expected = (
+                2 * (arm.controller.K * arm.controller.tensor(mass.diagonal()[arm.dofs])).sqrt()
+            )
+            expected[6] = 17.0
+            torch.testing.assert_close(arm.cabinet.D[row], expected, rtol=0, atol=0)
+        history = masked.obs_buf["actor"].reshape(worlds, 5, -1)
+        assert torch.equal(history[reset], history[reset, :1].expand(-1, 5, -1))
+        # An explicit partial reset can change the plant without advancing the policy clock.
+        row = ids[3:4]
+        masked.sim.data.qpos[row, arm._arm_qadr[1]] += 0.2
+        arm.invalidate_policy_frames()
+        previous = arm.policy_geometry()[1].clone()
+        event_cfg.params["category"] = 0
+        masked.reset(env_ids=row)
+        q, _ = arm.joint_state()
+        torch.testing.assert_close(arm.policy_tcp_pose(), IiwaKinematics.tcp_pose(q))
+        assert (arm.policy_geometry()[1][row] - previous[row]).norm() > 0.01
+    finally:
+        for env in envs:
+            env.close()
+
+
+@pytest.mark.gpu
+def test_captured_endpoint_matches_eager_signals(monkeypatch, tmp_path):
+    """Compare graph outputs to the same integrated plant before a mixed autoreset."""
+    from clab.control.actions import ImpCartesianAction
+    from clab.rl.resets import snapshot
+    from clab.simulation import configure_cuda_graph
+
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    # This recorded arm pose puts the principal rotation vector on a half-turn
+    # branch. The native and learner TF32 chains can give opposite signs here.
+    bank = tmp_path / "bank.pt"
+    source = ManagerBasedRlEnv(make_train_env_cfg("box_in_bin", 1, play=True), device="cpu")
+    try:
+        reset_episodes(source, [0])
+        rows = snapshot(source, torch.tensor([0]))
+        rows["qpos"][:, arm_term(source)._arm_qadr] = torch.tensor(
+            [
+                -0.2353740185,
+                0.7208640575,
+                -0.0576215275,
+                -1.5765463114,
+                0.0509428307,
+                0.8456726074,
+                -0.2013231963,
+            ]
+        )
+        torch.save(
+            dict(
+                task="box_in_bin",
+                categories=["pre_grasp"],
+                states={"pre_grasp": rows},
+                meta=dict(controller="imp", physics_dt=source.physics_dt, policy_dt=source.step_dt),
+            ),
+            bank,
+        )
+    finally:
+        source.close()
+    env = ManagerBasedRlEnv(make_train_env_cfg("box_in_bin", 4, bank=bank), device="cuda:0")
+    try:
+        arm = arm_term(env)
+        hold = env.termination_manager.get_term_cfg("success")
+        predicate = hold.params["predicate"]
+        candidate = torch.zeros(4, dtype=torch.bool, device=env.device)
+        force = torch.tensor([False, True, True, False], device=env.device)
+
+        def sampled_candidate(cell):
+            # Preserve the one native evaluation and inspect its output on the same endpoint.
+            candidate.copy_(predicate(cell) | force)
+            return candidate
+
+        hold.params["predicate"] = sampled_candidate
+        configure_cuda_graph(env, "substeps")
+        assert env.common_step_counter == 0
+        assert env._kuka_measurements.step < 0
+        event_cfg = env.event_manager.get_term_cfg("reset_from_bank")
+        event_cfg.params["category"] = 0
+        env.reset()
+        event_cfg.params["category"] = None
+        # The ending worlds all restore the bank pose, and the survivor keeps
+        # its integrated pose. The captured FIFO reads these persistent tensors.
+        event = event_cfg.func
+        prefix = event.masked_pool.rows
+        for key, field in event.bank.items():
+            prefix[key][:3] = field[0]
+        prefix["category"][:3] = 1
+        prefix["source"][:3] = 0
+        arm.policy_geometry()  # Exercise a cached eager pose predating the first graph replay.
+        hold.func.counter[1] = hold.func.required_steps - 1
+        env.episode_length_buf[[0, 3]] = env.max_episode_length - 1
+        arm.would_stop_guard[3] = True
+        endpoint = env._clab_endpoint
+        replay = endpoint.replay
+        expected = {}
+
+        def compare_endpoint():
+            previous = hold.func.counter.clone()
+            done, reward = replay()
+            q = arm.joint_state()[0]
+            live_frames = IiwaKinematics.frames(q)
+            frames, p, rotation = arm.policy_geometry()
+            torch.testing.assert_close(frames, live_frames, rtol=0, atol=0)
+            torch.testing.assert_close(
+                (p, rotation), IiwaKinematics.tcp_from_frames(live_frames), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                arm.policy_tcp_pose()[1], IiwaKinematics.tcp_pose(q)[1], rtol=0, atol=0
+            )
+            counter = torch.where(candidate & ~arm.stopped, previous + 1, 0)
+            success = counter >= hold.func.required_steps
+            timeout = (env.episode_length_buf >= env.max_episode_length) & ~success & ~arm.stopped
+            torch.testing.assert_close(hold.func.counter, counter)
+            torch.testing.assert_close(done, success | timeout | arm.stopped)
+            torch.testing.assert_close(env.termination_manager.get_term("success"), success)
+            torch.testing.assert_close(env.termination_manager.time_outs, timeout)
+            # Re-evaluate the pure reward terms only; keep manager episode sums and the hold untouched.
+            total = torch.zeros_like(reward)
+            env._kuka_measurements.step = -1
+            for name in env.reward_manager.active_terms:
+                cfg = env.reward_manager.get_term_cfg(name)
+                value = cfg.func(env, **cfg.params)
+                total += torch.nan_to_num(value * cfg.weight, nan=0.0, posinf=0.0, neginf=0.0)
+            torch.testing.assert_close(reward, total, rtol=0, atol=1e-6)
+            expected.update(
+                counter=counter,
+                success=success,
+                timeout=timeout,
+                done=done.clone(),
+                reward=total,
+                warnings=arm.would_stop.clone(),
+            )
+            return done, reward
+
+        monkeypatch.setattr(endpoint, "replay", compare_endpoint)
+        action = torch.linspace(-1, 1, 28, device=env.device).view(4, 7)
+        _, reward, terminated, timed_out, extras = env.step(action)
+        torch.testing.assert_close(reward, expected["reward"], rtol=0, atol=1e-6)
+        torch.testing.assert_close(terminated, expected["success"])
+        torch.testing.assert_close(timed_out, expected["timeout"])
+        assert expected["done"].tolist() == [True, True, False, True]
+        torch.testing.assert_close(
+            hold.func.counter, expected["counter"].masked_fill(expected["done"], 0)
+        )
+        assert hold.func.counter[2] == 1
+        log = extras["log"]
+        for field, value in (
+            ("episodes", expected["done"].sum()),
+            ("successes", expected["success"].sum()),
+            ("would_stops", (expected["warnings"] & expected["done"]).sum()),
+            ("return_sum", expected["reward"][expected["done"]].sum()),
+        ):
+            torch.testing.assert_close(log[f"Episode_Metrics/type_0_{field}"], value)
+        q = arm.joint_state()[0]
+        torch.testing.assert_close(
+            arm.policy_tcp_pose(), IiwaKinematics.tcp_pose(q), rtol=0, atol=0
+        )
+        done = expected["done"]
+        assert event.category.tolist() == [1, 1, 0, 1]
+        native_p, native_r = arm.controller.tcp_pose(q)
+        torch.testing.assert_close(arm.controller.setpoint_position[done], native_p[done])
+        torch.testing.assert_close(arm.controller.setpoint_rotation[done], native_r[done])
+        arm.process_actions(action)
+        target = (arm.controller.target_position.clone(), arm.controller.target_rotation.clone())
+        ImpCartesianAction.process_actions(arm, action)
+        torch.testing.assert_close(
+            target, (arm.controller.target_position, arm.controller.target_rotation), rtol=0, atol=0
+        )
+    finally:
+        env.close()

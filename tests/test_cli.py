@@ -180,3 +180,30 @@ def test_eval_compound_stop_and_pure_nonfinite():
         assert row["stop_rate"] == 0.5
     finally:
         env.close()
+
+
+def test_replay_budget_counts_transitions_across_world_counts(monkeypatch):
+    from clab.algorithms.supermimic import train as training
+
+    counts = []
+    monkeypatch.setattr(training, "train", lambda task, **kw: counts.append(kw["run"].buffer_steps))
+    for worlds, options in [(1024, []), (2048, []), (2048, ["--buffer-transitions", "270339"])]:
+        main(["train", "supermimic", "--task", "box_in_bin", "--num-envs", str(worlds), *options])
+    assert counts == [1000, 500, 132]
+
+
+def test_resume_preserves_saved_replay_transition_budgets(tmp_path, monkeypatch):
+    import torch
+
+    from clab.algorithms.supermimic import train as training
+
+    checkpoint = tmp_path / "model.pt"
+    torch.save({
+        "task": "box_in_bin", "config": {}, "num_envs": 512,
+        "run_config": {"buffer_steps": 800, "streaming_buffer_steps": 640},
+    }, checkpoint)
+    settings = {}
+    monkeypatch.setattr(training, "train", lambda task, **kw: settings.update(kw))
+    main(["train", "supermimic", "--resume", str(checkpoint), "--num-envs", "2048"])
+    assert settings["run"].buffer_steps == 200
+    assert settings["run"].streaming_buffer_steps == 160

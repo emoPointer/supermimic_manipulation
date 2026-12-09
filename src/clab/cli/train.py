@@ -4,6 +4,7 @@
 
 Collection budgets count 20 Hz policy steps. The normal profile collects 10,240
 real transitions per iteration, distributed across the requested parallel worlds.
+Replay retains up to 1,024,000 transitions in complete parallel-world rows.
 Resume restores the saved algorithm, run settings, seed and reset bank. Use
 `--seed` or `--reset-bank` to override them, or to supply a custom setting for
 a checkpoint saved before these fields were recorded. For example,
@@ -29,7 +30,8 @@ def add_arguments(parser):
     parser.add_argument("--smoke", action="store_true", help="train, save, reload and update a tiny model")
     parser.add_argument("--iterations", type=int, help="number of iterations, additional on resume")
     parser.add_argument("--log-interval", type=int)
-    parser.add_argument("--buffer-steps", type=int, help="time rows retained for each world")
+    parser.add_argument("--buffer-transitions", type=int,
+                        help="replay capacity in transitions, rounded down to complete world batches")
     parser.add_argument("--policy-batch-size", type=int, help="imagined trajectories per actor update")
     parser.add_argument("--world-model-only-iterations", type=int)
     parser.add_argument("--trim-phase-memory", action="store_true",
@@ -66,24 +68,34 @@ def run(args):
             seed = saved.get("seed")
         if bank is None and saved.get("reset_bank") is not None:
             bank = Path(saved["reset_bank"])
+        replay_worlds = saved.get("num_envs", worlds)
         del saved
     else:
         if task is None:
             raise SystemExit("--task is required for a new training run")
         algorithm = SuperMimicConfig()
         run_cfg = RunConfig(updates_per_sim_step=worlds / 10_240)
+        replay_worlds = 1024
         if args.smoke:
             algorithm, run_cfg = smoke_profile(algorithm, run_cfg)
+            replay_worlds = worlds
     if args.policy_batch_size is not None:
         algorithm = replace(algorithm, policy_batch_size=args.policy_batch_size)
     if args.optimizer is not None:
         algorithm = replace(algorithm, optimizer=args.optimizer)
     overrides = {
         key: getattr(args, key)
-        for key in ("iterations", "log_interval", "buffer_steps", "world_model_only_iterations",
+        for key in ("iterations", "log_interval", "world_model_only_iterations",
                     "action_noise", "action_noise_after_model_phase")
         if getattr(args, key) is not None
     }
+    if worlds < 1:
+        raise ValueError("--num-envs must be positive")
+    capacity = args.buffer_transitions
+    if capacity is None:
+        capacity = run_cfg.buffer_steps * replay_worlds
+    overrides["buffer_steps"] = capacity // worlds
+    overrides["streaming_buffer_steps"] = run_cfg.streaming_buffer_steps * replay_worlds // worlds
     if args.trim_phase_memory:
         overrides["trim_phase_memory"] = True
     if args.no_compile:

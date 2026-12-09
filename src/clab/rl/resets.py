@@ -2,7 +2,7 @@
 
 Use `EventTermCfg(func=ResetFromBank, mode="reset", params=dict(task=task,
 bank_path=path, category=None, seed=0))` for uniform training categories.
-Training streams fresh native layouts in batches of at least 128.
+Training prefetches mixed-category rows, including fresh native layouts.
 Set the category to a scalar or a vector in world order to force starts.
 Fix category zero and call `reset_episodes(env, seeds)` for native seeded layouts.
 Bank categories start at one, in file order. In fixed-category evaluation an
@@ -28,6 +28,14 @@ from clab.env.make import EPISODE_SEEDS, _reset
 
 _POSE_FIELDS = ("qpos", "mocap_pos", "mocap_quat")
 _MIN_LAYOUT_BATCH = 128
+
+
+def _in_background(function, *args):
+    """A single submission whose worker also exits if the environment is closed."""
+    producer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clab-layout")
+    future = producer.submit(function, *args)
+    producer.shutdown(wait=False)
+    return future
 
 
 def capture_episode_context(env) -> None:
@@ -88,13 +96,19 @@ def restore(env, ids: torch.Tensor, rows: dict[str, torch.Tensor]) -> None:
 
 
 class _LayoutPool:
-    """A FIFO of native category-zero states. The sampler writes into independent mjlab entity buffers."""
+    """A FIFO of ready-to-restore episodes sampled outside the policy step."""
 
-    def __init__(self, env, task, seed):
+    def __init__(self, env, task, seed, mixed=None, *, capacity=0):
         self.device = torch.device(env.device)
-        self.size = max(_MIN_LAYOUT_BATCH, env.num_envs)
+        self.mixed = mixed
+        categories = mixed.num_categories if mixed is not None else 1
+        self.size = max(_MIN_LAYOUT_BATCH * categories, env.num_envs, capacity)
+        self.native_batch = max(_MIN_LAYOUT_BATCH, env.num_envs)
         self.ids = torch.arange(self.size, device=self.device)
         self.generator = torch.Generator(self.device).manual_seed(seed)
+        if mixed is not None:
+            self.count_generator = np.random.default_rng(self.generator.initial_seed())
+            self.bank_generator = torch.Generator(self.device).manual_seed(seed + 1)
         self.task = task
         # Use the actual mjlab setters and joint/mocap addresses. Only the writable
         # pose/velocity buffers are private; geometry and the home controller are read-only.
@@ -123,11 +137,39 @@ class _LayoutPool:
         self.offset = 0
         self.next_batch = None
 
-    def _sample(self):
-        self.task.randomize(self.sampler, self.ids, self.generator)
-        result = {key: getattr(self.data, key).clone() for key in _POSE_FIELDS}
+    def _native(self, count):
+        self.task.randomize(self.sampler, self.ids[:count], self.generator)
+        result = {key: getattr(self.data, key)[:count] for key in _POSE_FIELDS}
         if "knob" in self.sampler.scene:
-            result["knob_start_q"] = self.sampler.scene["knob"].data.joint_pos[:, 0].clone()
+            result["knob_start_q"] = self.sampler.scene["knob"].data.joint_pos[:count, 0]
+        return result
+
+    def _sample(self):
+        event = self.mixed
+        if event is None:
+            batches = []
+            for start in range(0, self.size, self.native_batch):
+                native = self._native(min(self.native_batch, self.size - start))
+                batches.append({key: value.clone() for key, value in native.items()})
+            return {key: torch.cat([batch[key] for batch in batches]) for key in batches[0]}
+        # A binomial count followed by uniform positions gives independent live
+        # membership. Each remaining episode independently draws a category and row.
+        live_count = int(self.count_generator.binomial(self.size, 1 / event.num_categories))
+        live = torch.randperm(self.size, device=self.device, generator=self.bank_generator)[:live_count]
+        cats = torch.randint(1, event.num_categories, (self.size,), device=self.device, generator=self.bank_generator)
+        source = event._bank_indices(cats, None, self.bank_generator)
+        result = {key: values.index_select(0, source) for key, values in event.bank.items()}
+        if live_count:
+            for start in range(0, live_count, self.native_batch):
+                dest = live[start:start + self.native_batch]
+                for key, value in self._native(len(dest)).items():
+                    result[key][dest] = value
+            opened = arm_term(self.sampler).cfg.gripper_open
+            result["gripper_goal"][live] = opened
+            result["gripper_target"][live] = opened
+            source[live] = -1
+            cats[live] = 0
+        result.update(source=source, category=cats)
         return result
 
     def _produce(self):
@@ -135,17 +177,14 @@ class _LayoutPool:
         with torch.inference_mode(), stream:
             rows = self._sample()
         if self.stream is not None:
-            # Finish on the producer thread, before releasing its scratch storage
-            # if the environment is closed while this last batch is in flight.
+            # The last worker can outlive env.close(). Finish reading the scene
+            # and private scratch here before releasing these cross-stream tensors.
             self.stream.synchronize()
         return rows
 
     def prefetch(self):
-        if self.offset and self.next_batch is None:
-            # The worker exits after one batch, also if the environment closes without another step.
-            producer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clab-layout")
-            self.next_batch = producer.submit(self._produce)
-            producer.shutdown(wait=False)
+        if self.next_batch is None:
+            self.next_batch = _in_background(self._produce)
 
     def take(self, count):
         end = self.offset + count
@@ -153,15 +192,97 @@ class _LayoutPool:
         self.offset = min(end, self.size)
         if end <= self.size:
             return first
-        self.prefetch()  # Covers consecutive explicit env.reset calls without an intervening step.
-        self.rows = self.next_batch.result()
+        self.rows = self.take_prefetched()
+        self.offset = end - self.size
+        return {key: torch.cat((head, self.rows[key][:self.offset])) for key, head in first.items()}
+
+    def take_prefetched(self):
+        self.prefetch()  # Also covers consecutive explicit env.reset calls.
+        rows = self.next_batch.result()
         self.next_batch = None
         if self.stream is not None:
             consumer = torch.cuda.current_stream(self.device)
-            for value in self.rows.values():
+            for value in rows.values():
                 value.record_stream(consumer)
-        self.offset = end - self.size
-        return {key: torch.cat((head, self.rows[key][:self.offset])) for key, head in first.items()}
+        return rows
+
+
+class _MaskedLayoutPool:
+    """Fixed-address FIFO for CUDA graph resets with a device-owned read cursor."""
+
+    def __init__(self, env, task, seed, mixed):
+        self.worlds = env.num_envs
+        self.source = _LayoutPool(env, task, seed, mixed, capacity=8 * self.worlds)
+        self.rows = {key: field.clone() for key, field in self.source.rows.items()}
+        self.pages = {0: self.source.rows}
+        self.source.rows = None  # Cached pages own the immutable sampler output.
+        self.cursor = torch.zeros(1, device=env.device, dtype=torch.long)
+        self.start = torch.zeros_like(self.cursor)
+        self.slots = self.source.ids
+        self.lower = self.upper = 0
+        self.window_start_lower = self.window_used_upper = 0
+        self.steps = 0
+        self.snapshot = None
+        if self.cursor.is_cuda:
+            self.observer = torch.cuda.Stream(device=self.cursor.device)
+
+    def _read_cursor(self, snapshot, ready):
+        # Only the worker waits for this small copy. The policy thread always
+        # uses a conservative host-side bound until the sample is available.
+        with torch.cuda.stream(self.observer):
+            self.observer.wait_event(ready)
+            return int(snapshot.cpu().numpy()[0])
+
+    def maintain(self):
+        # Poll the cursor asynchronously. If the host has queued many steps,
+        # every world could have reset in each of them. Compact before that upper
+        # bound can cross the FIFO end; no unconsumed layout is skipped or replayed.
+        if not self.cursor.is_cuda:
+            self.lower = self.upper = int(self.cursor.numpy()[0])
+        elif self.snapshot is not None and self.snapshot.done():
+            elapsed = self.steps - self.snapshot_step
+            self.lower = self.snapshot.result()
+            self.upper = self.lower + elapsed * self.worlds
+            self.snapshot = None
+        self.window_used_upper = min(self.window_used_upper, self.upper - self.window_start_lower)
+        if self.window_used_upper + self.worlds > self.source.size:
+            self._refill()
+        self.source.prefetch()
+        if self.cursor.is_cuda and self.snapshot is None and self.window_used_upper >= self.source.size // 2:
+            snapshot = self.cursor.clone()
+            ready = torch.cuda.Event()
+            ready.record()
+            self.snapshot = _in_background(self._read_cursor, snapshot, ready)
+            self.snapshot_step = self.steps
+        self.steps += 1
+        self.upper += self.worlds
+        self.window_used_upper += self.worlds
+
+    def _refill(self):
+        # Copy an exact window of the seeded, serial page stream. A delayed
+        # cursor observation can request a page early, never discard its tail.
+        size = self.source.size
+        first = self.lower // size
+        last = (self.upper + size - 1) // size
+        for page in range(max(self.pages) + 1, last + 1):
+            self.pages[page] = self.source.take_prefetched()
+        for page in tuple(self.pages):
+            if page < first:
+                del self.pages[page]
+        index = self.cursor + self.slots - first * size
+        for key, field in self.rows.items():
+            values = torch.cat([self.pages[page][key] for page in range(first, last + 1)])
+            torch.index_select(values, 0, index, out=field)
+        self.start.copy_(self.cursor)
+        self.window_start_lower = self.lower
+        self.window_used_upper = 0
+
+    def read(self, mask):
+        count = mask.cumsum(0)
+        # False lanes perform an in-range gather as well; callers mask the writes.
+        index = (self.cursor - self.start + count - 1).clamp_min(0)
+        self.cursor.add_(count[-1])
+        return {key: field.index_select(0, index) for key, field in self.rows.items()}
 
 
 def prepare_layout_pool(env, env_ids):
@@ -205,6 +326,7 @@ class ResetFromBank:
                 columns += ("knob_start_q",)
             self.bank = {key: torch.cat([group[key] for group in groups]) for key in columns}
         self.category = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        self.source_row = torch.full_like(self.category, -1)
         env.extras["reset_category"] = self.category
         self.goal = torch.zeros((env.num_envs, 1), device=env.device)
         self.target = torch.zeros_like(self.goal)
@@ -216,6 +338,42 @@ class ResetFromBank:
 
     def prepare_pool(self, task, seed):
         self.pool = _LayoutPool(self.env, task, seed)
+
+    @property
+    def uses_training_distribution(self):
+        reset = self.env.event_manager.get_term_cfg("reset_from_bank")
+        return reset.params.get("category") is None and EPISODE_SEEDS not in self.env.extras
+
+    def prepare_masked_pool(self, task, seed):
+        """Allocate the fixed-address graph FIFO before the first masked training step."""
+        mixed = self if self.num_categories > 1 else None
+        # Explicit env.reset() draws from its own FIFO; reserve a separate random
+        # stream so the first autoresets cannot replay that initial batch.
+        self.masked_pool = _MaskedLayoutPool(self.env, task, seed ^ 0x504F4F4C, mixed)
+        if "knob" in self.env.scene.entities and "knob_start_q" not in self.env.extras:
+            capture_episode_context(self.env)
+
+    def maintain_masked_pool(self):
+        """Schedule native rejection sampling and queue refills outside graph replay."""
+        self.masked_pool.maintain()
+
+    def reset_masked(self, env, mask):
+        """Restore exactly the finishing worlds. All buffers and kernel sizes are fixed."""
+        rows = self.masked_pool.read(mask)
+        data = env.sim.data
+        for key in _POSE_FIELDS:
+            field = getattr(data, key)[:]
+            keep = mask.view(-1, *([1] * (field.ndim - 1)))
+            torch.where(keep, rows[key], field, out=field)
+        data.qvel[:].masked_fill_(mask[:, None], 0)
+        if "knob_start_q" in rows:
+            knob = env.extras["knob_start_q"]
+            torch.where(mask, rows["knob_start_q"], knob, out=knob)
+        if self.num_categories > 1:
+            for field, key in ((self.goal, "gripper_goal"), (self.target, "gripper_target"),
+                               (self.category, "category"), (self.source_row, "source")):
+                keep = mask.view(-1, *([1] * (field.ndim - 1)))
+                torch.where(keep, rows[key], field, out=field)
 
     def _live(self, task, seed, ids, episode_seeds):
         if episode_seeds is not None:
@@ -229,20 +387,23 @@ class ResetFromBank:
                 self.prepare_pool(task, seed)
             _write_poses(self.env, ids, self.pool.take(len(ids)))
 
-    def _bank_rows(self, cats, seeds):
+    def _bank_indices(self, cats, seeds, generator=None):
         groups = (cats - 1).clamp_min(0)
         sizes = self.sizes[groups]
         if seeds is None:
-            local = (torch.rand(len(cats), device=cats.device) * sizes).long()
+            local = (torch.rand(len(cats), device=cats.device, generator=generator) * sizes).long()
         else:
             local = seeds % sizes
-        rows = self.starts[groups] + local
-        return {key: values[rows] for key, values in self.bank.items()}
+        return self.starts[groups] + local
 
     def __call__(self, env, env_ids, *, task, bank_path=None, category=None, seed=0, episode_seeds=None):
         """Training draws independent uniform categories; an explicit evaluation seed selects a native layout or row."""
-        ids = env_ids
+        self._select(env, env_ids, task, category, seed)
+        arm_term(env)._bank_reset_source = self
+
+    def _select(self, env, ids, task, category, seed):
         seeds = env.extras.get(EPISODE_SEEDS)
+        self.source_row[ids] = -1
         if category is None:
             # Sampling the binomial count and uniformly permuting world IDs gives
             # iid uniform categories without a device-to-host read for the number of live rows.
@@ -255,7 +416,7 @@ class ResetFromBank:
             if len(dest):
                 cats = torch.randint(1, self.num_categories, (len(dest),), device=env.device)
                 self.category[dest] = cats
-                self._write_bank(dest, self._bank_rows(cats, None))
+                self._write_bank(dest, self._bank_rows(dest, cats, None))
             return
 
         if isinstance(category, int):
@@ -265,7 +426,7 @@ class ResetFromBank:
             if category == 0:
                 self._live(task, seed, ids, seeds)
             else:
-                self._write_bank(ids, self._bank_rows(self.category[ids], None if seeds is None else seeds[ids]))
+                self._write_bank(ids, self._bank_rows(ids, self.category[ids], None if seeds is None else seeds[ids]))
             return
 
         fixed = torch.as_tensor(category).to(env.device, non_blocking=True).expand(env.num_envs)
@@ -282,7 +443,7 @@ class ResetFromBank:
         else:
             self._live(task, seed, ids, None)
         if self.num_categories > 1:
-            rows = self._bank_rows(cats, None if seeds is None else seeds[ids])
+            rows = self._bank_rows(ids, cats, None if seeds is None else seeds[ids])
             for key in _POSE_FIELDS:
                 before = getattr(env.sim.data, key)[ids]
                 mask = (cats != 0).reshape(-1, *([1] * (before.ndim - 1)))
@@ -292,6 +453,11 @@ class ResetFromBank:
                     capture_episode_context(env)
                 rows["knob_start_q"] = torch.where(cats != 0, rows["knob_start_q"], env.extras["knob_start_q"][ids])
             self._write_bank(ids, rows)
+
+    def _bank_rows(self, ids, cats, seeds):
+        index = self._bank_indices(cats, seeds)
+        self.source_row[ids] = torch.where(cats == 0, -1, index)
+        return {key: values.index_select(0, index) for key, values in self.bank.items()}
 
     def _write_bank(self, ids, rows):
         _write_poses(self.env, ids, rows)

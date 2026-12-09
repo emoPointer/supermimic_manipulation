@@ -22,6 +22,7 @@ from mjlab.utils.noise.noise_cfg import UniformNoiseCfg
 from clab.cell import names
 from clab.cell.control import DECIMATION, imp_action_cfg, imp_robot_cfg, sim_cfg
 from clab.cell.scene import make_scene_cfg
+from clab.cell.workspace import TABLE_Z
 from clab.env.make import _root_body
 from clab.env.task import contact_sensor
 from clab.rl import terms
@@ -31,6 +32,41 @@ from clab.rl.randomization import randomize_dynamics
 from clab.rl.resets import ResetFromBank, maintain_layout_pool, prepare_layout_pool
 from clab.rl.tasks import TASK_BINDINGS
 from clab.tasks import load_task
+
+# (contact records per world, constraint rows per world) from the rollout peaks.
+_CONTACT_CAPACITY = {
+    "box_in_bin": (48, 168),
+    "banana": (40, 160),
+    "shelf_place": (112, 360),
+    "knob_turn": (28, 120),
+}
+
+
+def collection_sim_cfg(task):
+    """Size the training contact/constraint workspaces, keeping the native physics preset."""
+    contacts, constraints = _CONTACT_CAPACITY.get(task.name, (task.nconmax, task.njmax))
+    cfg = sim_cfg(nconmax=contacts, njmax=constraints)
+    if task.name == "shelf_place":
+        cfg.contact_sensor_maxmatch = task.nconmax
+    return cfg
+
+
+def shelf_startup_scene(scene):
+    """Keep the two shelf props clear of each other before the first native layout reset."""
+
+    def configure(spec):
+        scene.spec_fn(spec)
+        # MuJoCo forwards qpos0 before mjlab can run reset events. Both props at
+        # the origin produce 250 contacts; these legal table poses produce zero.
+        spec.body("shelf/shelf").pos = (0.55, 0.15, TABLE_Z)
+        spec.body("bowl/bowl").pos = (0.55, -0.20, TABLE_Z + 0.0005)
+
+    return replace(scene, spec_fn=configure)
+
+
+def _workspace_cost(env):
+    margins = env.action_manager.get_term("arm").policy_workspace_margins()
+    return torch.relu(1 - margins / 0.03).square().sum(-1)
 
 
 def make_train_env_cfg(
@@ -50,6 +86,8 @@ def make_train_env_cfg(
     scene = make_scene_cfg(
         num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
     )
+    if task.name == "shelf_place":
+        scene = shelf_startup_scene(scene)
     props = task.entities()
     sensors = [
         contact_sensor(f"robot_{name}", ("robot", names.ROOT_BODY), (name, _root_body(props[name])))
@@ -118,7 +156,9 @@ def make_train_env_cfg(
                 func=terms.transport, params={"task_name": task.name}, weight=0.2
             ),
             "success": RewardTermCfg(func=terms.success_reward, weight=10.0),
-            "workspace": RewardTermCfg(func=terms.workspace_cost, weight=-0.5),
+            "workspace": RewardTermCfg(
+                func=terms.workspace_cost if play else _workspace_cost, weight=-0.5
+            ),
             "spring_load": RewardTermCfg(func=terms.spring_cost, weight=-0.5),
         },
         terminations={
@@ -130,7 +170,7 @@ def make_train_env_cfg(
             "time_out": TerminationTermCfg(func=terms.expired, time_out=True),
         },
         recorders={"episode": RecorderTermCfg(func=terms.EpisodeOutcomes)},
-        sim=sim_cfg(nconmax=task.nconmax, njmax=task.njmax),
+        sim=collection_sim_cfg(task),
         decimation=DECIMATION,
         episode_length_s=task.horizon_s,
         scale_rewards_by_dt=False,
