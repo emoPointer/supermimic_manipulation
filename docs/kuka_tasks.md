@@ -23,7 +23,7 @@ The prototype reads task thresholds and landmarks from the installed CLab-kuka p
 | Inside and resting height | `box_success_geometry` tests the **root** against the bin-yaw-frame half widths of 102.5 and 67.5 mm, both strict. The root's height above the bin is within **strictly** 15 mm of floor plus box half-height. The native predicate uses neither corner containment nor a separate tilt test. |
 | At rest | Separate linear and angular root-link speed limits, ≤0.01 m/s and ≤0.1 rad/s. |
 | Box touching the bin | `box_contact_margins` tests the box against the bin floor and four walls with a 1 mm proximity band. The solved sensor can register wall contact as well as floor contact. |
-| Released | All four pad boxes clear the box collider. The box half extents are (56.5, 22.5, 50.5) mm from its manifest. Its eight local corners are the signed half extents around the local centre. |
+| Released | WP2 requires clearance greater than 1 mm from all 12 moving gripper colliders. The four pads use their exact boxes. Each of the eight finger meshes uses its compiled bounding box, including its local centre offset, and the extreme vertices of its collision hull along the three box-face normals. The box half extents are (56.5, 22.5, 50.5) mm from its manifest. Its eight local corners are the signed half extents around the local centre. |
 
 **Reset categories.** 0 is the live home layout. 1 enters `close` after `pick_descend`. 2 enters `pick_lift` after `close`. 3 enters `place_carry` after `pick_lift`. 4 enters `place_lower` after `place_hover`. The following release phase is named `open`. The place skill latches its lift height, hover offset and wrist rotation on entry to `place_carry`.
 

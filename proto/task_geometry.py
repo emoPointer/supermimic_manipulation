@@ -114,6 +114,7 @@ def part_boxes(task, name):
 
 
 @cache
+@torch.compiler.assume_constant_result
 @torch.inference_mode(False)
 def _boxes_on(task, name, device, dtype):
     return tuple(t.to(device=device, dtype=dtype) for t in part_boxes(task, name))
@@ -215,14 +216,24 @@ def box_success_geometry(obj_pos, fixture_pos, fixture_quat, linear_vel, angular
 
 
 def box_contact_margins(obj_pos, obj_quat, fixture_pos, fixture_quat, pads):
+    return box_contact_margins_at_pose(
+        (obj_pos, quat_matrix(obj_quat)), (fixture_pos, quat_matrix(fixture_quat)), pads
+    )
+
+
+def box_contact_margins_at_pose(box_pose, bin_pose, hand_boxes, mesh_face_gaps=None):
+    """Contact margins, optionally refining hand bounds with real convex mesh support projections."""
+    obj_pos, rot = box_pose
     boxes = part_boxes_on("box_in_bin", "box", obj_pos)
     centre, half, orient = boxes
-    rot = quat_matrix(obj_quat)
-    solid = (obj_pos[:, None] + centre @ rot.transpose(-1, -2), rot[:, None] @ orient, half)
-    support_gap = pad_gaps(
-        solid, fixture_pos, fixture_quat, part_boxes_on("box_in_bin", "bin", obj_pos)
+    solid = (obj_pos[:, None] + centre @ rot.mT, rot[:, None] @ orient, half)
+    support_gap = pad_gaps_at_pose(
+        solid, bin_pose, part_boxes_on("box_in_bin", "bin", obj_pos)
     ).amin(-1)
-    release_gap = pad_gaps(pads, obj_pos, obj_quat, boxes).amin(-1)
+    hand_gaps = pad_gaps_at_pose(hand_boxes, box_pose, boxes)
+    if mesh_face_gaps is not None:
+        hand_gaps = torch.maximum(hand_gaps, mesh_face_gaps)
+    release_gap = hand_gaps.amin(-1)
     return dict(supported=0.001 - support_gap, released=release_gap - 0.001)
 
 

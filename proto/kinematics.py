@@ -43,6 +43,7 @@ class _ArmGeometry:
 
 
 @cache
+@torch.compiler.assume_constant_result
 @torch.inference_mode(False)
 def _arm_model(device: torch.device, dtype: torch.dtype) -> _ArmGeometry:
     links = control_links()
@@ -111,6 +112,7 @@ class IiwaKinematics:
 
 
 @cache
+@torch.compiler.assume_constant_result
 @torch.inference_mode(False)
 def _guard_geometry(device: torch.device, dtype: torch.dtype):
     cfg = imp_action_cfg()
@@ -153,7 +155,12 @@ class GuardMargins(NamedTuple):
     @property
     def workspace(self) -> torch.Tensor:
         """The 13 training margins for TCP x/y/reach and link, flange and tool floors."""
-        return torch.cat((self.margins[..., :4], self.margins[..., 5:14]), -1)
+        return workspace_margins(self.margins)
+
+
+def workspace_margins(margins: torch.Tensor) -> torch.Tensor:
+    """Select TCP x/y/reach and link/flange/tool floors from the 15 native margins."""
+    return torch.cat((margins[..., :4], margins[..., 5:14]), -1)
 
 
 def guard_margins(q: torch.Tensor) -> GuardMargins:
@@ -318,6 +325,7 @@ def _spring_command(q_des: torch.Tensor, qdot_des: torch.Tensor) -> torch.Tensor
 
 
 @cache
+@torch.compiler.assume_constant_result
 @torch.inference_mode(False)
 def _spring_constants(device: torch.device, dtype: torch.dtype):
     return (
@@ -345,6 +353,42 @@ class GripperGeometry:
     geom_position: torch.Tensor
     geom_rotation: torch.Tensor
     geom_half_size: torch.Tensor
+    geom_aabb: torch.Tensor
+    mesh_hulls: tuple
+
+    def collision_boxes(self):
+        """World OBBs enclosing all moving meshes and pads, with compiled mesh-local offsets."""
+        centres = self.geom_position + (self.geom_rotation @ self.geom_aabb[:, :3, None]).squeeze(
+            -1
+        )
+        return centres, self.geom_rotation, self.geom_aabb[:, 3:]
+
+    def mesh_gaps_on_box_axes(self, box_p, box_R, box_half):
+        """Additional separating distances (m) on the three box normals, for each convex mesh.
+
+        Primitive pads already have exact projections in the OBB test. For a
+        mesh a positive projected gap certifies separation of the real hull.
+        """
+        no_mesh = box_p.new_full(box_p.shape[:-1], -torch.inf)
+        gaps = [no_mesh] * self.geom_position.shape[-2]
+        for slots, vertices in self.mesh_hulls:
+            geom_p = self.geom_position[..., slots, :]
+            geom_R = self.geom_rotation[..., slots, :, :]
+            axes = geom_R.mT @ box_R.unsqueeze(-3)
+            centre = (
+                box_R.mT.unsqueeze(-3) @ (geom_p - box_p.unsqueeze(-2)).unsqueeze(-1)
+            ).squeeze(-1)
+            # Jacobians need only the two extreme vertices per axis. Retaining
+            # every projected hull vertex at every imagined step wastes memory.
+            with torch.no_grad():
+                projected = torch.einsum("vd,...dk->...vk", vertices, axes)
+                lo, hi = projected.argmin(-2), projected.argmax(-2)
+            lower = (vertices[lo] * axes.mT).sum(-1) + centre
+            upper = (vertices[hi] * axes.mT).sum(-1) + centre
+            gap = (torch.maximum(lower, -upper) - box_half).amax(-1)
+            for i, slot in enumerate(slots):
+                gaps[slot] = gap[..., i]
+        return torch.stack(gaps, -1)
 
 
 def _gripper_rotation_matrices(quaternions):
@@ -395,6 +439,19 @@ class GripperKinematics:
         )
         self._geom_body = [slots[model.geom_bodyid[g]] - 1 for g in self.geom_ids]
         bodies, joints, geoms = list(self.body_ids), list(self.joint_ids), list(self.geom_ids)
+        # A MuJoCo hull graph starts with (nvert, nface), nvert edge-list
+        # addresses, then nvert indices into the compiled mesh vertex array.
+        # Both hands use the same four meshes; each vertex set is stored once.
+        groups = {}
+        for slot, geom in enumerate(geoms):
+            if model.geom_type[geom] == mujoco.mjtGeom.mjGEOM_MESH:
+                groups.setdefault(int(model.geom_dataid[geom]), []).append(slot)
+        self._mesh_hulls = []
+        for mesh, slots in groups.items():
+            graph = model.mesh_graph[model.mesh_graphadr[mesh] :]
+            nvert = int(graph[0])
+            vertices = model.mesh_vert[model.mesh_vertadr[mesh] + graph[2 + nvert : 2 + 2 * nvert]]
+            self._mesh_hulls.append((tuple(slots), vertices))
         axes = model.jnt_axis[joints]
         # K v = axis x v, so exp(K theta) can be evaluated for all hinges together.
         skew = np.cross(axes[:, None, :], np.eye(3)).transpose(0, 2, 1)
@@ -409,6 +466,7 @@ class GripperKinematics:
             model.geom_pos[geoms],
             _gripper_rotation_matrices(model.geom_quat[geoms]),
             model.geom_size[geoms],
+            model.geom_aabb[geoms],
         )
         self._tensors = {}
 
@@ -429,10 +487,26 @@ class GripperKinematics:
                         for x in self._local
                     ),
                     torch.tensor(self._geom_body, device=hinges.device),
+                    tuple(
+                        (slots, torch.as_tensor(vertices, device=hinges.device, dtype=hinges.dtype))
+                        for slots, vertices in self._mesh_hulls
+                    ),
                 )
-        offsets, mounts, qref, pivots, eye, skew, skew2, geom_p, geom_R, sizes, geom_body = (
-            self._tensors[key]
-        )
+        (
+            offsets,
+            mounts,
+            qref,
+            pivots,
+            eye,
+            skew,
+            skew2,
+            geom_p,
+            geom_R,
+            sizes,
+            aabb,
+            geom_body,
+            hulls,
+        ) = self._tensors[key]
         theta = (hinges - qref)[..., None, None]
         turns = eye + theta.sin() * skew + (1 - theta.cos()) * skew2
         shifts = pivots - (turns @ pivots.unsqueeze(-1)).squeeze(-1)
@@ -448,7 +522,7 @@ class GripperKinematics:
         body_p, body_R = torch.stack(ps[1:], dim=-2), torch.stack(Rs[1:], dim=-3)
         parents_R = body_R.index_select(-3, geom_body)
         gp = body_p.index_select(-2, geom_body) + (parents_R @ geom_p.unsqueeze(-1)).squeeze(-1)
-        return GripperGeometry(body_p, body_R, gp, parents_R @ geom_R, sizes)
+        return GripperGeometry(body_p, body_R, gp, parents_R @ geom_R, sizes, aabb, hulls)
 
     def driver_angle(self, hinges: torch.Tensor) -> torch.Tensor:
         """Measured split-tendon angle in rad, shape (..., 1), before CLab's dataset normalization."""

@@ -161,8 +161,10 @@ Imagination-only shaping keeps what `main` learned the hard way (`git show main:
 reward and success"); apply all of it from the start, not after the failure reappears:
 
 1. Success surrogate: native geometry, hard forward, sigmoid straight-through backward, actor gradient scaled by
-   0.02 (critic sees the full +10); the 0.5 s hold as an analytic counter. "Released" = both pads clear the object
-   by 1 mm (pad boxes from `rl/kinematics.py`), not an opening threshold.
+   0.02 (critic sees the full +10); the 0.5 s hold as an analytic counter. For box_in_bin all 12 moving gripper
+   collision geoms must clear the box by more than 1 mm. Use the four pad boxes and all eight moving meshes.
+   Test the mesh enclosures and the support of their true convex hulls along the box face normals. Estimate bin support by proximity (at most 1 mm) to the
+   floor or a wall. The other tasks' contact proxies are listed in `docs/kuka_tasks.md`.
 2. Reaching pays only an open hand or a grasp (a closed hand beside the object otherwise earns reaching and the
    policy never opens).
 3. Grasp proxies (object between the pads, pads in the closed-on-object band) are straight-through, so losing the
