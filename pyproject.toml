@@ -10,16 +10,22 @@ readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
   "mjlab==1.5.3",
+  "mujoco",
+  "mujoco-warp",
   "numpy<2.5",
+  "opencv-python-headless>=4.13,<5",
+  "pyyaml",
+  "rsl-rl-lib",
+  "scipy>=1.11",
+  "tensorboard",
+  "tensordict",
   "torch==2.9.1",
   "wandb>=0.23,<1",
+  "warp-lang",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=9,<10", "ruff>=0.14,<0.16"]
-
-[project.entry-points."mjlab.tasks"]
-clab = "clab.tasks.mjlab_plugin"
 
 [project.scripts]
 clab = "clab.cli:main"
@@ -37,6 +43,9 @@ explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A sourced ROS shell advertises launch-test plugins from its own Python installation.
+addopts = ["-p", "no:launch_testing", "-p", "no:launch_ros"]
+markers = ["gpu: needs a CUDA device"]
 
 [tool.ruff]
 line-length = 100

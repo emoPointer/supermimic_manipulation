@@ -1,0 +1,66 @@
+{
+  "units": "meters",
+  "frame": "iiwa_link_0",
+  "source": "phone video 2026-10-30 registered to the robot (COLMAP + 3DGS + CAD ICP): table edges, base plate and D455 stand fitted; see docs/kuka_sim.md",
+  "table": {
+    "centre_xy": [
+      0.3964735435523128,
+      -0.01107511393116873
+    ],
+    "yaw_deg": -0.4040075819342181,
+    "size": [
+      1.2,
+      0.9
+    ],
+    "fitted_size": [
+      1.1996654507349795,
+      0.9016651106957934
+    ],
+    "top_z": -0.01,
+    "reconstructed_top_z": -0.0198542054974426,
+    "thickness": 0.06,
+    "height": 0.8,
+    "height_note": "floor not reconstructed; 0.80 m is a placeholder",
+    "leg_width": 0.06,
+    "leg_inset": 0.08,
+    "leg_note": "leg_width and leg_inset are placeholders: the legs were barely seen by the video"
+  },
+  "base_plate": {
+    "centre_xy": [
+      -0.004708355340395931,
+      3.885381286697007e-06
+    ],
+    "yaw_deg": -0.4040075819342181,
+    "size": [
+      0.3959999084472656,
+      0.40499990844726563
+    ],
+    "top_z": 0.0,
+    "method": "dark component of the baked table texture"
+  },
+  "d455_stand": {
+    "base_xy": [
+      0.9311872408064185,
+      0.0011441564113607305
+    ],
+    "pole_radius": 0.013051890328651733,
+    "upper_radius": 0.0111,
+    "foot_radius": 0.054068442846941275,
+    "foot_height": 0.015,
+    "top_z": 0.43407004217181827,
+    "mount_radius": 0.012
+  },
+  "robot": {
+    "capture_joints_deg": [
+      -13.765,
+      23.395,
+      16.748,
+      -111.38,
+      -12.978,
+      44.587,
+      11.147
+    ],
+    "capture_driver": 0.0,
+    "gripper_yaw_deg": 0.0
+  }
+}

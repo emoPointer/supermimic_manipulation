@@ -1,0 +1,313 @@
+{
+ "mug": {
+  "file": "print/mug.stl",
+  "rgba": [
+   0.75,
+   0.02,
+   0.02,
+   1.0
+  ],
+  "colliders": [
+   {
+    "type": "mesh",
+    "file": "collision/mug_0.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_1.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_2.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_3.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_4.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_5.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_6.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_7.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_8.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_9.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_10.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_11.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_12.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_13.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_14.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_15.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_16.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_17.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_18.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_19.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_20.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_21.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_22.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_23.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_24.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_25.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_26.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_27.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_28.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_29.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_30.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/mug_31.stl"
+   }
+  ],
+  "extents_mm": [
+   69.1,
+   102.6,
+   82.9
+  ],
+  "volume_cm3": 99.37,
+  "infill": 0.25,
+  "note": "print upright, tree supports under the handle only; weigh it, the sim uses the estimate",
+  "mass": 0.08583402632311102,
+  "com": [
+   0.0009820656991464051,
+   -0.012376801543233585,
+   -0.007831834313387
+  ],
+  "inertia": [
+   [
+    0.00011084072286883959,
+    -8.447736143784413e-09,
+    -2.2030942176471192e-07
+   ],
+   [
+    -8.447736143784413e-09,
+    9.423611153086334e-05,
+    -4.2599993885447665e-06
+   ],
+   [
+    -2.2030942176471192e-07,
+    -4.2599993885447665e-06,
+    9.21635066546349e-05
+   ]
+  ]
+ },
+ "tree": {
+  "file": "print/tree.stl",
+  "rgba": [
+   0.55,
+   0.32,
+   0.12,
+   1.0
+  ],
+  "colliders": [
+   {
+    "type": "box",
+    "size": [
+     0.08,
+     0.08,
+     0.015
+    ],
+    "pos": [
+     0.0,
+     0.0,
+     -0.08
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "type": "box",
+    "size": [
+     0.015,
+     0.015,
+     0.08
+    ],
+    "pos": [
+     0.0,
+     0.0,
+     0.015
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ],
+  "extents_mm": [
+   160.0,
+   160.0,
+   190.0
+  ],
+  "volume_cm3": 909.59,
+  "infill": 0.15,
+  "note": "print base down; clamp the base to the table",
+  "mass": 0.2841350429761072,
+  "com": [
+   -6.002671994688439e-06,
+   -2.428084120373337e-18,
+   -0.06531733267656947
+  ],
+  "inertia": [
+   [
+    0.0009601173577601919,
+    1.6987719445685546e-21,
+    2.0520956823697223e-07
+   ],
+   [
+    1.6987719445685546e-21,
+    0.0009600856191015598,
+    5.401592085865651e-20
+   ],
+   [
+    2.0520956823697223e-07,
+    5.401592085865651e-20,
+    0.0010302912174588177
+   ]
+  ]
+ },
+ "branch": {
+  "file": "print/branch.stl",
+  "rgba": [
+   0.55,
+   0.32,
+   0.12,
+   1.0
+  ],
+  "colliders": [
+   {
+    "type": "box",
+    "size": [
+     0.04,
+     0.0025,
+     0.0075
+    ],
+    "pos": [
+     0.055,
+     0.0,
+     0.055
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ],
+  "extents_mm": [
+   105.0,
+   5.0,
+   15.0
+  ],
+  "volume_cm3": 7.83,
+  "infill": 1.0,
+  "note": "print lying on its 80 x 15 mm face; 100 % infill",
+  "mass": 0.009708749177698591,
+  "com": [
+   0.04274623736741435,
+   1.7607897454010515e-20,
+   0.05499999970111398
+  ],
+  "inertia": [
+   [
+    2.03279712926523e-07,
+    5.682126307497111e-23,
+    -3.580650466527283e-16
+   ],
+   [
+    5.682126307497111e-23,
+    9.05241429824433e-06,
+    9.402286244924652e-24
+   ],
+   [
+    -3.580650466527283e-16,
+    9.402286244924652e-24,
+    8.889587705083156e-06
+   ]
+  ]
+ }
+}

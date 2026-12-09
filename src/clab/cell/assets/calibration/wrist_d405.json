@@ -1,0 +1,59 @@
+{
+ "setup": "eye_in_hand",
+ "camera": {
+  "model": "D405",
+  "name": "Intel RealSense D405",
+  "serial": "230322270826",
+  "firmware": "5.12.14.100"
+ },
+ "parent_frame": "iiwa_link_flange",
+ "image_topic": "/d405/color/image_raw",
+ "parent_from_optical": [
+  [
+   0.006384421220146708,
+   0.7746648798093777,
+   0.6323397529458401,
+   -0.07171425760807543
+  ],
+  [
+   -0.9999695949740369,
+   0.007777275030805275,
+   0.0005684369407363832,
+   0.00905439134315506
+  ],
+  [
+   -0.004477532037196474,
+   -0.632324155780101,
+   0.7746909795033361,
+   0.059387744253590266
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "optical_axes": "colour optical (x right, y down, z forward)",
+ "intrinsics": {
+  "width": 1280,
+  "height": 720,
+  "fx": 651.4410400390625,
+  "fy": 650.506103515625,
+  "ppx": 634.492919921875,
+  "ppy": 362.3348388671875,
+  "model": "distortion.inverse_brown_conrady",
+  "coeffs": [
+   -0.054787538945674896,
+   0.06388674676418304,
+   0.00029941514367237687,
+   0.000606013520155102,
+   -0.02185656689107418
+  ]
+ },
+ "holdout_translation_rms_mm": 0.8981371953946463,
+ "holdout_rotation_rms_deg": 0.2800538120378831,
+ "views": 40,
+ "chain_rms_px": 1.0237373556492932,
+ "source": "outputs/kuka_fri/hand_eye/wrist1/solution/hand_eye_result.json (2026-10-30, ChArUco 7x7, hand_eye_solve.py)"
+}

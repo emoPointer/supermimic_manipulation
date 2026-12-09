@@ -1,0 +1,208 @@
+{
+ "link_0": [
+  {
+   "file": "link_0_0.obj",
+   "rgba": [
+    0.6,
+    0.6,
+    0.6,
+    1.0
+   ],
+   "vertices": 6704
+  },
+  {
+   "file": "link_0_1.obj",
+   "rgba": [
+    0.8,
+    0.8,
+    0.8,
+    1.0
+   ],
+   "vertices": 130
+  }
+ ],
+ "link_1": [
+  {
+   "file": "link_1_0.obj",
+   "rgba": [
+    0.6,
+    0.6,
+    0.6,
+    1.0
+   ],
+   "vertices": 4111
+  }
+ ],
+ "link_2": [
+  {
+   "file": "link_2_0.obj",
+   "rgba": [
+    0.6,
+    0.6,
+    0.6,
+    1.0
+   ],
+   "vertices": 7657
+  },
+  {
+   "file": "link_2_1.obj",
+   "rgba": [
+    1.0,
+    0.498,
+    0.0,
+    1.0
+   ],
+   "vertices": 1221
+  },
+  {
+   "file": "link_2_2.obj",
+   "rgba": [
+    0.8,
+    0.8,
+    0.8,
+    1.0
+   ],
+   "vertices": 360
+  },
+  {
+   "file": "link_2_3.obj",
+   "rgba": [
+    0.2,
+    0.2,
+    0.2,
+    1.0
+   ],
+   "vertices": 239
+  }
+ ],
+ "link_3": [
+  {
+   "file": "link_3_0.obj",
+   "rgba": [
+    0.6,
+    0.6,
+    0.6,
+    1.0
+   ],
+   "vertices": 4111
+  }
+ ],
+ "link_4": [
+  {
+   "file": "link_4_0.obj",
+   "rgba": [
+    0.6,
+    0.6,
+    0.6,
+    1.0
+   ],
+   "vertices": 7657
+  },
+  {
+   "file": "link_4_1.obj",
+   "rgba": [
+    1.0,
+    0.498,
+    0.0,
+    1.0
+   ],
+   "vertices": 1221
+  },
+  {
+   "file": "link_4_2.obj",
+   "rgba": [
+    0.8,
+    0.8,
+    0.8,
+    1.0
+   ],
+   "vertices": 360
+  },
+  {
+   "file": "link_4_3.obj",
+   "rgba": [
+    0.2,
+    0.2,
+    0.2,
+    1.0
+   ],
+   "vertices": 239
+  }
+ ],
+ "link_5": [
+  {
+   "file": "link_5_0.obj",
+   "rgba": [
+    0.6,
+    0.6,
+    0.6,
+    1.0
+   ],
+   "vertices": 4552
+  }
+ ],
+ "link_6": [
+  {
+   "file": "link_6_0.obj",
+   "rgba": [
+    0.6,
+    0.6,
+    0.6,
+    1.0
+   ],
+   "vertices": 4336
+  },
+  {
+   "file": "link_6_1.obj",
+   "rgba": [
+    1.0,
+    0.498,
+    0.0,
+    1.0
+   ],
+   "vertices": 2153
+  },
+  {
+   "file": "link_6_2.obj",
+   "rgba": [
+    0.2,
+    0.2,
+    0.2,
+    1.0
+   ],
+   "vertices": 670
+  }
+ ],
+ "link_7": [
+  {
+   "file": "link_7_0.obj",
+   "rgba": [
+    0.8,
+    0.8,
+    0.8,
+    1.0
+   ],
+   "vertices": 3381
+  },
+  {
+   "file": "link_7_1.obj",
+   "rgba": [
+    0.4,
+    0.4,
+    0.4,
+    1.0
+   ],
+   "vertices": 400
+  },
+  {
+   "file": "link_7_2.obj",
+   "rgba": [
+    0.6,
+    0.8,
+    0.8,
+    1.0
+   ],
+   "vertices": 254
+  }
+ ]
+}

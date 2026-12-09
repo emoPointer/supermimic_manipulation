@@ -1,0 +1,448 @@
+{
+ "gear": {
+  "file": "print/gear.stl",
+  "rgba": [
+   0.27,
+   0.54,
+   0.39,
+   1.0
+  ],
+  "colliders": [
+   {
+    "type": "mesh",
+    "file": "collision/gear_0.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_1.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_2.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_3.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_4.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_5.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_6.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_7.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_8.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_9.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_10.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_11.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_12.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_13.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_14.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_15.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_16.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_17.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_18.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_19.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_20.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_21.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_22.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_23.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_24.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_25.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_26.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_27.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_28.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_29.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_30.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_31.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_32.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_33.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_34.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_35.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_36.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_37.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_38.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_39.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_40.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/gear_41.stl"
+   }
+  ],
+  "extents_mm": [
+   60.0,
+   59.4,
+   42.0
+  ],
+  "volume_cm3": 43.67,
+  "infill": 1.0,
+  "note": "boss up, 100 % infill",
+  "mass": 0.054152268180847306,
+  "com": [
+   1.3389898570550266e-13,
+   -4.520530291768023e-14,
+   0.014881374909710667
+  ],
+  "inertia": [
+   [
+    1.5331059616406825e-05,
+    -5.650945017845402e-19,
+    1.0576602349852799e-16
+   ],
+   [
+    -5.650945017845402e-19,
+    1.5331059589695953e-05,
+    -3.5816193990561824e-17
+   ],
+   [
+    1.0576602349852799e-16,
+    -3.5816193990561824e-17,
+    1.4856178876869691e-05
+   ]
+  ],
+  "pitch_radius": 0.027,
+  "bore_radius": 0.0054,
+  "height": 0.041999999999999996
+ },
+ "fixed_gear": {
+  "file": "print/fixed_gear.stl",
+  "rgba": [
+   0.53,
+   0.5,
+   0.62,
+   1.0
+  ],
+  "colliders": [
+   {
+    "type": "cylinder",
+    "size": [
+     0.02325,
+     0.006,
+     0.0
+    ],
+    "pos": [
+     0.0,
+     0.0,
+     0.006
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_1.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_2.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_3.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_4.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_5.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_6.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_7.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_8.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_9.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_10.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_11.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_12.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_13.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_14.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_15.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_16.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_17.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/fixed_gear_18.stl"
+   }
+  ],
+  "extents_mm": [
+   60.0,
+   59.4,
+   12.0
+  ],
+  "volume_cm3": 25.27,
+  "infill": 0.25,
+  "note": "bore chamfer down",
+  "mass": 0.017630164964218556,
+  "com": [
+   1.6845976880444283e-13,
+   -5.2772179166966195e-14,
+   0.005997062062988932
+  ],
+  "inertia": [
+   [
+    3.573234787447926e-06,
+    2.0889201917170456e-16,
+    -1.6935161988485225e-17
+   ],
+   [
+    2.0889201917170456e-16,
+    3.5732347727568734e-06,
+    5.3076967802947135e-18
+   ],
+   [
+    -1.6935161988485225e-17,
+    5.3076967802947135e-18,
+    6.725967330501407e-06
+   ]
+  ],
+  "bore_radius": 0.0053
+ },
+ "base": {
+  "file": "print/base.stl",
+  "rgba": [
+   0.62,
+   0.22,
+   0.27,
+   1.0
+  ],
+  "colliders": [
+   {
+    "type": "box",
+    "size": [
+     0.065,
+     0.038,
+     0.003
+    ],
+    "pos": [
+     0.0,
+     0.0,
+     0.003
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "type": "cylinder",
+    "size": [
+     0.009,
+     0.0008,
+     0.0
+    ],
+    "pos": [
+     0.027,
+     0.0,
+     0.0068000000000000005
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "type": "cylinder",
+    "size": [
+     0.005,
+     0.016300000000000002,
+     0.0
+    ],
+    "pos": [
+     0.027,
+     0.0,
+     0.016300000000000002
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ],
+  "extents_mm": [
+   130.0,
+   76.0,
+   32.6
+  ],
+  "volume_cm3": 61.36,
+  "infill": 1.0,
+  "note": "flat side down, 100 % infill for stiff posts; clamp to the table",
+  "mass": 0.0760914613630513,
+  "com": [
+   0.00044892385729655953,
+   5.391953005985076e-20,
+   0.003755456237430802
+  ],
+  "inertia": [
+   [
+    3.441554300554629e-05,
+    2.6829976195092615e-14,
+    -7.591341770335003e-07
+   ],
+   [
+    2.6829976195092615e-14,
+    0.00010313886718375967,
+    -1.0107199103637243e-19
+   ],
+   [
+    -7.591341770335003e-07,
+    -1.0107199103637243e-19,
+    0.00013525129564857073
+   ]
+  ]
+ }
+}

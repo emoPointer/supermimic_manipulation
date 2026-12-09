@@ -1,5 +1,21 @@
 # SuperMimic for robot manipulation
 
+## KUKA branch
+
+This branch runs CLab's 15 scripted manipulation tasks on the iiwa 7 and Robotiq 2F-85.
+These commands install the environment and run the expert on four independently seeded layouts.
+
+```bash
+uv sync --extra dev
+uv run clab tasks
+uv run clab expert box_in_bin --seeds 0 3 --num-envs 4
+```
+
+The [KUKA port plan](docs/kuka_port.md) tracks training and adapter work. The original
+ARX5 results and commands below describe the [main branch](https://github.com/emoPointer/supermimic_manipulation/tree/main).
+
+## ARX5 implementation on main
+
 This repository adapts [SuperMimic](https://arxiv.org/abs/2610.28480), policy optimization by
 backpropagating the task return through a learned differentiable world model, from humanoid
 motion tracking to state-based robot manipulation. Episodes start from
