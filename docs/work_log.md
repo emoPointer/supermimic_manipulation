@@ -1872,8 +1872,10 @@ in `runs/wpp1/combined/phase-table.md`.
 
 The initial post-merge 32-world banana smoke failed before graph capture
 during its first native physics step (Warp CUDA 700). Box at both widths
-completed. WP-P2 measured up to 168 constraints in the initial unplaced
-banana/plate geometry, above the configured 160. The box-only loss trials
+completed. The initial unplaced banana and plate overlapped. A raw pyramidal-cone
+MuJoCo probe reached 168 constraints, but the actual elliptic-cone CPU
+configuration gave 38 contacts and 128 constraints. The CPU measurements
+alone do not establish a GPU overflow cause. The box-only loss trials
 use the frozen, smoke-tested box path at `4dbc7d6`.
 
 ### Banana cold-start correction
@@ -1904,3 +1906,21 @@ with zero overflow and maximum raw actor-coordinate errors of 2.98e-7,
 covers the real warmup sequence and seeded equivalence. The exclusive widths
 probe and raw output are in `runs/p2/banana-startup-widths.py` and
 `runs/p2/banana-startup-widths-r2.log`.
+
+The combined checkpoint smokes used the same five banks and commands listed
+above. The four unaffected tasks ran at `4dbc7d6`. Their raw rebuild error /
+candidate agreement values were 4.17233e-7 / 1.000000 (box), 4.17233e-7 /
+0.997283 (shelf), 7.45058e-7 / 1.000000 (knob) and 4.76837e-7 / 0.986413
+(door). The banana smoke ran again on the merged startup fix `e9b0c2d`:
+
+```bash
+.venv/bin/clab train supermimic --task banana --smoke --seed 0 \
+  --reset-bank banks/banana/train.pt --output runs/wpp1/combined/smoke-banana-separated
+```
+
+It completed at iteration 3, saved, reloaded and updated, with raw error
+4.17233e-7 and candidate agreement 1.000000. All five passed those
+checkpoint checks and had zero divergence, physics overflows and contact-match
+overflows. The repaired tree passed Ruff and the full non-GPU test selection
+(144 passed, 17 deselected and 11 warnings). The original failed
+`combined/smoke-banana` output is retained independently of this repeat.
