@@ -196,9 +196,13 @@ phase 1; a one-step latency option comes in phase 5 (eval100-v2 has it). The con
 
 ### Hardware budget (RTX 4090, 24 GB, shared with the desktop)
 
-`num_envs` is chosen from the WP-C benchmark (target: the largest power of two that fits 21 GB with the world
-model and replay; expected 2,048). One training run at a time on the GPU. Collection of 10,240 transitions per
-iteration as on `main` (steps per env = 10,240 / num_envs).
+Measured by WP-B on the exclusive 4090 (FP32 controller, substep graphs): 7,049 / 7,014 / 6,547 world-steps/s at
+1,024 worlds for box_in_bin / banana / door_open (10,466 / 10,375 / 8,750 at 2,048), estimated training footprint
+14.9-15.4 GiB at 1,024 and 22.1-23.1 GiB at 2,048. **`num_envs` = 1,024** until the performance gate fits 2,048
+(contact capacities sized to measured use, replay sized in transitions). One training run at a time on the GPU.
+Collection of 10,240 transitions per iteration as on `main` (10 steps per world at 1,024).
+Policy-step profile at 1,024 worlds (box_in_bin, 150 ms): physics 66 ms, auto-reset 27 ms (door 48 ms), GPU idle
+gaps 32 ms, SVD 4.6 ms, the CPU cabinet-damping loop < 1 %. The native SVD stays.
 
 ### Performance gate (before any full training run)
 
@@ -225,6 +229,11 @@ expected payoff:
    (log recompilations); BF16 autocast for MLPs, TF32 matmuls, fused Adam; logging reductions every N iterations,
    not per step.
 4. **Batch sizes and `num_envs`** chosen for throughput under 21 GB, from measurements.
+5. **Resets** (18-30 % of a policy step in WP-B's profile): category-0 layouts drawn from a GPU pool pre-sampled in
+   large batches by the task's own `randomize` machinery (refilled when exhausted) instead of rejection sampling
+   per reset; bank restores as pure tensor writes; no host sync in the reset path beyond the cabinet-damping loop.
+6. **Memory for 2,048 worlds**: `nconmax`/`njmax` per task at about 2-3x the peak measured in rollouts (as `main`
+   did for PPO), replay capacity in transitions rather than steps per world.
 
 Acceptance: a before/after table of seconds per iteration by phase; compile warm-up time; peak memory; and the
 first 50 iterations' world-model loss with the optimizations on vs off on the same seed agree within run-to-run
