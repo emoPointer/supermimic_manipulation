@@ -164,10 +164,10 @@ def workspace_margins(margins: torch.Tensor) -> torch.Tensor:
     return torch.cat((margins[..., :4], margins[..., 5:14]), -1)
 
 
-def guard_margins(q: torch.Tensor) -> GuardMargins:
+def guard_margins(q: torch.Tensor, frames: ArmFrames | None = None) -> GuardMargins:
     """Evaluate all native margins. The upper TCP x margin is +inf in the impedance preset."""
     cfg, hulls, bands = _guard_geometry(q.device, q.dtype)
-    f = IiwaKinematics.frames(q)
+    f = IiwaKinematics.frames(q) if frames is None else frames
     p, _ = IiwaKinematics.tcp_from_frames(f)
     x, y, z = p.unbind(-1)
     margins = [

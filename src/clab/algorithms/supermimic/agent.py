@@ -12,14 +12,42 @@ from contextlib import contextmanager
 
 import torch
 from torch import nn
+from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
 
 from .config import SuperMimicConfig
 from .networks import Critic, Policy, WorldModel, WorldModelEnsemble
+from .wm_graph import WorldModelUpdateGraph
 
 
 def _finite(name: str, value: torch.Tensor) -> None:
     if not torch.isfinite(value).all():
         raise FloatingPointError(f"SuperMimic non-finite {name}")
+
+
+def _load_optimizer(optimizer, state):
+    if isinstance(optimizer, torch.optim.Adam):
+        # Fused CUDA Adam hosts its step counter on device. Select that execution
+        # mode before PyTorch restores the counters, including older CPU checkpoints.
+        state = {
+            **state,
+            "param_groups": [
+                {**saved, "fused": current["fused"]}
+                for saved, current in zip(state["param_groups"], optimizer.param_groups, strict=True)
+            ],
+        }
+    optimizer.load_state_dict(state)
+
+
+def _captured_adam_step(optimizer, learning_rate):
+    # Adam's fused kernel accepts a device learning rate. Keep the checkpoint's
+    # ordinary scalar schedule and optimizer flags outside graph construction.
+    (group,) = optimizer.param_groups
+    old_lr, old_capturable = group["lr"], group["capturable"]
+    group["lr"], group["capturable"] = learning_rate, True
+    try:
+        optimizer.step()
+    finally:
+        group["lr"], group["capturable"] = old_lr, old_capturable
 
 
 class _MuonAndAdamW:
@@ -45,6 +73,7 @@ class _MuonAndAdamW:
             lr=learning_rate,
             betas=betas,
             weight_decay=0,
+            fused=True if hidden_weights[0].is_cuda else None,
         )
 
     @property
@@ -59,12 +88,32 @@ class _MuonAndAdamW:
         self.muon.step()
         self.adamw.step()
 
+    @torch.no_grad()
+    def captured_step(self, learning_rate):
+        # torch.optim.Muon uses a Python alpha for its final add_, which would
+        # freeze the schedule at capture. Retain its BF16 iteration and momentum
+        # arithmetic and use a device scalar for that last scaled addition.
+        (group,) = self.muon.param_groups
+        for param in group["params"]:
+            grad = param.grad
+            momentum = self.muon.state[param]["momentum_buffer"]
+            momentum.lerp_(grad, 1 - group["momentum"])
+            direction = grad.lerp(momentum, group["momentum"]) if group["nesterov"] else momentum
+            direction = _zeropower_via_newtonschulz(
+                direction, group["ns_coefficients"], group["ns_steps"], group["eps"]
+            )
+            rate = _adjust_lr(learning_rate, group["adjust_lr_fn"], param.shape)
+            if group["weight_decay"]:
+                param.mul_(1 - learning_rate * group["weight_decay"])
+            param.addcmul_(direction, -rate)
+        _captured_adam_step(self.adamw, learning_rate)
+
     def state_dict(self):
         return {"muon": self.muon.state_dict(), "adamw": self.adamw.state_dict()}
 
     def load_state_dict(self, state):
         self.muon.load_state_dict(state["muon"])
-        self.adamw.load_state_dict(state["adamw"])
+        _load_optimizer(self.adamw, state["adamw"])
 
 
 @contextmanager
@@ -142,7 +191,10 @@ class SuperMimicAgent:
 
         def optimizer(model, betas=(0.9, 0.999)):
             if cfg.optimizer == "adam":
-                return torch.optim.Adam(model.parameters(), lr=cfg.learning_rate, betas=betas)
+                return torch.optim.Adam(
+                    model.parameters(), lr=cfg.learning_rate, betas=betas,
+                    fused=True if self.device.type == "cuda" else None,
+                )
             return _MuonAndAdamW(model, cfg.learning_rate, betas)
 
         self.wm_optimizer = optimizer(self.wm)
@@ -151,22 +203,31 @@ class SuperMimicAgent:
         self.world_model_updates = self.policy_updates = 0
         # Device-side validity of every world-model update since construction.
         self._world_model_ok = torch.ones((), dtype=torch.bool, device=self.device)
-        self._world_model_loss_call = self._world_model_loss
-        self._imagine_step_call = self._imagine_step
+        self._world_model_fit_call = self._world_model_fit_step
+        self._world_model_graph = None
+        self._compiled_imagine_step = None
 
     def enable_world_model_compile(self, enabled: bool = True) -> None:
-        """Select the fixed-shape loss execution path without wrapping model state.
+        """Compile a fixed-shape fitting step and capture complete CUDA updates.
 
-        Compilation is lazy and fail-closed: an unsupported full graph raises on
-        its first use rather than silently falling back to eager execution.
-        This runtime choice is not an algorithm/checkpoint configuration field.
+        The first CUDA minibatch warms the compiled kernels and optimizer. The
+        second captures the whole window, backward, clipping and optimizer.
+        Every minibatch performs exactly one update. Checkpoints store the
+        parameters and moments independently of this runtime execution choice.
         """
         if type(enabled) is not bool:
             raise ValueError("World-model compilation must be explicitly enabled or disabled")
-        self._world_model_loss_call = (
-            torch.compile(self._world_model_loss, fullgraph=True, dynamic=False, mode="default")
+        # A single update uses the same step eight times. Compile its forward and
+        # backward once per input gradient layout without unrolling the whole window.
+        self._world_model_fit_call = (
+            torch.compile(self._world_model_fit_step, fullgraph=True, dynamic=False)
             if enabled
-            else self._world_model_loss
+            else self._world_model_fit_step
+        )
+        self._world_model_graph = (
+            WorldModelUpdateGraph(self.device, self.wm_optimizer.param_groups[0]["lr"])
+            if enabled and self.device.type == "cuda"
+            else None
         )
 
     def enable_policy_update_compile(self, enabled: bool = True) -> None:
@@ -177,10 +238,10 @@ class SuperMimicAgent:
         """
         if type(enabled) is not bool:
             raise ValueError("Policy-update compilation must be explicitly enabled or disabled")
-        self._imagine_step_call = (
+        self._compiled_imagine_step = (
             torch.compile(self._imagine_step, fullgraph=True, dynamic=False, mode="default")
             if enabled
-            else self._imagine_step
+            else None
         )
 
     @torch.no_grad()
@@ -192,34 +253,33 @@ class SuperMimicAgent:
             )
         if obs.dtype != torch.float32:
             raise ValueError("Policy observation must be float32")
-        _finite("policy observation", obs)
         self.policy.obs_norm.update(obs)
 
     @torch.no_grad()
-    def observe_transition(self, transition: dict) -> None:
-        """Update WM moments from real PRE/terminal POST, never resets.
+    def observe_transitions(self, state, next_state, action, context, valid) -> torch.Tensor:
+        """Update WM moments from a bounded block of training-world replay rows before learning."""
+        features = self.mdp.inputs(state.flatten(0, 1), action.flatten(0, 1), context.flatten(0, 1))
+        targets = self.mdp.targets(state.flatten(0, 1), next_state.flatten(0, 1))
+        inputs_ok = self.wm.in_norm.update_masked(features.reshape(*valid.shape, -1), valid)
+        outputs_ok = self.wm.out_norm.update_masked(targets.reshape(*valid.shape, -1), valid)
+        return inputs_ok & outputs_ok
 
-        The runner updates actor moments separately from returned NEXT observations,
-        including autoresets, matching the original PPO collection order.
-        The critic follows the reference implementation and updates its moments
-        separately from detached imagined inputs before critic regression.
-        """
-        state, next_state = transition["s"], transition["s1"]
-        action, context = transition["a"], transition["context"]
-        features = self.mdp.inputs(state, action, context)
-        targets = self.mdp.targets(state, next_state)
-        obs = transition["obs"]
-        # Check all three before updating any moments.
-        for name, value, dim in (
-            ("world model features", features, self.mdp.input_dim),
-            ("world model targets", targets, self.mdp.delta_dim),
-            ("policy observation", obs, self.mdp.obs_dim),
-        ):
-            if value.ndim != 2 or value.shape[-1] != dim:
-                raise ValueError(f"{name} must have shape (batch, {dim})")
-            _finite(name, value)
-        self.wm.in_norm.update(features)
-        self.wm.out_norm.update(targets)
+    def _world_model_fit_step(self, state, action, context, target, rows, scale, member):
+        features, command, tendon = self.mdp.command_inputs(state, action, context)
+        if member is None:
+            delta = self.wm.predict_delta(features)
+        else:
+            delta = self.wm.predict_delta(features, member)
+        # The learned coordinates and every subsequent input are independent of
+        # the success streak. Its mesh-distance calculation belongs to imagination.
+        predicted = self.mdp.integrate_command(state, delta, action, command, tendon)
+        error = self.mdp.state_error(predicted, target)
+        if error.shape != (self.cfg.wm_batch_size, self.mdp.delta_dim):
+            raise ValueError("MDP state_error must have shape (batch, delta_dim)")
+        finite = (torch.isfinite(predicted) | ~rows).all() & (torch.isfinite(error) | ~rows).all()
+        # Mask before squaring. Tails following a terminal cannot affect the loss.
+        error = torch.where(rows, error, 0)
+        return predicted, (error / scale).square().mean(-1).sum(), finite
 
     def _world_model_loss(
         self, windows, member=None
@@ -242,6 +302,10 @@ class SuperMimicAgent:
         last_error = torch.zeros((), device=self.device)
         last_count = torch.zeros((), device=self.device)
         all_finite = torch.ones((), device=self.device, dtype=torch.bool)
+        # Occasional no-grad diagnostics need no separate compiled backward layout.
+        fit_step = (
+            self._world_model_fit_call if torch.is_grad_enabled() else self._world_model_fit_step
+        )
         for step in range(self.cfg.wm_window):
             active = windows["mask"][:, step] > 0
             rows = active[:, None]
@@ -249,25 +313,17 @@ class SuperMimicAgent:
             action = torch.where(rows, windows["a"][:, step], padding_action)
             context = torch.where(rows, windows["context"][:, step], padding_context)
             target = torch.where(rows, windows["s1"][:, step], padding_target)
-            if member is None:  # Single model, or the ensemble-mean prediction.
-                predicted = self.wm.step(state, action, context)
-            else:
-                predicted = self.wm.step(state, action, context, member)
-            all_finite = all_finite & (torch.isfinite(predicted) | ~rows).all()
-            error = self.mdp.state_error(predicted, target)
-            if error.shape != (self.cfg.wm_batch_size, self.mdp.delta_dim):
-                raise ValueError("MDP state_error must have shape (batch, delta_dim)")
-            all_finite = all_finite & (torch.isfinite(error) | ~rows).all()
-            # Mask before squaring, so invalid rows never form NaN * 0 losses.
-            error = torch.where(rows, error, torch.zeros_like(error))
-            per_sample = (error / scale).square().mean(-1)
-            total = total + per_sample.sum()
+            predicted, step_error, finite = fit_step(
+                state, action, context, target, rows, scale, member
+            )
+            all_finite = all_finite & finite
+            total = total + step_error
             count = active.sum()
             valid_count = valid_count + count
             # Keep active open-loop gradients; never feed padded predictions back.
             state = torch.where(rows, predicted, padding_state)
             if step == self.cfg.wm_window - 1:
-                last_error = per_sample.sum() / count.clamp_min(1)
+                last_error = step_error / count.clamp_min(1)
                 last_count = count
         loss = total / self.cfg.wm_batch_size  # reference: sum steps / batch, not / valid steps
         all_finite = all_finite & torch.isfinite(loss) & (valid_count > 0)
@@ -287,15 +343,32 @@ class SuperMimicAgent:
         check_world_model_updates once per iteration, before any checkpoint.
         """
         kwargs = {} if env_range is None else {"env_range": env_range}
+        batches = [
+            buffer.sample_windows(
+                self.cfg.wm_batch_size,
+                self.cfg.wm_window,
+                keys=("s", "s1", "a", "context"),
+                **kwargs,
+            )
+            for _ in range(self.cfg.wm_ensemble_size)
+        ]
+        if self._world_model_graph is None:
+            metrics = self._fit_world_model(batches)
+        else:
+            metrics = self._world_model_graph.run(self._fit_world_model, batches)
+        self.world_model_updates += 1
+        names = (
+            "wm_loss", "wm_step_loss", "wm_last_error",
+            "wm_last_count", "wm_valid_steps", "wm_grad_norm",
+        )
+        return dict(zip(names, metrics.unbind(), strict=True))
+
+    def _fit_world_model(self, batches, learning_rate=None):
         size = self.cfg.wm_ensemble_size
-        members = [None] if size == 1 else list(range(size))
-        results = []
-        for member in members:
-            windows = buffer.sample_windows(self.cfg.wm_batch_size, self.cfg.wm_window, **kwargs)
-            if member is None:  # Unchanged single-model call.
-                results.append(self._world_model_loss_call(windows))
-            else:
-                results.append(self._world_model_loss_call(windows, member))
+        results = [
+            self._world_model_loss(windows, None if size == 1 else member)
+            for member, windows in enumerate(batches)
+        ]
         valid = torch.stack([finite for _, _, finite in results]).all()
         self.wm_optimizer.zero_grad(set_to_none=True)
         for loss, _, _ in results:
@@ -305,18 +378,15 @@ class SuperMimicAgent:
             [nn.utils.clip_grad_norm_(group, self.cfg.max_grad_norm) for group in groups]
         ).mean()
         self._world_model_ok &= valid & torch.isfinite(grad)
-        self.wm_optimizer.step()
-        self.world_model_updates += 1
+        if learning_rate is None:
+            self.wm_optimizer.step()
+        elif isinstance(self.wm_optimizer, _MuonAndAdamW):
+            self.wm_optimizer.captured_step(learning_rate)
+        else:
+            _captured_adam_step(self.wm_optimizer, learning_rate)
         loss = torch.stack([loss.detach() for loss, _, _ in results]).mean()
         stats = torch.stack([stats for _, stats, _ in results]).mean(0)
-        return {
-            "wm_loss": loss,
-            "wm_step_loss": stats[0],
-            "wm_last_error": stats[1],
-            "wm_last_count": stats[2],
-            "wm_valid_steps": stats[3],
-            "wm_grad_norm": grad.detach(),
-        }
+        return torch.cat((loss[None], stats, grad.detach()[None]))
 
     def check_world_model_updates(self) -> None:
         """Raise if any world-model update so far was invalid (one host synchronization)."""
@@ -330,9 +400,7 @@ class SuperMimicAgent:
     def world_model_step_loss(self, windows) -> torch.Tensor:
         """Detached per-valid-step WM loss on given windows; no optimizer state changes."""
         _, stats, all_finite = self._world_model_loss(windows)
-        if not bool(all_finite):
-            raise FloatingPointError("SuperMimic non-finite world model diagnostic loss")
-        return stats[0]
+        return torch.where(all_finite, stats[0], float("nan"))
 
     def _critic_features(self, state, context, obs):
         features = self.mdp.critic_features(state, context, obs)
@@ -360,19 +428,21 @@ class SuperMimicAgent:
         """
         features = self.mdp.critic_features(state, context, obs)
         action = self.policy(obs)
+        command, setpoint, tendon = self.mdp.command_inputs(state, action, context)
         if self.cfg.wm_ensemble_size == 1:
-            next_state = self.wm.step(state, action, context)
+            delta = self.wm.predict_delta(command)
             disagreement = torch.zeros(state.shape[0], device=state.device)
         else:
             # A random member per sample and step (as in MBPO/PETS); the
             # penalty's gradient reaches the action through every member.
             index = torch.randint(self.cfg.wm_ensemble_size, (state.shape[0],), device=state.device)
-            next_state, disagreement = self.wm.imagine(state, action, context, index)
-        reward, done = self.mdp.reward(state, action, next_state, context)
+            delta, disagreement = self.wm.imagine_delta(command, index)
+        next_state, reward, done, next_obs = self.mdp.imagine_endpoint(
+            state, action, context, obs, delta, setpoint, tendon
+        )
         if self._action_bound_cost is not None:
             reward = reward - self._action_bound_cost(action)
         reward = reward - self.cfg.uncertainty_penalty * disagreement
-        next_obs = self.mdp.advance_obs(obs, next_state, action, context)
         flags = torch.stack(
             (
                 torch.isfinite(features).all(),
@@ -395,17 +465,27 @@ class SuperMimicAgent:
             disagreement.detach(),
         )
 
-    def update_policy(self, buffer) -> dict[str, float]:
+    def update_policy(self, buffer) -> dict[str, torch.Tensor]:
         cfg = self.cfg
-        start = buffer.sample_starts(cfg.policy_batch_size, cfg.reset_start_fraction)
+        start = buffer.sample_starts(
+            cfg.policy_batch_size, cfg.reset_start_fraction, keys=("s", "obs", "context")
+        )
         state, obs, context = start["s"], start["obs"], start["context"]
+        imagine_step = self._compiled_imagine_step
+        if imagine_step is None:
+            imagine_step = self._imagine_step
+        else:
+            # The first sampled rows and subsequent imagined rows share one compiled backward.
+            # Gradients on these local leaves end here, outside the replay and the optimizer.
+            state = state.detach().requires_grad_()
+            obs = obs.detach().requires_grad_()
         rewards, dones, features, disagreements = [], [], [], []
         valid = torch.ones(len(self._IMAGINATION_CHECKS), dtype=torch.bool, device=self.device)
         in_range = torch.ones((), dtype=torch.bool, device=self.device)
         with _fixed_parameters(self.wm, self.critic):
             for step in range(cfg.horizon):
                 feature, next_state, reward, done, next_obs, flags, ok_range, disagreement = (
-                    self._imagine_step_call(state, obs, context)
+                    imagine_step(state, obs, context)
                 )
                 disagreements.append(disagreement)
                 if step == 0:  # Static shapes; checking once needs no synchronization.
@@ -487,16 +567,16 @@ class SuperMimicAgent:
                 critic_loss_sum = critic_loss_sum + critic_loss.detach()
                 critic_updates += 1
         metrics = {
-            "policy_loss": float(policy_loss.detach()),
-            "critic_loss": float(critic_loss_sum) / critic_updates,
-            "imagined_reward": float((before.detach() * reward_tensor.detach()).sum(0).mean()),
-            "imagined_survival": float(alive[-1].detach().mean()),
-            "policy_grad_norm": float(grad),
+            "policy_loss": policy_loss.detach(),
+            "critic_loss": critic_loss_sum / critic_updates,
+            "imagined_reward": (before.detach() * reward_tensor.detach()).sum(0).mean(),
+            "imagined_survival": alive[-1].detach().mean(),
+            "policy_grad_norm": grad.detach(),
         }
         if cfg.wm_ensemble_size > 1:
             # Survival-weighted mean over reachable imagined steps (as the reward).
             disagreement = (torch.stack(disagreements) * before.detach()).sum()
-            disagreement = float(disagreement / before.detach().sum().clamp_min(1))
+            disagreement = disagreement / before.detach().sum().clamp_min(1)
             metrics["imagined_disagreement"] = disagreement
             metrics["imagined_uncertainty_penalty"] = cfg.uncertainty_penalty * disagreement
         return metrics
@@ -511,6 +591,8 @@ class SuperMimicAgent:
         for optimizer in (self.wm_optimizer, self.policy_optimizer, self.critic_optimizer):
             for group in optimizer.param_groups:
                 group["lr"] = learning_rate
+        if self._world_model_graph is not None:
+            self._world_model_graph.learning_rate.fill_(learning_rate)
 
     def state_dict(self) -> dict:
         """Optimizer/model state only; this does not snapshot simulator or replay."""
@@ -544,8 +626,15 @@ class SuperMimicAgent:
         ):
             for key, value in module.state_dict().items():
                 _finite(f"checkpoint {name}.{key}", value)
-        self.wm_optimizer.load_state_dict(state["world_model_optimizer"])
-        self.policy_optimizer.load_state_dict(state["policy_optimizer"])
-        self.critic_optimizer.load_state_dict(state["critic_optimizer"])
+        _load_optimizer(self.wm_optimizer, state["world_model_optimizer"])
+        _load_optimizer(self.policy_optimizer, state["policy_optimizer"])
+        _load_optimizer(self.critic_optimizer, state["critic_optimizer"])
+        self._world_model_ok.fill_(True)
+        if self._world_model_graph is not None:
+            # Optimizer restore replaces its moment buffers. The next capture
+            # must reference those new allocations and the restored learning rate.
+            self._world_model_graph = WorldModelUpdateGraph(
+                self.device, self.wm_optimizer.param_groups[0]["lr"]
+            )
         self.world_model_updates = state["world_model_updates"]
         self.policy_updates = state["policy_updates"]

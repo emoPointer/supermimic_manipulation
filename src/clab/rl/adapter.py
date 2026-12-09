@@ -144,7 +144,13 @@ class KukaAdapter:
     def native_candidate(self):
         return self.binding.success.candidate
 
-    def read(self):
+    def read(self, observations=None):
+        if observations is not None:
+            # mjlab packed these exact measurements after the last step/reset.
+            state, context, _ = observations["critic"].split(
+                (self.mdp.state_dim, self.mdp.context_dim, self.mdp.obs_dim), -1
+            )
+            return state, context
         return capture_state(self.env)
 
     @property
@@ -163,18 +169,21 @@ class KukaAdapter:
             return self.binding.state()
         if snapshot.step != self.env.common_step_counter:
             raise RuntimeError("No pre-autoreset snapshot for the current step")
-        return snapshot.state.clone()
+        return snapshot.state
 
-    def candidate_comparison(self, post, context):
+    def candidate_comparison(self, post, context, *, surrogate=None):
         snapshot = self.before_reset
         native = self.native_candidate if snapshot is None else snapshot.native_candidate
-        return self.mdp._candidate(post, context).detach() > 0.5, native.clone()
+        if surrogate is None:
+            surrogate = self.mdp._candidate(post, context)
+        return surrogate.detach() > 0.5, native
 
-    def validate_observation(self, state, context, observations, *, atol=1e-5):
-        """Check the newest deployable frame, including the sampled actor noise bounds.
+    def observation_errors(self, state, context, observations):
+        """Return on-device maxima for frame reconstruction and excess sampled noise.
 
-        The native term reads the TCP site and tendon directly. Calling its clean
-        function leaves mjlab's five-frame history and its noise generator untouched.
+        The native term measures TCP position and tendon length directly and uses
+        measured-joint FK for the orientation. Reading its clean frame leaves
+        mjlab's five-frame history and its noise generator untouched.
         """
         if observations.shape != (len(state), self.mdp.obs_dim):
             raise ValueError(f"Expected a ({len(state)}, {self.mdp.obs_dim}) actor history")
@@ -182,6 +191,7 @@ class KukaAdapter:
         newest = observations[..., -predicted.shape[-1] :]
         actor = self.env.cfg.observations.get("actor")
         reference = newest
+        noise_error = newest.new_zeros(())
         if actor is not None and actor.enable_corruption:
             frame = actor.terms["frame"]
             reference = frame.func(self.env, **frame.params)
@@ -189,9 +199,14 @@ class KukaAdapter:
             noise = frame.noise
             low = newest.new_tensor(noise.n_min)
             high = newest.new_tensor(noise.n_max)
-            if not bool(((residual >= low - atol) & (residual <= high + atol)).all()):
-                raise RuntimeError("Actor frame exceeds configured observation noise bounds")
-        error = (predicted - reference).abs().amax().item()
+            noise_error = torch.maximum(low - residual, residual - high).amax().clamp_min(0)
+        return (predicted - reference).abs().amax(), noise_error
+
+    def validate_observation(self, state, context, observations, *, atol=1e-5):
+        """Synchronously validate one observation for adapter tests or interactive use."""
+        error, noise = torch.stack(self.observation_errors(state, context, observations)).tolist()
+        if not noise <= atol:
+            raise RuntimeError("Actor frame exceeds configured observation noise bounds")
         if not error <= atol:
             raise RuntimeError(f"Actor frame max absolute error {error:.9g} exceeds {atol}")
         return error

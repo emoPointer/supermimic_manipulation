@@ -243,3 +243,169 @@ WP-C's box source inputs at integration (SHA-256 prefixes) were `collect.py`
 `075aba6fd9837651`, and `categories.py` `e1b19250bac0eeff`. The train/held-out
 box file SHA-256 prefixes were `52fba1cc9cc8a491` and `c770646f99d2df0e`.
 Collection for the remaining easy tasks continues independently.
+
+## 2026-12-10 · WP-P1 learning performance gate
+
+Baseline source is `f6cfa51`. Benchmark the 1,024-world box environment, FP32
+controller, substep graphs, BF16 MLPs, 5 × 2048 world model, eight-step fitting
+windows, 2,048 windows per update and 4,096 policy trajectories over 16 imagined
+steps. Keep the default four passes over new training windows and hold out 51
+worlds. The timing run enters the joint phase early to measure actor and critic.
+The 50-iteration loss comparison uses the production model-only phase. Use two
+independent eager runs and one compiled run, all seed zero, with identical
+collection and logging schedules. Compare the 50 per-iteration mean window
+losses using RMS log-loss distance; report all three pairwise distances and
+the per-iteration curves. Measure timings under the exclusive GPU lock, and
+record both process memory and Torch allocations.
+
+The frozen WP1 checkout ran three exclusive iterations with `--num-envs 1024
+--iterations 3 --world-model-only-iterations 1 --no-compile --log-interval 1
+--seed 0`. The PyTorch CPU/CUDA profiler instrumented one normalizer update,
+one model update and one imagined transition before the final timing interval.
+The final iteration took 19.901 s (collection 1.711, 19 model updates 13.026,
+actor 2.118, critic 0.081, diagnostics/logging 2.965). Only one compute PID was
+present. Peak process memory was 19,266 MiB, with 3,499 MiB free at minimum.
+The first linear layer returned BF16 with CUDA autocast active. Model fitting
+issued 85,530 kernel launches; the CUDA runtime spent 212.862 ms of CPU time in
+those launches. The profiler recorded 3,173 batched matrix multiplies and
+16,130 `where` calls in the update. Replay gathering took 1.272 ms CPU, the
+forward window 392.971 ms and the hybrid optimizer 10.940 ms. The individual
+regions are from an instrumented update and exclude backward outside the
+forward region. Traces and the exact real-replay snapshot are in
+`runs/wpp1/trace`; the final iteration timings are in
+`runs/wpp1/before-run/completion.json`.
+
+On the frozen 64 × 1,024 replay from that run, the 4,096 × 16 compiled actor
+took 0.2360, 0.2358 and 0.2367 s after its first 96.421 s update from an empty
+Inductor cache. The three critic updates took 0.0435, 0.0419 and 0.0413 s.
+Dynamo produced one graph for all four actor updates. On the same checkpoint
+and minibatch, eager/compiled policy losses were 1.357162/1.358684, survival
+was 0.987305 for both, and the relative policy-gradient L2 error was 0.000390.
+The learner-only peak allocation was 4,957 MiB. Command parameters and
+per-update results are in `runs/wpp1/actor-micro1-monitor.log` and
+`runs/wpp1/actor/micro1.json`. A nested host-cycle compiler experiment produced
+incorrect CPU gradients and was discarded. Production uses plain Inductor.
+
+Nineteen optimizer-inclusive updates on the same replay took 0.7375, 0.7431,
+and 0.7404 s. The first two updates (cold compilation, warm update, capture and
+first replay) took 66.637 s. Two training signatures cover the first state and
+the recurrent state with gradients. The standalone fit used 1,414 MiB peak
+Torch allocation. On three same-weight, same-window batches the maximum
+relative loss difference from the full eager transition was 3.56e-5. Gradient
+cosines ranged from 0.999778 to 0.999881 (relative L2 differences of 1.87% to
+2.42%). The per-batch results are in `runs/wpp1/wm-compiled.json`.
+
+WP-P2 reproduced a half-turn branch cut in native TCP and object-in-TCP
+rotation vectors at 1,024 and 2,048 worlds. CPU reset-bank row 2625 showed a
+6.27348 rad raw TCP-coordinate discrepancy despite a geodesic distance of
+8.64e-8 rad. The clean box actor now computes orientation from the measured
+arm joints and uses the same two free-body rotation columns as replay. Site
+position and tendon measurements remain independent. With the raw 1e-5
+validation threshold, the worst full-frame error over 16,000 bank rows was
+3.65e-7; independent TCP and object-in-wrist matrix errors were 8.21e-7 and
+9.54e-7. The branch-cut regression also exercises object-in-TCP at the
+reported step-110 arm configuration. All three learning curves use this
+observation convention. WP-P2 received the same isolated patch for both of
+its frozen performance controls.
+
+On the complete CLI, with its 1,000-row replay and native simulation, run
+`clab train supermimic --task box_in_bin --num-envs 1024
+--world-model-only-iterations 1 --iterations 5 --seed 0
+--output runs/wpp1/after-joint-run`. The full-capacity run exited 0 after
+116,736 real transitions, 95 model updates and 4 policy updates. Its final
+logging iteration and the clean final interval of the exclusive WP1 run were:
+
+| Phase (seconds) | WP1 eager | WP-P1 compiled |
+| --- | ---: | ---: |
+| Collection (10 vector steps) | 1.711 | 1.471 |
+| World model (19 batches of 2,048 windows) | 13.026 | 0.751 |
+| Imagination and actor (4,096 × 16) | 2.118 | 0.229 |
+| Critic | 0.081 | 0.048 |
+| Diagnostics and logging on the measured iteration | 2.965 | 0.257 |
+| Total on the measured iteration | 19.901 | 2.756 |
+
+WP1 logged on every iteration of the three-iteration profile. WP-P1 used its
+50-iteration log cadence plus the mandatory final log. Its sampled collection
+diagnostics took 0.0146 s across the five measured iterations, and its final log
+took 0.2565 s. The combined average of 0.0542 s/iteration includes observation
+validation and candidate comparison. Collection time in the table includes its
+sampled diagnostics. The integrated process used three compiled graphs and
+recompiled once for recurrent-state gradients during the first model update.
+It reported zero post-warm-up recompiles, 68.143 s inside compilation callbacks,
+and first model/actor phases of 62.363/19.154 s with the replay benchmark caches
+available. Peak Torch allocations were 12,584/7,053 MiB before/after; sampled
+process peaks were 19,266/14,746 MiB. The optimized native observation error was
+3.00e-7, candidate agreement was 0.998047, and all overflow and divergence
+counts were zero. Exclusive process samples are in
+`runs/wpp1/{before-profile,after-joint}-monitor.log`.
+
+
+The common training bank was `banks/box_in_bin/train.pt`, SHA-256
+`52fba1cc9cc8a49194c98fc603a6c753ddda7cae3b488bbf8ccc69b4965b7bba`.
+The Python entry point with an omitted run configuration resolves the default
+1,024,000 replay transitions to whole vector steps, as required for WP-P2
+integration. Its initial and streaming rings use 1,000 rows at 1,024 worlds
+and 500 rows at 2,048 worlds. Explicit run configurations retain their resolved
+row counts.
+
+The first attempted eager-50 control was excluded. Its monitor saw a second
+CUDA PID at 04:46:09 JST with a 12 MiB context, and stopped the control before
+it produced a checkpoint or a curve. The successful timing runs had a single
+compute PID throughout. The loss controls use fresh processes and output
+directories. The CLI collects ten vector steps per iteration, samples 973
+training worlds, and reserves the other 51 for diagnostics. Observation
+validation and native/surrogate candidate comparison run every 50 vector steps.
+Each 50-iteration log evaluates one full batch apiece from the training,
+held-out, and recent held-out partitions. The 50-iteration compiled process
+completed 950 model updates in 129.13 s, with 0.00818 s/iteration of sampled
+diagnostics and logging at that cadence.
+
+All three matched runs have identical `env.yaml`, `mdp.json`, and `agent.yaml`
+(SHA-256 prefixes `c1e0abc52380`, `ceb33d969c73`, `61b6bd96e3a4`).
+Only the two compile switches differ in the resolved run settings. All runs use
+Python 3.13.7, PyTorch 2.9.1+cu128, driver 580.178.04, and one RTX 4090.
+
+Commands for the recorded runs, inside their respective exclusive GPU slots:
+
+```bash
+# Frozen WP1 sources were unpacked into runs/wpp1/before with git archive f6cfa51 src.
+WPP_OUT=runs/wpp1/trace PYTHONPATH="$PWD/runs/wpp1/before/src" \
+  .venv/bin/python -P runs/wpp1/profile_gate.py train supermimic --task box_in_bin \
+  --num-envs 1024 --iterations 3 --world-model-only-iterations 1 --no-compile \
+  --log-interval 1 --seed 0 --output runs/wpp1/before-run
+.venv/bin/clab train supermimic --task box_in_bin --num-envs 1024 --iterations 5 \
+  --world-model-only-iterations 1 --seed 0 --output runs/wpp1/after-joint-run
+for mode in compiled eager-1 eager-2; do
+  flags=()
+  if [[ "$mode" == eager-* ]]; then flags+=(--no-compile); fi
+  .venv/bin/python -P tests/learning_gate.py --task box_in_bin --num-envs 1024 \
+    --iterations 50 --seed 0 --output "runs/wpp1/matched-$mode" "${flags[@]}"
+done
+```
+
+The benchmark launchers set `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`,
+`TORCH_LOGS=recompiles`, `TORCHINDUCTOR_COMPILE_THREADS=3` and
+`TORCHINDUCTOR_CACHE_DIR=$PWD/runs/wpp1/inductor` for optimized runs. The
+monitors record the exact child arguments, concurrent compute PIDs and free
+GPU memory. Throughout the measured runs each active child was the only
+compute process; other packages used the GPU between these runs.
+
+For the requested three trials, whole-curve RMS log distances were 0.079855
+(eager 1/eager 2), 0.073733 (compiled/eager 1), and 0.089754 (compiled/eager
+2). The compiled curve was 0.071777 from the mean of the two eager log curves.
+One compiled/eager pair exceeded the sole eager/eager pair by 12.4%. To better
+estimate repeat variability, run one further fixed eager trial and one further
+fixed compiled trial with identical settings. Include all five trials, all
+pairwise distances, and the distance between group mean log curves. No model,
+optimizer, simulator or training setting was changed for this extension.
+
+WP-P2 subsequently tested a proposed cached controller rotation under production
+TF32. It measured a matrix discrepancy of 0.001074 and a raw rotation-vector
+discrepancy of 6.283043 rad. All P1 measurements and production code use the
+explicit measured-joint learner FK.
+
+For the extension, compare the RMS distance D between mean log-loss curves
+with the expected repeat-noise scale for a difference of group means.
+For three eager and two compiled runs the estimated noise scale is
+`sqrt(mean(eager_pair_distance²) / 6 + compiled_pair_distance² / 4)`.
+There is only one compiled-repeat pair, so its variance estimate is descriptive.

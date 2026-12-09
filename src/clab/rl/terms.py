@@ -132,6 +132,8 @@ class EpisodeOutcomes(RecorderTerm):
             finished = flags[env_ids]
             counts[cause + "_stops"] = (finished[:, None] & membership).sum(0)
             log[f"Train/would_stop_{cause}_rate"] = finished.float().mean()
+        fields = ("episodes", "successes", "would_stops", "guard_stops", "contact_stops", "infeasible_stops", "return_sum")
+        log["episode_totals"] = torch.stack([counts[field] for field in fields], -1)
         for name, by_kind in counts.items():
             for kind, value in enumerate(by_kind.unbind()):
                 log[f"Episode_Metrics/type_{kind}_{name}"] = value

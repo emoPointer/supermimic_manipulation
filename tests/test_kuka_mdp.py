@@ -574,6 +574,65 @@ def _rollout_inputs(rows, device, dtype):
     return mdp, s, c
 
 
+@pytest.mark.parametrize("member", [None, 1])
+def test_world_model_fit_matches_full_task_rollout(member):
+    """Compare fit-only masked BPTT with complete, independently truncated task episodes."""
+    from clab.algorithms.supermimic.agent import SuperMimicAgent
+    from clab.algorithms.supermimic.config import SuperMimicConfig
+
+    torch.manual_seed(415)
+    batch, window = 4, 3
+    mdp, state, context = _rollout_inputs(batch, "cpu", torch.float32)
+    cfg = SuperMimicConfig(
+        wm_hidden=(16, 16),
+        policy_hidden=(8,),
+        critic_hidden=(8,),
+        amp="none",
+        wm_ensemble_size=1 if member is None else 2,
+        wm_batch_size=batch,
+        wm_window=window,
+    )
+    agent = SuperMimicAgent(mdp, cfg, "cpu")
+    net = agent.wm.net if member is None else agent.wm.nets[member]
+    with torch.no_grad():
+        net[-1].weight.normal_(std=3e-3)
+    initial = state.requires_grad_()
+    lengths = [window, 1, 0, 2]
+    mask = torch.arange(window)[None, :] < torch.tensor(lengths)[:, None]
+    target = state.detach()[:, None] + 0.002 * torch.randn(batch, window, mdp.state_dim)
+    actions = torch.randn(batch, window, mdp.action_dim)
+    windows = {
+        "s": initial[:, None].expand(-1, window, -1),
+        "a": actions.masked_fill(~mask[..., None], float("nan")),
+        "context": context[:, None].expand(-1, window, -1),
+        "s1": target.masked_fill(~mask[..., None], float("nan")),
+        "mask": mask,
+    }
+    scale = torch.maximum(agent.wm.out_norm.std(), agent.error_floor)
+    errors, final_errors = [], []
+    for world, length in enumerate(lengths):
+        pred = initial[world : world + 1]
+        for t in range(length):
+            args = (pred, actions[world : world + 1, t], context[world : world + 1])
+            pred = agent.wm.step(*args) if member is None else agent.wm.step(*args, member)
+            err = (mdp.state_error(pred, target[world : world + 1, t]) / scale).square().mean()
+            errors.append(err)
+            if t == window - 1:
+                final_errors.append(err)
+    expected = torch.stack(errors).sum() / batch
+    loss, stats, ok = agent._world_model_loss(windows, member)
+    assert ok
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(stats[0], torch.stack(errors).mean())
+    torch.testing.assert_close(stats[1], torch.stack(final_errors).mean())
+    assert stats[2:].tolist() == [len(final_errors), sum(lengths)]
+    trainable = [initial, *net.parameters()]
+    for actual, reference in zip(
+        torch.autograd.grad(loss, trainable), torch.autograd.grad(expected, trainable), strict=True
+    ):
+        torch.testing.assert_close(actual, reference, rtol=3e-5, atol=2e-7)
+
+
 def test_fp32_setpoint_retains_live_rotation_roundoff():
     from clab.control.impedance import ImpedanceController
     from clab.rl.kuka_mdp import matrix_to_six, six_to_matrix
@@ -603,6 +662,66 @@ def test_fp32_setpoint_retains_live_rotation_roundoff():
     torch.testing.assert_close(matrix_to_six(new.rotation), matrix_to_six(controller.setpoint_rotation),
                                atol=1e-5, rtol=0)
     torch.testing.assert_close(new.velocity, controller.setpoint_velocity, atol=1e-5, rtol=0)
+
+
+def test_joint_imagination_matches_individual_terms_and_gradients():
+    """The shared command, POST geometry and success event keep the separate API's autograd paths."""
+    torch.manual_seed(219)
+    mdp, state, context = _rollout_inputs(12, "cpu", torch.float32)
+    obs = mdp.observe(state, context).repeat(1, 5)
+    action = torch.randn(len(state), 7)
+    weight = 0.0002 * torch.randn(mdp.input_dim, mdp.delta_dim)
+    # Exercise both ordinary approach and the bin placement band.
+    fixture = mdp.context.get(context[:4], "fixture_position")
+    state[:4, mdp.state.slices["object_position"]] = fixture + state.new_tensor((0, 0, 0.027))
+    gradients = []
+    endpoints = []
+    for joint in (False, True):
+        s = state.detach().requires_grad_()
+        a = action.detach().requires_grad_()
+        if joint:
+            features, setpoint, tendon = mdp.command_inputs(s, a, context)
+            outputs = mdp.imagine_endpoint(s, a, context, obs, features @ weight, setpoint, tendon)
+        else:
+            post = mdp.integrate(s, mdp.inputs(s, a, context) @ weight, a, context)
+            candidate = mdp._candidate(post, context)
+            prior = mdp.state.get(s, "success_count").squeeze(-1)
+            reward, done = mdp._reward_from_count(
+                s, a, post, mdp._task_reward(s, a, post, context), candidate * (prior + 1)
+            )
+            outputs = post, reward, done, mdp.advance_obs(obs, post, a, context)
+        endpoints.append(tuple(x.detach() for x in outputs))
+        objective = sum(x.square().mean() for x in outputs)
+        gradients.append(torch.autograd.grad(objective, (s, a)))
+    for old, new in zip(*endpoints, strict=True):
+        torch.testing.assert_close(new, old, atol=0, rtol=0)
+    for old, new in zip(*gradients, strict=True):
+        torch.testing.assert_close(new, old, atol=2e-6, rtol=2e-5)
+
+
+def test_imagination_uses_task_plant_and_actor_poses(monkeypatch):
+    """Tasks choose the plant update and the tracked frame independently of the shared setpoint."""
+    mdp, state, context = _rollout_inputs(4, "cpu", torch.float32)
+    action = state.new_zeros(len(state), mdp.action_dim)
+    delta = state.new_zeros(len(state), mdp.delta_dim)
+    obs = mdp.observe(state, context).repeat(1, 5)
+    _, command, tendon = mdp.command_inputs(state, action, context)
+    expected = mdp.integrate(state, delta, action, context)
+    expected[:, mdp.state.slices["object_position"]] += 0.02
+    end = mdp.state.slices["command_velocity"].stop
+    monkeypatch.setattr(mdp, "_integrate_plant", lambda s, d: expected[:, :end])
+    # An articulated task tracks its moving key frame in actor observations.
+    tracked = expected.clone()
+    tracked[:, mdp.state.slices["object_position"]] += 0.04
+    expected_obs = mdp.observe(tracked, context)
+    poses = mdp._actor_poses(tracked, context)
+    monkeypatch.setattr(mdp, "_actor_poses", lambda s, c: poses)
+
+    fit_state = mdp.integrate_command(state, delta, action, command, tendon)
+    post, _, _, next_obs = mdp.imagine_endpoint(state, action, context, obs, delta, command, tendon)
+    torch.testing.assert_close(fit_state[:, :end], expected[:, :end], atol=0, rtol=0)
+    torch.testing.assert_close(post[:, :end], expected[:, :end], atol=0, rtol=0)
+    torch.testing.assert_close(next_obs[:, -39:], expected_obs, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])

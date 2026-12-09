@@ -122,8 +122,8 @@ def actor_frame(
 ):
     """Build one 39-D frame from base-frame poses, measured tendon angle and last raw action.
 
-    A training observation term can supply the measured TCP site directly. Imagination
-    supplies FK at the predicted joints. History holds five complete frames oldest first.
+    Both actors use measured or predicted arm joints for TCP orientation. The native
+    actor uses the site position. History holds five complete frames oldest first.
     """
     return torch.cat(
         (
@@ -193,12 +193,16 @@ class KukaMDP:
         return old, new, tendon
 
     def inputs(self, s, a, c):
+        return self.command_inputs(s, a, c)[0]
+
+    def command_inputs(self, s, a, c):
+        """Build network features and keep the same ten-cycle endpoint for state integration."""
         old, new, tendon = self._command(s, a)
         pose = a[..., :6].clamp(-1, 1)
         raw = a[..., 6:7]
         soft = raw.sigmoid()
         opened = (raw >= 0).to(raw.dtype) + (soft - soft.detach())
-        return torch.cat(
+        features = torch.cat(
             (
                 s[..., : self.state.slices["previous_action"].start],
                 (new.position - old.position).to(s.dtype),
@@ -212,6 +216,7 @@ class KukaMDP:
             ),
             -1,
         )
+        return features, new, tendon
 
     def targets(self, s, s1):
         rot = self.state.slices["object_rotation"]
@@ -230,17 +235,30 @@ class KukaMDP:
         return self.targets(target, pred)
 
     def integrate(self, s, delta, a, c):
+        _, new, tendon = self._command(s, a)
+        provisional = self.integrate_command(s, delta, a, new, tendon)
+        return self._count_success(provisional, self._candidate(provisional, c))
+
+    def _integrate_plant(self, s, delta):
         rot = self.state.slices["object_rotation"]
         turn = self.delta.slices["object_rotation"]
         end = self.state.slices["command_velocity"].stop
         rotation = _rotation_from_vector(delta[..., turn]) @ six_to_matrix(s[..., rot])
-        _, new, tendon = self._command(s, a)
-        count = self.state.get(s, "success_count")
-        provisional = torch.cat(
+        return torch.cat(
             (
                 s[..., : rot.start] + delta[..., : turn.start],
                 matrix_to_six(rotation),
                 s[..., rot.stop : end] + delta[..., turn.stop :],
+            ),
+            -1,
+        )
+
+    def integrate_command(self, s, delta, a, new, tendon):
+        """Apply the learned delta and analytic command. The caller advances the success streak."""
+        count = self.state.get(s, "success_count")
+        return torch.cat(
+            (
+                self._integrate_plant(s, delta),
                 new.position.to(s.dtype),
                 matrix_to_six(new.rotation).to(s.dtype),
                 new.velocity.to(s.dtype),
@@ -251,21 +269,31 @@ class KukaMDP:
             ),
             -1,
         )
-        next_count = self._candidate(provisional, c).unsqueeze(-1) * (count + 1)
+
+    def _count_success(self, provisional, candidate):
+        next_count = candidate.unsqueeze(-1) * (self.state.get(provisional, "success_count") + 1)
         return torch.cat((provisional[..., :-1], next_count), -1)
 
     def observe(self, s, c):
+        return self._observe_at_tcp(s, c, IiwaKinematics.tcp_pose(self.state.get(s, "arm_q")))
+
+    def _actor_poses(self, s, c):
         g, h = self.state.get, self.context.get
-        q = g(s, "arm_q")
-        return actor_frame(
+        return (
             g(s, "object_position"),
             six_to_matrix(g(s, "object_rotation")),
             h(c, "fixture_position"),
             six_to_matrix(h(c, "fixture_rotation")),
+        )
+
+    def _observe_at_tcp(self, s, c, tcp):
+        g = self.state.get
+        return actor_frame(
+            *self._actor_poses(s, c),
             g(s, "previous_action"),
-            q,
+            g(s, "arm_q"),
             self.gripper.driver_angle(g(s, "gripper_q")),
-            *IiwaKinematics.tcp_pose(q),
+            *tcp,
         )
 
     def advance_obs(self, obs, s1, a, c):
@@ -314,21 +342,49 @@ class KukaMDP:
     def _task_reward(self, s, a, s1, c):
         raise NotImplementedError
 
+    def _imagined_terms(self, s, a, s1, c, frames, tcp):
+        return self._candidate(s1, c), self._task_reward(s, a, s1, c)
+
+    def imagine_endpoint(self, s, a, c, obs, delta, new, tendon):
+        """Advance one imagination step using a single POST pose and native-style success streak."""
+        provisional = self.integrate_command(s, delta, a, new, tendon)
+        q = self.state.get(provisional, "arm_q")
+        frames = IiwaKinematics.frames(q)
+        tcp = IiwaKinematics.tcp_from_frames(frames)
+        candidate, task_reward = self._imagined_terms(s, a, provisional, c, frames, tcp)
+        post = self._count_success(provisional, candidate)
+        count = self.state.get(post, "success_count").squeeze(-1)
+        reward, done = self._reward_from_count(s, a, post, task_reward, count, frames)
+        next_obs = torch.cat((obs[..., 39:], self._observe_at_tcp(post, c, tcp)), -1)
+        return post, reward, done, next_obs
+
     def reward(self, s, a, s1, c):
+        reward, done, _ = self.reward_and_candidate(s, a, s1, c)
+        return reward, done
+
+    def reward_and_candidate(self, s, a, s1, c):
+        # Captured endpoints carry native success. Diagnose the imagined candidate independently.
+        frames = IiwaKinematics.frames(self.state.get(s1, "arm_q"))
+        tcp = IiwaKinematics.tcp_from_frames(frames)
+        candidate, task_reward = self._imagined_terms(s, a, s1, c, frames, tcp)
+        previous = self.state.get(s, "success_count").squeeze(-1)
+        count = candidate * (previous + 1)
+        reward, done = self._reward_from_count(s, a, s1, task_reward, count, frames)
+        return reward, done, candidate
+
+    def _reward_from_count(self, s, a, s1, task_reward, count, frames=None):
         g = self.state.get
         q = g(s1, "arm_q")
-        margins = workspace_margins(guard_margins(q).margins)
+        margins = workspace_margins(guard_margins(q, frames).margins)
         workspace = (1 - margins / 0.03).relu().square().sum(-1)
         load = spring_load(q, g(s1, "q_des"), g(s1, "qdot_des"))
         spring = ((load - 0.6).relu() / 0.4).square().sum(-1)
         previous = g(s, "success_count").squeeze(-1)
-        count = self._candidate(s1, c) * (previous + 1)
         reached = self._gate(count - self.required_steps, 0.5)
         success = reached.detach() + 0.02 * (reached - reached.detach())
-        # Even when reward() receives a captured native endpoint, diagnose the surrogate.
         event = success * (previous < self.required_steps)
         reward = (
-            self._task_reward(s, a, s1, c)
+            task_reward
             + 10 * event
             - 1e-4 * a.square().sum(-1)
             - 1e-3 * (a - g(s, "previous_action")).square().sum(-1)

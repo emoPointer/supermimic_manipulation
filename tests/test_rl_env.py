@@ -197,6 +197,12 @@ def test_real_wm_moments_exclude_invalid_and_held_out_worlds(tmp_path, monkeypat
         assert replay["valid"][2].tolist() == [False, False, False, True]
         assert wm.in_norm.count == wm.out_norm.count == 4
         assert runner.agent.policy.obs_norm.count == 12
+
+        env.sim.data.overflow[:2] = 2
+        with pytest.raises(RuntimeError, match="Physics capacity overflow in 2 worlds"):
+            runner.collect(3)
+        assert runner.sim_steps == 6
+        assert runner.agent.world_model_updates == 0
         runner.close()
     finally:
         env.close()
@@ -277,17 +283,10 @@ def test_runner_weights_stop_rates_and_returns_by_completed_episodes():
 
     from clab.algorithms.supermimic.runner import SuperMimicRunner
 
-    fields = ("episodes", "successes", "would_stops", "guard_stops", "contact_stops",
-              "infeasible_stops", "return_sum")
-
-    def record(rows):
-        return {f"Episode_Metrics/type_{i}_{k}": torch.tensor(v)
-                for i, values in enumerate(rows) for k, v in zip(fields, values, strict=True)}
-
     empty = (0,) * 7
-    batch_a = record([(2, 1, 1, 1, 1, 0, 7.0), empty, empty])
-    batch_b = record([empty, (1, 0, 1, 0, 0, 1, 2.0), empty])
-    rates = SuperMimicRunner._category_metrics(SimpleNamespace(episode_records=[batch_a, batch_b]))
+    batch_a = torch.tensor([(2, 1, 1, 1, 1, 0, 7.0), empty, empty])
+    batch_b = torch.tensor([empty, (1, 0, 1, 0, 0, 1, 2.0), empty])
+    rates = SuperMimicRunner._log_values(SimpleNamespace(episode_records=[batch_a, batch_b]), {})
     assert rates["Episode_Metrics/type_0_mean_return"] == 3.5
     assert rates["Train/would_stop_rate"] == 2 / 3
     assert rates["Train/would_stop_guard_rate"] == rates["Train/would_stop_contact_rate"] == 1 / 3

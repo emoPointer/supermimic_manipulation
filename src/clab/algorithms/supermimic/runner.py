@@ -24,6 +24,7 @@ from .agent import SuperMimicAgent
 from .buffer import ReplayBuffer
 from .config import SuperMimicConfig
 from .networks import ACTOR_INPUT_NORMALIZATION
+from .timing import CompileTiming, DiagnosticTiming
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -55,7 +56,7 @@ class RunConfig:
     # Held-out worlds (the last fraction of indices) never enter WM fitting;
     # their data flows through the replay and is evaluated at log iterations.
     validation_fraction: float = 0.05
-    validation_batches: int = 4
+    validation_batches: int = 1
     validation_recent_steps: int = 100
     # Exploration worlds (the first fraction of indices, disjoint from held-out
     # validation worlds) follow the policy, but at random times flip its binary
@@ -67,8 +68,8 @@ class RunConfig:
     policy_update_interval: int = 1
     # Real-transition diagnostics (native observation reconstruction, surrogate
     # versus native reward and success predicates) run every diagnostic_interval
-    # vector steps. They only feed logs and each costs host-device synchronizations.
-    diagnostic_interval: int = 10
+    # vector steps; the host reads accumulated results at the collection boundary.
+    diagnostic_interval: int = 50
     trim_phase_memory: bool = False
 
     def validate(self, algorithm: SuperMimicConfig) -> None:
@@ -158,7 +159,6 @@ def finite_tensors(value) -> bool:
     for tensor in _tensors(value):
         flags.setdefault(tensor.device, []).append(torch.isfinite(tensor).all())
     return all(bool(torch.stack(values).all()) for values in flags.values())
-    return True
 
 
 class _IterationTimer:
@@ -213,8 +213,13 @@ class SuperMimicRunner:
         self.observations, _ = env.reset()
         self.iteration = self.sim_steps = self.real_transitions = 0
         self.collection_fraction = 0.0
-        self.episode_records: list[dict] = []
+        self.episode_records: list[torch.Tensor] = []
         self.phase_seconds: dict[str, float] = {}
+        self.compiler = CompileTiming()
+        self.first_learning_seconds: dict[str, float] = {}
+        self.logging_seconds = 0.0
+        self.collection_diagnostic_seconds = 0.0
+        self.timed_iterations = 0
         self.max_reward_error = 0.0
         self.reward_comparison_count = 0
         self.surrogate_native_reward_abs_sum = 0.0
@@ -223,38 +228,47 @@ class SuperMimicRunner:
         # Optional task hook: per-step success predicates, independent of counters.
         self.candidate_counts = {"surrogate": 0, "native": 0, "surrogate_only": 0, "native_only": 0}
         self.max_observation_error = 0.0
-        # Device counters, read only when reported (no per-step synchronization).
-        self.terminal_transitions = torch.zeros((), dtype=torch.long, device=self.device)
-        self.diverged_transitions = torch.zeros((), dtype=torch.long, device=self.device)
+        self.episode_group_counts = {"policy": [0, 0], "exploration": [0, 0]}
+        self.terminal_transitions = self.diverged_transitions = 0
         self.contact_match_overflow_world_steps = 0
         self.physics_overflow_world_steps = 0
 
-    def _record_reward_comparison(self, model_reward, model_done, native_reward, native_done):
-        expected_shape = native_reward.shape
-        for name, value in (("reward", model_reward), ("done", model_done)):
-            if not isinstance(value, torch.Tensor) or value.shape != expected_shape:
-                raise RuntimeError(f"Model {name} must be a tensor of shape {expected_shape}")
-            if not bool(torch.isfinite(value).all()):
-                raise RuntimeError(f"Non-finite model {name} at vector step {self.sim_steps}")
-        if bool(((model_done < 0) | (model_done > 1)).any()):
-            raise RuntimeError("Model done must be in [0, 1]")
-        gap = (model_reward - native_reward).abs()
-        if not bool(torch.isfinite(gap).all()):
-            raise RuntimeError("Non-finite surrogate/native reward gap")
-        error = gap.max().item()
-        mismatch = model_done.bool() != native_done
-        self.reward_comparison_count += gap.numel()
-        self.surrogate_native_reward_abs_sum += gap.sum(dtype=torch.float64).item()
-        self.surrogate_native_reward_max_abs_gap = max(
-            self.surrogate_native_reward_max_abs_gap, error
-        )
-        self.surrogate_native_done_mismatch_count += int(mismatch.sum().item())
+    def _diagnostic_row(self, state, context, action, post, reward, terminated, valid, observation_errors):
+        """Reduce native/model comparisons on-device, excluding invalid transitions."""
+        predicted, done, candidate = self.mdp.reward_and_candidate(state, action, post, context)
+        if predicted.shape != reward.shape or done.shape != terminated.shape:
+            raise RuntimeError("Model reward/done shape differs from its native counterpart")
+        bad = ~torch.isfinite(predicted) | ~torch.isfinite(done) | (done < 0) | (done > 1)
+        gap = torch.where(valid, (predicted - reward).abs(), 0.0)
+        mismatch = valid & (done.bool() != terminated)
         if self.reward_matches_native:
-            self.max_reward_error = max(self.max_reward_error, error)
-            if not torch.allclose(model_reward, native_reward, atol=2e-5, rtol=2e-5):
-                raise RuntimeError(f"Native/model reward contract mismatch: max error {error}")
-            if bool(mismatch.any()):
-                raise RuntimeError("Native/model terminal contract mismatch")
+            bad |= mismatch | ~torch.isclose(predicted, reward, atol=2e-5, rtol=2e-5)
+        totals = [valid.sum(), gap.sum(dtype=torch.float64), mismatch.sum()]
+        if hasattr(self.adapter, "candidate_comparison"):
+            surrogate, native = self.adapter.candidate_comparison(post, context, surrogate=candidate)
+            totals.extend((flags & valid).sum() for flags in (
+                surrogate, native, surrogate & ~native, native & ~surrogate,
+            ))
+        maxima = (*observation_errors, gap.amax(), ((bad & valid).any() | ~torch.isfinite(gap).all()))
+        return torch.stack(totals), torch.stack(maxima)
+
+    def _finish_diagnostics(self, values):
+        count, gap, mismatches, *candidates = values[:-4]
+        observation, noise, gap_max, bad = values[-4:]
+        if not observation <= 1e-5 or not noise <= 1e-5:
+            raise RuntimeError(f"Actor frame max error {observation:.9g}, excess observation noise {noise:.9g}")
+        if bad:
+            raise RuntimeError("Invalid model reward/done or native contract mismatch during collection")
+        self.max_observation_error = max(self.max_observation_error, observation)
+        self.reward_comparison_count += int(count)
+        self.surrogate_native_reward_abs_sum += gap
+        self.surrogate_native_reward_max_abs_gap = max(self.surrogate_native_reward_max_abs_gap, gap_max)
+        self.surrogate_native_done_mismatch_count += int(mismatches)
+        if candidates:
+            for key, value in zip(self.candidate_counts, candidates, strict=True):
+                self.candidate_counts[key] += int(value)
+        if self.reward_matches_native:
+            self.max_reward_error = max(self.max_reward_error, gap_max)
 
     def reward_comparison_metrics(self) -> dict[str, float | int]:
         """Real-transition diagnostics since startup, including replay warmup."""
@@ -305,117 +319,100 @@ class SuperMimicRunner:
         after = self.run_config.action_noise_after_model_phase
         if self.iteration >= self.run_config.world_model_only_iterations and after is not None:
             noise = after
+        if not steps:
+            return
+        timing = DiagnosticTiming(self.device)
+        safety, diagnostics = [], []
+        norm_ok = torch.ones((), device=self.device, dtype=torch.bool)
+        pending = 0
         for index in range(steps):
-            state, context = self.adapter.read()
-            obs = self.observations["actor"].clone()
+            state, context = self.adapter.read(self.observations)
+            obs = self.observations["actor"]
             diagnose = self.sim_steps % self.run_config.diagnostic_interval == 0
             if diagnose:
-                observation_error = self.adapter.validate_observation(state, context, obs)
-                self.max_observation_error = max(self.max_observation_error, observation_error)
+                errors = timing.measure(self.adapter.observation_errors, state, context, obs)
             action = self.agent.policy(obs)
-            action = action + noise * torch.randn_like(action)
-            action = self._explore(action)
-            if not bool(torch.isfinite(action).all()):
-                raise RuntimeError(f"Non-finite real action at vector step {self.sim_steps}")
+            action = self._explore(action + noise * torch.randn_like(action))
+            action_finite = torch.isfinite(action)
+            # Keep simulator inputs finite even if a policy fails. Report the failure
+            # before any optimizer update, without waiting for this device kernel.
+            action = torch.where(action_finite, action, 0.0)
             observations, reward, terminated, truncated, extras = self.env.step(action)
-            self._count_episodes(terminated, truncated)
             post = self.adapter.post_step()
-            # Overflow flags persist until a world resets. A few worlds with a
-            # physics overflow are excluded from world-model fitting until they
-            # reset; many at once means the task's nconmax/njmax are too small.
             overflow = self.adapter.step_overflow
             physics = torch.bitwise_and(overflow, ~CONTACT_MATCH_OVERFLOW) != 0
-            # The controller can produce a finite emergency command after detecting
-            # a nonfinite IK velocity. Its latched termination still invalidates the row.
-            finite = (
-                torch.isfinite(post).all(-1)
-                & torch.isfinite(reward)
-                & ~self.env.termination_manager.get_term("nonfinite")
-            )
-            valid = finite & ~physics
-            training_rows = slice(0, self.training_worlds)
-            comparison_rows = slice(None)
-            training_count = self.training_worlds
-            comparison_count = self.env.num_envs
-            if bool(((overflow != 0) | ~finite).any()):
-                overflowed = int(physics.sum())
-                if overflowed > max(1, self.env.num_envs // 100):
-                    codes = sorted(set(overflow[physics].tolist()))
-                    raise RuntimeError(
-                        f"Physics capacity overflow in {overflowed} worlds (mujoco_warp "
-                        f"OverflowType bitmasks {codes}); raise the task's nconmax or njmax"
-                    )
-                self.physics_overflow_world_steps += overflowed
-                self.contact_match_overflow_world_steps += int(((overflow != 0) & ~physics).sum())
-                if not bool(valid.all()):
-                    comparison_rows = valid.nonzero().flatten()
-                    comparison_count = len(comparison_rows)
-                    training_count = int(valid[:self.training_worlds].sum())
-                    training_rows = comparison_rows[:training_count]
-            # A world whose physics diverged was terminated and reset by the task.
-            # Its POST row, like an overflowed world's, is not a trustworthy
-            # transition: replace it by the finite PRE state with zero reward and
-            # mark it invalid for world-model windows.
+            finite = (torch.isfinite(post).all(-1) & torch.isfinite(reward)
+                      & ~self.env.termination_manager.get_term("nonfinite"))
+            inputs_finite = (torch.isfinite(state).all(-1) & torch.isfinite(context).all(-1)
+                             & torch.isfinite(obs).all(-1) & action_finite.all(-1)
+                             & torch.isfinite(observations["actor"]).all(-1))
+            valid = finite & ~physics & inputs_finite
+            # A recoverable physics failure retains its finite PRE state as padding.
             post = torch.where(valid[:, None], post, state)
             reward = torch.where(valid, reward, 0.0)
-            self.diverged_transitions += (~finite).sum()
-            transition = {
-                "s": state,
-                "s1": post,
-                "a": action,
-                "context": context,
-                "obs": obs,
-                "reward": reward.clone(),
-                "terminated": terminated.clone(),
-                "truncated": truncated.clone(),
-                "valid": valid,
-            }
-            if not finite_tensors(transition):
-                raise RuntimeError(f"Non-finite real transition at vector step {self.sim_steps}")
-            # Compare task-owned analytic reward equations on actual simulator
-            # POST states before reset. An explicitly declared imagination
-            # surrogate may differ; native replay rewards and terminals stay intact.
-            if diagnose and comparison_count:
-                reconstructed_reward, reconstructed_done = self.mdp.reward(
-                    state,
-                    action,
-                    post,
-                    context,
-                )
-                self._record_reward_comparison(
-                    reconstructed_reward[comparison_rows], reconstructed_done[comparison_rows],
-                    reward[comparison_rows], terminated[comparison_rows],
-                )
-            if diagnose and comparison_count and hasattr(self.adapter, "candidate_comparison"):
-                surrogate, native = self.adapter.candidate_comparison(post, context)
-                surrogate, native = surrogate[comparison_rows], native[comparison_rows]
-                for key, value in (
-                    ("surrogate", surrogate),
-                    ("native", native),
-                    ("surrogate_only", surrogate & ~native),
-                    ("native_only", native & ~surrogate),
-                ):
-                    self.candidate_counts[key] += int(value.sum().item())
-            self.buffer.add(transition)
-            if training_count:
-                self.agent.observe_transition({
-                    key: transition[key][training_rows] for key in ("s", "s1", "a", "context", "obs")
-                })
+            safety.append(torch.stack((~inputs_finite, physics, (overflow != 0) & ~physics,
+                                       ~finite, terminated, terminated | truncated), -1))
+            if diagnose:
+                diagnostics.append(timing.measure(
+                    self._diagnostic_row, state, context, action, post, reward, terminated, valid, errors,
+                ))
+            self.buffer.add({
+                "s": state, "s1": post, "a": action, "context": context, "obs": obs,
+                "reward": reward, "terminated": terminated, "truncated": truncated, "valid": valid,
+            }, check_values=False)
             self.agent.observe_actor_observation(observations["actor"])
-            if "log" in extras:
-                self.episode_records.append(
-                    {
-                        key: value.detach().clone() if isinstance(value, torch.Tensor) else value
-                        for key, value in extras["log"].items()
-                        if key.startswith("Episode_Metrics/")
-                    }
+            # WM moments do not affect collection. Use bounded, contiguous replay
+            # slices, including the final partial slice and wrap at the ring end.
+            pending += 1
+            if pending == 10 or not self.buffer.ptr or index + 1 == steps:
+                end = self.buffer.ptr or self.buffer.capacity_steps
+                data = self.buffer.data
+                rows = (slice(end - pending, end), slice(self.training_worlds))
+                norm_ok &= self.agent.observe_transitions(
+                    *(data[k][rows] for k in ("s", "s1", "a", "context", "valid"))
                 )
-            self.terminal_transitions += (terminated | truncated).sum()
+                pending = 0
+            episode_totals = extras.get("log", {}).get("episode_totals")
+            if episode_totals is not None:
+                self.episode_records.append(episode_totals)
             self.observations = observations
             self.sim_steps += 1
             self.real_transitions += self.env.num_envs
-            if warmup:
+            if warmup and (index + 1 == steps or (index + 1) % 10 == 0):
                 report_warmup(index + 1)
+
+        flags = torch.stack(safety)
+        per_step = flags.sum(1)
+        n_explore = round(self.run_config.exploration_fraction * self.env.num_envs)
+        explored = flags[:, :n_explore, -2:].sum((0, 1))
+        norm_ok &= torch.isfinite(self.agent.policy.obs_norm._std).all()
+        report = torch.cat((per_step.sum(0), explored, per_step[:, 1].amax().view(1), norm_ok.long().view(1)))
+        if diagnostics:
+            totals, maxima = zip(*diagnostics, strict=True)
+            report = torch.cat((report, torch.stack(totals).sum(0), torch.stack(maxima).amax(0)))
+        values = report.tolist()
+        if not warmup:
+            self.collection_diagnostic_seconds += timing.seconds()
+        bad, physics, contact, diverged, terminated, done = map(int, values[:6])
+        exp_term, exp_done, max_overflow, finite_norm = map(int, values[6:10])
+        if bad or not finite_norm:
+            raise RuntimeError(
+                f"Non-finite real action, observation, transition or moments in collection ending at step {self.sim_steps}"
+            )
+        if max_overflow > max(1, self.env.num_envs // 100):
+            raise RuntimeError(
+                f"Physics capacity overflow in {max_overflow} worlds in one step; raise the task's nconmax or njmax"
+            )
+        self.physics_overflow_world_steps += physics
+        self.contact_match_overflow_world_steps += contact
+        self.diverged_transitions += diverged
+        self.terminal_transitions += done
+        self.episode_group_counts["exploration"][0] += exp_term
+        self.episode_group_counts["exploration"][1] += exp_done
+        self.episode_group_counts["policy"][0] += terminated - exp_term
+        self.episode_group_counts["policy"][1] += done - exp_done
+        if diagnostics:
+            self._finish_diagnostics(values[10:])
 
     def _explore(self, action: torch.Tensor) -> torch.Tensor:
         """Flip the gripper decision in exploration worlds for held random intervals.
@@ -449,60 +446,45 @@ class SuperMimicRunner:
         self._exploration_remaining = remaining - active.long()
         return action
 
-    def _count_episodes(self, terminated, truncated) -> None:
-        """Per world group: terminated and completed episodes since the last log."""
-        count = round(self.run_config.exploration_fraction * terminated.shape[0])
-        if getattr(self, "episode_group_counts", None) is None:
-            self.episode_group_counts = {
-                name: torch.zeros(2, dtype=torch.long, device=terminated.device)
-                for name in ("policy", "exploration")
-            }
-        done = terminated | truncated
-        for name, rows in (("exploration", slice(0, count)), ("policy", slice(count, None))):
-            counts = self.episode_group_counts[name]
-            counts[0] += terminated[rows].sum()
-            counts[1] += done[rows].sum()
-
     def _episode_group_metrics(self) -> dict[str, float]:
-        """Terminated-episode rates; for BoxInBin only success terminates (timeouts truncate)."""
-        counts = getattr(self, "episode_group_counts", None) or {}
+        """Terminated and completed episodes per exploration/policy group since the last log."""
         result = {}
-        for name, values in counts.items():
-            terminal, completed = values.tolist()
+        for name, (terminal, completed) in self.episode_group_counts.items():
             if completed:
                 result[f"Train/{name}_worlds_terminated_episode_rate"] = terminal / completed
                 result[f"Train/{name}_worlds_completed_episodes"] = completed
-        self.episode_group_counts = None
+            self.episode_group_counts[name] = [0, 0]
         return result
 
-    def _category_metrics(self):
-        """Weight safety incidence and mean episode return by completed episodes."""
-        fields = ("episodes", "successes", "would_stops", "guard_stops", "contact_stops",
-                  "infeasible_stops", "return_sum")
-        groups = {}
-        for record in self.episode_records:
-            for key in record:
-                if key.startswith("Episode_Metrics/type_") and key.endswith("_episodes"):
-                    prefix = key.removesuffix("_episodes")
-                    row = torch.stack([record[f"{prefix}_{field}"] for field in fields])
-                    groups[prefix] = groups.get(prefix, 0) + row
-        if not groups:
-            return {}
-        groups["Episode_Metrics"] = sum(groups.values())
+    def _log_values(self, metrics):
+        """Fetch scalar learner metrics and per-category episode totals in one transfer."""
+        keys = [key for key, value in metrics.items() if isinstance(value, torch.Tensor)]
+        packed = [torch.stack([metrics[key].detach() for key in keys])] if keys else []
+        if self.episode_records:
+            by_category = torch.stack(self.episode_records).sum(0)
+            totals = torch.cat((by_category, by_category.sum(0, keepdim=True)))
+            packed.append(totals.reshape(-1))
+        if not packed:
+            return metrics
+        values = torch.cat(packed).cpu()
+        metrics.update(zip(keys, values[:len(keys)].tolist(), strict=True))
+        if not self.episode_records:
+            return metrics
+        rows = values[len(keys):].reshape(totals.shape).tolist()
         rates = ("success_rate", "would_stop_rate", "would_stop_guard_rate", "would_stop_contact_rate",
                  "would_stop_infeasible_rate", "mean_return")
-        result = {}
         # Count categories on the device at reset. Read their totals only at log time.
-        for prefix, row in zip(groups, torch.stack(list(groups.values())).tolist(), strict=True):
+        for kind, row in enumerate(rows):
             count, *totals = row
             if count:
-                root = prefix + ("/" if prefix == "Episode_Metrics" else "_")
-                result[root + "episodes"] = int(count)
+                overall = kind == len(rows) - 1
+                root = "Episode_Metrics/" if overall else f"Episode_Metrics/type_{kind}_"
+                metrics[root + "episodes"] = int(count)
                 for metric, total in zip(rates, totals, strict=True):
-                    result[root + metric] = total / count
-                    if prefix == "Episode_Metrics" and metric.startswith("would_stop"):
-                        result["Train/" + metric] = total / count
-        return result
+                    metrics[root + metric] = total / count
+                    if overall and metric.startswith("would_stop"):
+                        metrics["Train/" + metric] = total / count
+        return metrics
 
     def save(self) -> Path:
         path = self.output / f"model_{self.iteration:06d}.pt"
@@ -575,7 +557,7 @@ class SuperMimicRunner:
         # Simulator and ring are intentionally new. run() always collects the
         # configured warmup even when weights/optimizers/RNG have been loaded.
 
-    def _world_model_diagnostics(self, cfg, train_envs, val_envs) -> dict[str, float]:
+    def _world_model_diagnostics(self, cfg, train_envs, val_envs) -> dict[str, torch.Tensor]:
         """Detached per-valid-step WM loss on replay subsets; no optimizer state changes.
 
         With held-out worlds: eval-mode loss on training worlds, on held-out
@@ -601,17 +583,14 @@ class SuperMimicRunner:
             for _ in range(batches):
                 try:
                     windows = self.buffer.sample_windows(
-                        self.config.wm_batch_size, self.config.wm_window, **kwargs
+                        self.config.wm_batch_size, self.config.wm_window,
+                        keys=("s", "s1", "a", "context"), **kwargs,
                     )
                 except ValueError:
                     break  # Subset not yet one window long (e.g. a fresh streaming ring).
-                losses.append(float(self.agent.world_model_step_loss(windows)))
+                losses.append(self.agent.world_model_step_loss(windows))
             if losses:
-                result[f"Model/wm_{name}_step_loss"] = sum(losses) / len(losses)
-        if "Model/wm_val_step_loss" in result and result.get("Model/wm_train_eval_step_loss"):
-            result["Model/wm_val_train_ratio"] = (
-                result["Model/wm_val_step_loss"] / result["Model/wm_train_eval_step_loss"]
-            )
+                result[f"Model/wm_{name}_step_loss"] = torch.stack(losses).mean()
         return result
 
     def run(self, *, stop_requested=lambda: False) -> tuple[Path, bool]:
@@ -648,12 +627,19 @@ class SuperMimicRunner:
             self.collection_fraction += 1.0 / cfg.updates_per_sim_step
             collect_steps = int(self.collection_fraction)
             self.collection_fraction -= collect_steps
-            # Measure the final iteration at synchronized phase boundaries on the shared GPU.
-            timer = _IterationTimer(self.device, self.phase_seconds) if iteration + 1 == end else None
+            first_wm = "world_model" not in self.first_learning_seconds
+            first_policy = (
+                "actor" not in self.first_learning_seconds and iteration >= cfg.world_model_only_iterations
+            )
+            seconds = self.phase_seconds if iteration + 1 == end else {}
+            timed = first_wm or first_policy or iteration + 1 == end
+            timer = _IterationTimer(self.device, seconds) if timed else None
             if cfg.trim_phase_memory:
                 # Learning has finished using the allocator's cached activation blocks.
                 torch.cuda.empty_cache()
+            self.compiler.begin("collection")
             self.collect(collect_steps)
+            self.compiler.finish()
             if cfg.trim_phase_memory:
                 trim_idle_graph_memory(self.device)
             if timer:
@@ -670,6 +656,7 @@ class SuperMimicRunner:
             log_windows += wm_updates * self.config.wm_batch_size
             log_new_transitions += new_transitions
             metrics: dict[str, float | torch.Tensor] = {}
+            self.compiler.begin("world_model")
             for _ in range(wm_updates):
                 if train_envs is None:
                     update = self.agent.update_world_model(self.buffer)
@@ -683,8 +670,11 @@ class SuperMimicRunner:
                         metrics[name] = metrics.get(name, 0.0) + value / wm_updates
             if wm_updates:
                 self.agent.check_world_model_updates()
+                self.compiler.finish()
             if timer:
                 timer.finish("world_model")
+                if first_wm and wm_updates:
+                    self.first_learning_seconds["world_model"] = seconds["world_model"]
             policy_phase = iteration - cfg.world_model_only_iterations
             if policy_phase >= 0 and policy_phase % cfg.policy_update_interval == 0:
                 if timer:
@@ -694,30 +684,33 @@ class SuperMimicRunner:
                     hook = getattr(opt, "adamw", opt).register_step_post_hook(
                         timer.actor_finished
                     )
+                self.compiler.begin("policy")
                 try:
                     policy_metrics = self.agent.update_policy(self.buffer)
+                    self.compiler.finish()
                 finally:
                     if timer:
                         hook.remove()
                 if timer:
                     timer.finish("critic")
+                    if first_policy:
+                        self.first_learning_seconds.update(
+                            actor=seconds["actor"], critic=seconds["critic"]
+                        )
                 for key, value in policy_metrics.items():
                     prefix = "Policy/"
                     if key.startswith("critic_"):
                         prefix = "Critic/"
                     elif key.startswith("imagined_"):
                         prefix = "Imagination/"
-                    metrics[prefix + key] = float(value)
+                    metrics[prefix + key] = value
             self.iteration = iteration + 1
+            self.timed_iterations += 1
             if record:
-                tensor_keys = [
-                    key for key, value in metrics.items() if isinstance(value, torch.Tensor)
-                ]
-                if tensor_keys:
-                    values = (
-                        torch.stack([metrics[key].detach() for key in tensor_keys]).cpu().tolist()
-                    )
-                    metrics.update(zip(tensor_keys, values, strict=True))
+                self.compiler.begin("diagnostics")
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                logging_start = time.perf_counter()
                 # Reference logging divides the same optimized sum by fixed H;
                 # wm_step_loss instead divides by the number of valid positions.
                 if "Model/wm_loss" in metrics:
@@ -730,12 +723,19 @@ class SuperMimicRunner:
                 )
                 metrics["Train/world_model_updates"] = getattr(self.agent, "world_model_updates", 0)
                 log_windows = log_new_transitions = 0
-                metrics.update(self._world_model_diagnostics(cfg, train_envs, val_envs))
+                diagnostics = self._world_model_diagnostics(cfg, train_envs, val_envs)
+                metrics.update(diagnostics)
+                self._log_values(metrics)
+                if not all(math.isfinite(metrics[key]) for key in diagnostics):
+                    raise FloatingPointError("Non-finite world model diagnostic loss")
+                if "Model/wm_val_step_loss" in metrics and metrics.get("Model/wm_train_eval_step_loss"):
+                    metrics["Model/wm_val_train_ratio"] = (
+                        metrics["Model/wm_val_step_loss"] / metrics["Model/wm_train_eval_step_loss"]
+                    )
                 metrics.update(self._episode_group_metrics())
                 if self.buffer.pinned is not None:
                     metrics["Train/pinned_replay_steps"] = self.buffer.pinned_size
                     metrics["Train/streaming_replay_steps"] = self.buffer.size
-                metrics.update(self._category_metrics())
                 self.episode_records.clear()
                 metrics.update(
                     {
@@ -759,11 +759,14 @@ class SuperMimicRunner:
                     }
                 )
                 if timer:
-                    metrics.update({f"Timing/{k}_seconds": v for k, v in self.phase_seconds.items()})
+                    metrics.update({f"Timing/{k}_seconds": v for k, v in seconds.items()})
+                metrics.update({f"Timing/{k}": v for k, v in self.compiler.metrics().items()})
                 self.logger.log(metrics, step=self.iteration)
+                print(f"SuperMimic iteration={self.iteration} metrics={metrics}", flush=True)
+                self.compiler.finish()
+                self.logging_seconds += time.perf_counter() - logging_start
                 if timer:
                     timer.finish("diagnostics_and_logging")
-                print(f"SuperMimic iteration={self.iteration} metrics={metrics}", flush=True)
             stopped = stop_requested()
             if self.iteration % cfg.save_interval == 0 or self.iteration == end or stopped:
                 last_checkpoint = self.save()
