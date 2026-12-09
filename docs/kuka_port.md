@@ -139,8 +139,8 @@ Shared terms, weights per step (20 Hz):
 | `action_l2` | squared raw action | -1e-4 |
 | `action_rate` | squared change of raw action | -1e-3 |
 | `joint_vel` | squared arm joint speed | -1e-2 |
-| `reaching` | `1 - tanh(d(TCP, grasp point) / 0.05)`; stops paying once the object is placed | 0.2 |
-| `transport` | `1 - tanh(d(object, goal) / 0.10)` while grasped or placed (task-defined goal) | 0.2 |
+| `reaching` | mean of `1 - tanh(d / 0.5)` (far) and `1 - tanh(d / 0.05)` (near), `d` = TCP-to-grasp-pose distance (position + 0.05 m/rad x the angle to the expert's grasp rotation, minimized over the object's symmetries); pays only an open hand or a grasp; stops paying once the object is placed | 0.2 |
+| `transport` | mean of `1 - tanh(d / 0.5)` and `1 - tanh(d / 0.05)`, `d` = object-to-goal distance (the expert's goal), while grasped or placed | 0.2 |
 | `success` | native success event (held 0.5 s) | +10 once |
 | `guard` | `sum(relu(1 - margin / band)^2)` over guard margins (TCP box, floors), band = guard's own bands + 2 cm | -0.5 |
 | `spring_saturation` | `sum(relu(|q_cmd - q| K / cap - 0.5)^2)`: the contact governor's load | -0.5 |
@@ -148,9 +148,24 @@ Shared terms, weights per step (20 Hz):
 
 `guard` and `spring_saturation` are differentiable in imagination (FK of predicted `q`; `q_cmd = q_des + lead *
 qdot_des` from predicted controller state); they are how imagination sees the real robot's safety stops.
-Imagination-only shaping (as on `main`): differentiable success surrogates with sigmoid straight-through
-gradients scaled by 0.02, a release term once placed, task-specific pulls. Real collection and every evaluation use
-the native terms only.
+Imagination-only shaping keeps what `main` learned the hard way (`git show main:docs/supermimic.md`, "Imagined
+reward and success"); apply all of it from the start, not after the failure reappears:
+
+1. Success surrogate: native geometry, hard forward, sigmoid straight-through backward, actor gradient scaled by
+   0.02 (critic sees the full +10); the 0.5 s hold as an analytic counter. "Released" = both pads clear the object
+   by 1 mm (pad boxes from `rl/kinematics.py`), not an opening threshold.
+2. Reaching pays only an open hand or a grasp (a closed hand beside the object otherwise earns reaching and the
+   policy never opens).
+3. Grasp proxies (object between the pads, pads in the closed-on-object band) are straight-through, so losing the
+   grasp by opening has a derivative.
+4. Once placed, reaching stops paying and `release_weight` (0.2) x pad opening progress is added; holding a placed
+   object earns nothing.
+5. Opening a held object away from the goal costs `early_release_penalty` (2) on the raw gripper command, with the
+   hinge derivative of `main` (constant until past the decision boundary by `gripper_margin` 1, zero beyond).
+6. `action_bound_weight` (0.05 / s): squared cost of raw pose axes beyond +-1 (the relative-input clip) and of the raw
+   gripper beyond +-3, where the clip has no derivative.
+
+Real collection and every evaluation use the native terms only.
 
 ### Domain randomization (training)
 
