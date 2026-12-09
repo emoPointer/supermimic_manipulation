@@ -1,11 +1,11 @@
 """CUDA graphs captured in segments around operations that cannot be captured.
 
-``graph_break(fn, *inputs)`` marks such an operation (cuSOLVER's batched
-eigendecomposition on this driver, for example). Outside a capture it simply
+``graph_break(svd, jacobian)`` marks such an operation (the KUKA controller's
+batched SVD, for example). Outside a capture it simply
 calls ``fn``. Inside :meth:`SegmentedGraph.capture` it closes the open graph,
-runs ``fn`` eagerly and opens the next graph; replay then runs every graph and
-every eager operation in their original order, on the same memory, so results
-are bitwise those of the uncaptured code.
+runs ``fn`` eagerly and opens the next graph. Replay executes each segment and
+eager operation in the original order on the same memory. Numerical repeatability
+also depends on the captured kernels. Input tensors retain their units and frames.
 """
 
 from __future__ import annotations
@@ -40,11 +40,15 @@ class SegmentedGraph:
 
     def __init__(self, device):
         self.device = torch.device(device)
-        self.stream = torch.cuda.Stream(self.device)
-        self.warp_stream = wp.stream_from_torch(self.stream)
+        # Launch step, forward and reset on Warp's same stream so CUDA reuses
+        # their physical graph pages across the policy step and autoreset.
+        self.warp_stream = wp.get_stream(str(self.device))
+        self.stream = torch.cuda.ExternalStream(self.warp_stream.cuda_stream, device=self.device)
         self.pool = torch.cuda.graph_pool_handle()
         self.steps = []
         self.graphs = 0
+        self.eager_ops = 0
+        self.reused_graphs = 0
         self._graph = None
         # Warp ties allocations made during a capture to its graph object.
         self._warp_graphs = []
@@ -91,6 +95,17 @@ class SegmentedGraph:
         for step in self.steps:
             step()
 
+    def reuse(self, launch):
+        """Insert a previously captured graph at this point, using its existing workspace."""
+        if _capture is None:  # Warmup on the same stream as capture.
+            launch()
+            return
+        self._close()
+        launch()
+        self.steps.append(launch)
+        self.reused_graphs += 1
+        self._open()
+
     def eager(self, fn, inputs):
         self._close()
         outputs = tuple(fn(*inputs))
@@ -100,6 +115,7 @@ class SegmentedGraph:
                 static.copy_(value)
 
         self.steps.append(run)
+        self.eager_ops += 1
         self._open()
         return outputs
 
@@ -126,3 +142,18 @@ class SegmentedGraph:
             graph.capture_end()
         except RuntimeError:
             pass
+
+
+def trim_idle_graph_memory(device):
+    """Release idle CUDA graph workspaces before a learning phase on the shared GPU.
+
+    CUDA retains physical backing pages after a graph launch. Trimming frees those
+    pages without destroying the graph or its tensors. Replay remaps them on demand.
+    """
+    from ctypes import CDLL
+
+    with torch.cuda.device(device):
+        torch.cuda.synchronize()
+        status = CDLL("libcuda.so.1").cuDeviceGraphMemTrim(torch.cuda.current_device())
+    if status:
+        raise RuntimeError(f"cuDeviceGraphMemTrim failed with CUDA driver status {status}")

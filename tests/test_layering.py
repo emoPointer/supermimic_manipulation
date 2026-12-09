@@ -89,3 +89,13 @@ def test_tasks_do_not_import_each_other():
             continue
         others = {t for t in imported(path, set(known)) if t.startswith("clab.tasks.") and package(t) != package(name)}
         assert not others, f"{name} imports {sorted(others)}"
+
+
+def test_rl_tasks_do_not_import_each_other():
+    known = modules()
+    for name, path in known.items():
+        if name.startswith("clab.rl.tasks.") and len(name.split(".")) >= 4:
+            task = name.split(".")[3]
+            for target in imported(path, set(known)):
+                if target.startswith("clab.rl.tasks."):
+                    assert target.split(".")[3] == task, f"{name} imports {target}"

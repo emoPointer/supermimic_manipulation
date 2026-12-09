@@ -1,0 +1,292 @@
+"""Validate restored expert states with ten zero-relative impedance commands.
+
+For example, validate(env, rows, "grasped_in_air") returns a Boolean per row.
+Expert collection uses absolute commands. The validator selects the native relative
+input mode for the hold and then restores the expert input mode. It samples object contacts at the 1 ms physics rate and the
+category conditions at 20 Hz. Lengths are metres in iiwa_link_0; object poses
+use wxyz quaternions. This module does not evaluate native episode success.
+"""
+
+import math
+
+import torch
+import warp as wp
+from mjlab.managers.metrics_manager import MetricsManager, MetricsTermCfg
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
+
+from clab.control.actions import ImpedanceStop, arm_term
+from clab.env.task import robot_touches
+from clab.expert import planar_yaw
+from clab.rl.reset_categories import DOOR_MID_ANGLE, Category, categories_for
+from clab.rl.resets import restore
+from clab.tasks.banana.task import GRASP_POINT
+from clab.tasks.box_in_bin.task import GRASP_HEIGHT
+from clab.tasks.door_open import task as door
+from clab.tasks.knob_turn import task as knob
+from clab.tasks.shelf_place import task as shelf
+
+PENETRATION_LIMIT = 0.002
+DRIFT_LIMIT = 0.005
+HINGE_DRIFT = math.radians(2.0)
+MID_ANGLE_TOLERANCE = math.radians(5.0)
+
+
+@wp.kernel
+def _contact_extrema(
+    count: wp.array[int],
+    pair: wp.array[wp.vec2i],
+    world: wp.array[int],
+    dist: wp.array[float],
+    kind: wp.array[int],
+    minimum: wp.array[float],
+    touches: wp.array[int],
+):
+    i = wp.tid()
+    if i >= count[0]:
+        return
+    g = pair[i]
+    a = kind[g[0]]
+    b = kind[g[1]]
+    # 4 is the graspable part, 8 the rest of the moving object; 1/2 are pads.
+    if (a >= 4) != (b >= 4):
+        wp.atomic_min(minimum, world[i], dist[i])
+        if dist[i] <= 0.0 and (a == 4 or b == 4):
+            wp.atomic_or(touches, world[i], (a | b) & 3)
+
+
+class HoldContacts:
+    """Worst object contact distance since restore; bilateral fingertip touches at a sample."""
+
+    def __init__(self, env, obj):
+        self.env = env
+        model = env.sim.mj_model
+        self.pad_ids = [
+            model.geom(f"robot/gripper_{side}_pad{part}").id
+            for side in ("left", "right")
+            for part in (1, 2)
+        ]
+        kind = torch.zeros(model.ngeom, dtype=torch.int32, device=env.device)
+        if obj in ("cabinet", "knob"):
+            moving_body = "door" if obj == "cabinet" else "knob"
+            body = model.body(f"{obj}/{moving_body}").id
+            geom_ids = (model.geom_bodyid == body).nonzero()[0].tolist()
+            kind[geom_ids] = 8
+            # The door assembly includes a panel and two horizontal brackets.
+            # Only the vertical pull bar is pinched by the expert.
+            part = "handle" if obj == "cabinet" else "knob"
+            kind[model.geom(f"{obj}/{part}_collision_0").id] = 4
+        else:
+            kind[env.scene[obj].indexing.geom_ids.long()] = 4
+        kind[self.pad_ids[:2]], kind[self.pad_ids[2:]] = 1, 2
+        self.minimum = torch.zeros(env.num_envs, device=env.device)
+        self.touches = torch.zeros_like(self.minimum, dtype=torch.int32)
+        d = env.sim.wp_data
+        self.inputs = [
+            d.nacon,
+            d.contact.geom,
+            d.contact.worldid,
+            d.contact.dist,
+            wp.from_torch(kind),
+            wp.from_torch(self.minimum),
+            wp.from_torch(self.touches),
+        ]
+
+    def observe(self):
+        d = self.env.sim.wp_data
+        wp.launch(
+            _contact_extrema, dim=d.naconmax, inputs=self.inputs, device=self.env.sim.wp_device
+        )
+        return self.minimum
+
+
+def _between_pads(env, obj, pad_ids):
+    pads = env.sim.data.geom_xpos[:, pad_ids].reshape(-1, 2, 2, 3).mean(dim=2)
+    entity = env.scene[obj].data
+    if obj == "cabinet" or obj == "knob":
+        moving_body = "door" if obj == "cabinet" else "knob"
+        body = env.sim.mj_model.body(f"{obj}/{moving_body}").id
+        position, quat = env.sim.data.xpos[:, body], env.sim.data.xquat[:, body]
+        anchor = (
+            (*door.BAR, door.GRASP_Z)
+            if obj == "cabinet"
+            else (0, 0, knob.KNOB_HEIGHT - knob.GRASP_DEPTH)
+        )
+        local = position.new_tensor(anchor).expand_as(position)
+    else:
+        position, quat = entity.root_link_pos_w, entity.root_link_quat_w
+        if obj == "bowl":
+            # Pick grasps the near-vertical rim. Carry can tilt the bowl, so look
+            # up the material point in the bowl frame at the current jaw azimuth.
+            jaw = quat_apply_inverse(quat, pads.mean(dim=1) - position)
+            radial = torch.nn.functional.normalize(jaw[:, :2], dim=-1)
+            local = torch.cat(
+                (
+                    radial * (shelf.RIM_R - shelf.WALL / 2),
+                    torch.full_like(jaw[:, 2:3], shelf.BOWL_H - shelf.GRASP_DEPTH),
+                ),
+                dim=-1,
+            )
+        else:
+            anchor = {"box": (0, 0, GRASP_HEIGHT), "banana": GRASP_POINT}[obj]
+            local = position.new_tensor(anchor).expand_as(position)
+    point = position + quat_apply(quat, local)
+    span = pads[:, 1] - pads[:, 0]
+    along = ((point - pads[:, 0]) * span).sum(-1)
+    return (along >= 0) & (along <= span.square().sum(-1))
+
+
+def _wrap(angle):
+    return torch.atan2(angle.sin(), angle.cos())
+
+
+def _hinge_ok(env, obj, category, initial):
+    initial_q, initial_tcp_yaw = initial
+    angle = env.scene[obj].data.joint_pos[:, 0]
+    delta = _wrap(angle - initial_q)
+    stable = delta.abs() <= HINGE_DRIFT
+    # top_down(0) points TCP x along world -x. The knob turns about +z
+    # and the door opens about -z; subtract the actual signed hinge motion.
+    yaw = planar_yaw(arm_term(env).tcp_pose()[1]) - math.pi
+    if category.condition == "grasped":
+        sign = -1 if obj == "cabinet" else 1
+        stable &= _wrap(yaw - initial_tcp_yaw - sign * delta).abs() <= HINGE_DRIFT
+    if obj == "cabinet":
+        if category.phase == "swing":
+            target = DOOR_MID_ANGLE if category.hinge_midpoint else door.EXPERT_ANGLE
+            return stable & ((angle - target).abs() <= MID_ANGLE_TOLERANCE)
+        return stable & (angle.abs() <= HINGE_DRIFT)
+
+    start_q = env.extras["knob_start_q"]
+    error = knob.error(env)
+    required = _wrap(error + angle - start_q)
+    if category.phase == "turn":
+        if category.hinge_midpoint:
+            return stable & (_wrap(angle - start_q - required / 2).abs() <= MID_ANGLE_TOLERANCE)
+        return stable & (error.abs() <= knob.TOLERANCE)
+    stable &= _wrap(angle - start_q).abs() <= HINGE_DRIFT
+    if category.condition == "pregrasp":
+        stable &= _wrap(yaw + required / 2).abs() <= MID_ANGLE_TOLERANCE
+    return stable
+
+
+def _category_ok(env, obj, category, contacts, start):
+    entity = env.scene[obj].data
+    between = _between_pads(env, obj, contacts.pad_ids)
+    if obj in ("knob", "cabinet"):
+        stationary = _hinge_ok(env, obj, category, start)
+    else:
+        delta = entity.root_link_pos_w - start
+        stationary = (
+            delta.norm(dim=-1) < DRIFT_LIMIT
+            if category.condition == "pregrasp"
+            else delta[:, 2] > -DRIFT_LIMIT
+        )
+    if category.condition == "pregrasp":
+        return between & stationary & (arm_term(env)._gripper_goal[:, 0] == 0)
+    return between & stationary & (contacts.touches == 3) & robot_touches(env, obj)
+
+
+def _hold(env, contacts, obj, category):
+    arm = arm_term(env)
+    _, rotation = arm.tcp_pose()
+    action = torch.zeros_like(arm.raw_action)
+    action[:, 6:7] = torch.where(arm._gripper_goal == arm.cfg.gripper_open, 1.0, -1.0)
+    entity = env.scene[obj].data
+    hinge = obj in ("knob", "cabinet")
+    if hinge:
+        start = entity.joint_pos[:, 0].clone(), planar_yaw(rotation) - math.pi
+    else:
+        start = entity.root_link_pos_w.clone()
+
+    def minimum_distance(env):
+        return contacts.observe()
+
+    # mjlab calls per_substep metrics after physics, when the contacts that were
+    # used by the solver are still available. The following forward() at a policy
+    # boundary supplies the contacts of the integrated endpoint.
+    previous_metrics = env.metrics_manager
+    env.metrics_manager = MetricsManager(
+        {"object_distance": MetricsTermCfg(func=minimum_distance, per_substep=True)}, env
+    )
+    previous_mode = arm.cfg.input_mode
+    try:
+        # The native term reanchors each zero delta at that step's measured TCP.
+        arm.cfg.input_mode = "relative"
+        contacts.minimum.zero_()
+        condition = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
+        for t in range(11):
+            if t:
+                env.step(action)
+            contacts.touches.zero_()
+            contacts.observe()
+            condition &= _category_ok(env, obj, category, contacts, start)
+        if hinge:
+            condition &= entity.joint_vel[:, 0].abs() <= 0.1
+        return condition
+    finally:
+        arm.cfg.input_mode = previous_mode
+        env.metrics_manager = previous_metrics
+
+
+@torch.no_grad()
+def _validate_rows(env, rows, category):
+    task = env.cfg.events["reset"].params["task"]
+    if not isinstance(category, Category):
+        category = categories_for(task.name)[category]
+    obj = task.objects[0]
+    contacts = HoldContacts(env, obj)
+    count = len(rows["qpos"])
+    stopped = torch.zeros(count, dtype=torch.bool, device=env.device)
+    penetrated = torch.zeros_like(stopped)
+    condition_failed = torch.zeros_like(stopped)
+    ids = torch.arange(env.num_envs, device=env.device)
+    for first in range(0, count, env.num_envs):
+        remaining = torch.arange(first, min(first + env.num_envs, count), device=env.device)
+        while len(remaining):
+            # Every world needs a valid hold target, even in a short batch.
+            padded = remaining[ids.clamp(max=len(remaining) - 1)]
+            restore(env, ids, {k: v.index_select(0, padded.to(v.device)) for k, v in rows.items()})
+            try:
+                condition = _hold(env, contacts, obj, category)
+            except ImpedanceStop:
+                culprits = arm_term(env).stopped()
+                if not culprits.any():
+                    raise
+                stopped[padded[culprits]] = True
+                # Native imp aborts inside a substep. Restart the unaffected
+                # snapshots to give them exactly the same complete test.
+                remaining = remaining[~stopped[remaining]]
+                continue
+            n = len(remaining)
+            penetrated[remaining] = contacts.minimum[:n] < -PENETRATION_LIMIT
+            condition_failed[remaining] = ~condition[:n]
+            break
+    return {
+        "accepted": ~(stopped | penetrated | condition_failed),
+        "stopped": stopped,
+        "penetrated": penetrated,
+        "condition_failed": condition_failed,
+    }
+
+
+def validate_detailed(env, rows, category):
+    """Hold each row for ten complete policy steps; return possibly overlapping failure masks."""
+    if env.sim.wp_device.is_cpu:
+        return _validate_rows(env, rows, category)
+    # mjlab shares MuJoCo arrays between Warp and torch. Use the physics stream
+    # throughout the hold so the contact kernel sees each substep before the next.
+    caller = torch.cuda.current_stream(env.device)
+    physics = torch.cuda.ExternalStream(
+        wp.get_stream(env.sim.wp_device).cuda_stream, device=env.device
+    )
+    physics.wait_stream(caller)
+    try:
+        with torch.cuda.stream(physics):
+            return _validate_rows(env, rows, category)
+    finally:
+        caller.wait_stream(physics)
+
+
+def validate(env, rows, category):
+    """Restore packed rows and return the Boolean acceptance mask on the simulation device."""
+    return validate_detailed(env, rows, category)["accepted"]
