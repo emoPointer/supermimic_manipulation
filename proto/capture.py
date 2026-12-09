@@ -1,10 +1,12 @@
-"""Capture the KUKA box-in-bin plant, impedance memory and episode context.
+"""Capture a KUKA free-box or passive-hinge plant, impedance memory and episode context.
 
 Before stepping, call `adapter = KukaAdapter(env)` or `state, context = capture_state(env)`.
 For training, call `install_capture(cfg)` before constructing the env and use a
 native success termination exposing its counter and candidate. The bare CLab
 expert env has no termination term; an env-local recorder tracks its native
-predicate after sensing and clears the hold on reset.
+predicate after sensing and clears the hold on reset. Hinge replay keeps a
+separate streak for its 1 mm clearance predicate. Real episode success always
+uses the native contact predicate and counter.
 
 All sampled values stay on the simulation device. Position and angular/linear
 velocity are in iiwa_link_0 (m, rad, s); CoMs are body-local, principal inertias
@@ -18,32 +20,66 @@ from box_in_bin_mdp import BoxInBinMDP
 from clab.cell import names
 from clab.env.make import success_steps
 from kinematics import GripperKinematics
-from kuka_mdp import STATE, Fields, matrix_to_six
+from kuka_mdp import Fields, matrix_to_six
 from mjlab.managers.metrics_manager import MetricsTermCfg
 from mjlab.managers.recorder_manager import RecorderManager, RecorderTerm, RecorderTermCfg
 from mjlab.utils.lab_api.math import matrix_from_quat
 
-from clab.tasks.box_in_bin.task import TASK as BOX_IN_BIN
 
-# Within each field, body order is box, arm links 1..7. Friction order is moving
-# finger collisions (compiled order), box, bin floor/walls and table top; the
-# innermost axis is MuJoCo's sliding/torsional/rolling triple. Both field order
-# and geometry order are stable across randomized episodes.
-BOX_CONTEXT_FIELDS = (
-    ("fixture_position", 3),
-    ("fixture_rotation", 6),
-    ("body_mass", 8),
-    ("body_inertia", 24),
-    ("body_ipos", 24),
-    ("geom_friction", 57),
-    ("arm_damping", 7),
-    ("arm_armature", 7),
-    ("arm_frictionloss", 7),
-    ("gripper_damping", 8),
-    ("gripper_gain", 1),
-    ("payload", 1),
-    ("cabinet_D", 7),
-)
+def _scene_parts(task_name):
+    """Fixture entity, moving body, contact geometry names, and their MDP."""
+    if task_name == "box_in_bin":
+        geoms = ("box/box_collision_0", *(f"bin/bin_collision_{i}" for i in range(5)))
+        return "bin", "box/box", geoms, BoxInBinMDP
+    if task_name == "knob_turn":
+        from clab.tasks.knob_turn.task import PARTS
+        from knob_turn_mdp import KnobTurnMDP
+
+        fixture, body, mdp = "knob", "knob/knob", KnobTurnMDP
+        order = ("base", "knob", "stripe")
+    elif task_name == "door_open":
+        from clab.tasks.door_open.task import PARTS
+        from door_open_mdp import DoorOpenMDP
+
+        fixture, body, mdp = "cabinet", "cabinet/door", DoorOpenMDP
+        order = ("carcass", "display", "dial", "door", "handle")
+    else:
+        raise ValueError(f"No prototype capture for task {task_name!r}")
+    geoms = tuple(
+        f"{fixture}/{name}_collision_{i}"
+        for name in order
+        for i in range(len(PARTS[name]["colliders"]))
+    )
+    return fixture, body, geoms, mdp
+
+
+def context_fields(task_name):
+    """Per-episode layout shared by live capture and offline imagination."""
+    # Body order is the single moving task body followed by iiwa links 1..7.
+    # Friction is sliding/torsional/rolling for 12 finger geoms, the complete
+    # task contact geometry in asset order, and the tabletop.
+    geom_count = 12 + len(_scene_parts(task_name)[2]) + 1
+    widths = (
+        ("fixture_position", 3),
+        ("fixture_rotation", 6),
+        ("body_mass", 8),
+        ("body_inertia", 24),
+        ("body_ipos", 24),
+        ("geom_friction", 3 * geom_count),
+        ("arm_damping", 7),
+        ("arm_armature", 7),
+        ("arm_frictionloss", 7),
+        ("gripper_damping", 8),
+        ("gripper_gain", 1),
+        ("payload", 1),
+        ("cabinet_D", 7),
+    )
+    if task_name != "box_in_bin":
+        widths += (("hinge_damping", 1), ("hinge_armature", 1), ("hinge_frictionloss", 1))
+    return Fields(widths)
+
+
+BOX_CONTEXT_FIELDS = tuple(context_fields("box_in_bin").widths.items())
 
 
 class NativeSuccessHold(RecorderTerm):
@@ -72,20 +108,40 @@ class NativeSuccessHold(RecorderTerm):
         self.reset(env_ids)
 
 
-def _success_hold(env):
-    if "success" in env.termination_manager.active_terms:
-        return env.termination_manager.get_term_cfg("success").func
-    # make_env() has no success term. Use its post-sense evaluation timing even
-    # when a caller only samples a subset of transitions.
-    key = "kuka_success_hold"
+def _recorder(env, key, cfg):
     recorder = env.recorder_manager
     if key not in recorder:
-        cfg = RecorderTermCfg(func=NativeSuccessHold, params={"predicate": BOX_IN_BIN.success})
         if recorder.active_terms:
-            recorder._terms[key] = NativeSuccessHold(cfg, env)
+            recorder._terms[key] = cfg.func(cfg, env)
         else:
             env.recorder_manager = RecorderManager({key: cfg}, env)
     return env.recorder_manager.get_term(key)
+
+
+def _success_hold(env, task):
+    if "success" in env.termination_manager.active_terms:
+        return env.termination_manager.get_term_cfg("success").func
+    # The expert scene has no success term. Use its post-sense evaluation timing.
+    cfg = RecorderTermCfg(func=NativeSuccessHold, params={"predicate": task.success})
+    return _recorder(env, "kuka_success_hold", cfg)
+
+
+class _HingeReplayHold(RecorderTerm):
+    """One imagined candidate per completed transition, independent of read frequency."""
+
+    @torch.inference_mode(False)
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.counter = torch.zeros(env.num_envs, dtype=torch.int32, device=env.device)
+
+    def record_post_step(self):
+        # An autoreset env has already captured its terminal endpoint in the
+        # transition metric, before resetting only its finished rows.
+        if not hasattr(self._env, "_kuka_transition"):
+            _binding(self._env).completed_state()
+
+    def record_post_reset(self, env_ids):
+        self.counter[env_ids] = 0
 
 
 class _Capture:
@@ -96,50 +152,80 @@ class _Capture:
         model = env.sim.mj_model
         self.arm = env.action_manager.get_term("arm")
         self.gripper = GripperKinematics(model)
-        self.success = _success_hold(env)
-        self.context_fields = Fields(BOX_CONTEXT_FIELDS)
-        self.body_names = ("box/box", *(f"robot/{name}" for name in names.LINK_BODIES[1:]))
-        task_geoms = (
-            "box/box_collision_0",
-            *(f"bin/bin_collision_{i}" for i in range(5)),
-            "fixtures/table_top",
-        )
+        self.task = env.cfg.events["reset"].params["task"]
+        self.success = _success_hold(env, self.task)
+        fixture, body, task_geoms, self.mdp_type = _scene_parts(self.task.name)
+        self.fixture = env.scene[fixture]
+        self.articulated = self.task.name != "box_in_bin"
+        self.context_fields = context_fields(self.task.name)
+        self.body_names = (body, *(f"robot/{name}" for name in names.LINK_BODIES[1:]))
 
         def index(values):
             return torch.as_tensor(values, dtype=torch.long, device=env.device)
 
         self.body_ids = index([model.body(n).id for n in self.body_names])
-        self.geom_ids = index((*self.gripper.geom_ids, *(model.geom(n).id for n in task_geoms)))
+        surfaces = (*task_geoms, "fixtures/table_top")
+        self.geom_ids = index((*self.gripper.geom_ids, *(model.geom(n).id for n in surfaces)))
         arm_joints = [model.joint(f"robot/{name}").id for name in names.ARM_JOINTS]
         self.arm_q = index(model.jnt_qposadr[arm_joints])
         self.arm_v = index(model.jnt_dofadr[arm_joints])
         self.gripper_q = index(model.jnt_qposadr[list(self.gripper.joint_ids)])
         self.gripper_v = index(model.jnt_dofadr[list(self.gripper.joint_ids)])
-        obj_joint = model.body_jntadr[model.body(self.body_names[0]).id]
+        obj_joint = model.body_jntadr[model.body(body).id]
         self.object_q = int(model.jnt_qposadr[obj_joint])
         self.object_v = int(model.jnt_dofadr[obj_joint])
         self.payload_body = model.body("robot/" + names.GRIPPER_BASE).id
         self.nominal_tool_mass = float(model.body_mass[self.payload_body])
         self.grip_actuator = model.actuator("robot/" + names.GRIPPER_ACTUATOR).id
+        self.mdp = self.make_mdp()
+        self.replay_hold = self.success
+        if self.articulated:
+            cfg = RecorderTermCfg(func=_HingeReplayHold)
+            self.replay_hold = _recorder(env, "hinge_replay_hold", cfg)
 
-    def state(self):
-        env, arm = self.env, self.arm
-        q, v = env.sim.data.qpos, env.sim.data.qvel
+    def make_mdp(self, **imagination):
+        # The expert CLI pads its unused env timeout by ten seconds.
+        horizon = (
+            self.env.max_episode_length
+            if self.env.termination_manager.active_terms
+            else round(self.task.horizon_s / self.env.step_dt)
+        )
+        return self.mdp_type(
+            self.gripper,
+            self.context_fields,
+            max_steps=horizon,
+            required_steps=self.success.required_steps,
+            **imagination,
+        )
+
+    def _object_fields(self, q, v):
+        if self.articulated:
+            # Each fixture has one passive hinge. Keep its real, unwrapped plant
+            # coordinate, including the finite compliance at a door stop.
+            data = self.fixture.data
+            return dict(hinge_q=data.joint_pos, hinge_dq=data.joint_vel)
         o, u = self.object_q, self.object_v
         # qpos/qvel are current even at the pre-autoreset metric. MuJoCo's free
         # joint linear velocity is in world axes; its angular velocity is local.
         rotation = matrix_from_quat(q[:, o + 3 : o + 7])
         angular = (rotation @ v[:, u + 3 : u + 6].unsqueeze(-1)).squeeze(-1)
+        return dict(
+            object_position=q[:, o : o + 3],
+            object_rotation=matrix_to_six(rotation),
+            object_velocity=torch.cat((v[:, u : u + 3], angular), -1),
+        )
+
+    def state(self):
+        env, arm = self.env, self.arm
+        q, v = env.sim.data.qpos, env.sim.data.qvel
         ctrl = arm.controller
-        return STATE.pack(
+        return self.mdp_type.state.pack(
             dict(
                 arm_q=q[:, self.arm_q],
                 arm_dq=v[:, self.arm_v],
                 gripper_q=q[:, self.gripper_q],
                 gripper_dq=v[:, self.gripper_v],
-                object_position=q[:, o : o + 3],
-                object_rotation=matrix_to_six(rotation),
-                object_velocity=torch.cat((v[:, u : u + 3], angular), -1),
+                **self._object_fields(q, v),
                 q_des=ctrl.q_des.float(),
                 qdot_des=ctrl.qdot_des.float(),
                 command_velocity=ctrl.command_velocity.float(),
@@ -149,15 +235,33 @@ class _Capture:
                 gripper_target=arm._gripper_target,
                 previous_action=arm.raw_action,
                 clock=env.episode_length_buf.float()[:, None],
-                success_count=self.success.counter.float()[:, None],
+                success_count=self.replay_hold.counter.float()[:, None],
             )
         )
+
+    @torch.no_grad()
+    def completed_state(self):
+        state = self.state()
+        if self.articulated:
+            candidate = self.mdp._candidate(state, self.context()) > 0.5
+            counter = self.replay_hold.counter
+            counter.copy_(torch.where(candidate, counter + 1, 0))
+            self.mdp.state.get(state, "success_count").copy_(counter[:, None])
+        return state
 
     def context(self):
         env = self.env
         physical = env.sim.model
-        fixture = env.scene["bin"].data
+        fixture = self.fixture.data
         b, g, j = self.body_ids, self.geom_ids, self.arm_v
+        hinge = {}
+        if self.articulated:
+            v = self.object_v
+            hinge = dict(
+                hinge_damping=physical.dof_damping[:, v : v + 1],
+                hinge_armature=physical.dof_armature[:, v : v + 1],
+                hinge_frictionloss=physical.dof_frictionloss[:, v : v + 1],
+            )
         return self.context_fields.pack(
             dict(
                 fixture_position=fixture.root_link_pos_w,
@@ -173,6 +277,7 @@ class _Capture:
                 gripper_gain=physical.actuator_gainprm[:, self.grip_actuator, :1],
                 payload=physical.body_mass[:, self.payload_body, None] - self.nominal_tool_mass,
                 cabinet_D=self.arm.cabinet.D.float(),
+                **hinge,
             )
         )
 
@@ -197,7 +302,7 @@ class _TransitionCapture:
 
     def __call__(self, env):
         binding = _binding(env)
-        self.state = binding.state()
+        self.state = binding.completed_state()
         self.native_candidate = binding.success.candidate.clone()
         self.step = env.common_step_counter
         return self.native_candidate.float()
@@ -210,7 +315,7 @@ def install_capture(cfg):
 
 
 class KukaAdapter:
-    """SuperMimic runner interface for box_in_bin. Training installs the POST capture metric."""
+    """SuperMimic runner interface. The reset task selects the plant and native success."""
 
     def __init__(self, env, **imagination):
         self.env = env
@@ -225,24 +330,18 @@ class KukaAdapter:
                 )
             self.before_reset = env._kuka_transition
         self.binding = _binding(env)
-        # The native expert CLI adds ten seconds to its unused env timeout.
-        # For its bare scene, use the actual benchmark horizon.
-        horizon = (
-            env.max_episode_length
-            if env.termination_manager.active_terms
-            else round(BOX_IN_BIN.horizon_s / env.step_dt)
-        )
-        self.mdp = BoxInBinMDP(
-            self.binding.gripper,
-            self.binding.context_fields,
-            max_steps=horizon,
-            required_steps=self.binding.success.required_steps,
-            **imagination,
-        )
+        if imagination:
+            self.binding.mdp = self.binding.make_mdp(**imagination)
+        self.mdp = self.binding.mdp
 
     @property
     def native_candidate(self):
         return self.binding.success.candidate
+
+    @property
+    def native_counter(self):
+        """Live native streak for episode accounting, cleared on native reset."""
+        return self.binding.success.counter
 
     def read(self):
         return capture_state(self.env)

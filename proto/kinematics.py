@@ -369,14 +369,24 @@ class GripperGeometry:
         Primitive pads already have exact projections in the OBB test. For a
         mesh a positive projected gap certifies separation of the real hull.
         """
-        no_mesh = box_p.new_full(box_p.shape[:-1], -torch.inf)
-        gaps = [no_mesh] * self.geom_position.shape[-2]
+        lower, upper = self.mesh_bounds_on_axes(box_p, box_R)
+        return (torch.maximum(lower, -upper) - box_half).amax(-1)
+
+    def mesh_bounds_on_axes(self, origin, frame):
+        """Per-mesh convex support intervals along the three shared axes of one or more boxes.
+
+        Bounds are in the supplied frame, in metres. The four primitive pad slots
+        have unbounded intervals; their box-vs-box projections are already exact.
+        """
+        no_lower = origin.new_full(origin.shape, -torch.inf)
+        lows = [no_lower] * self.geom_position.shape[-2]
+        highs = [-no_lower] * self.geom_position.shape[-2]
         for slots, vertices in self.mesh_hulls:
             geom_p = self.geom_position[..., slots, :]
             geom_R = self.geom_rotation[..., slots, :, :]
-            axes = geom_R.mT @ box_R.unsqueeze(-3)
+            axes = geom_R.mT @ frame.unsqueeze(-3)
             centre = (
-                box_R.mT.unsqueeze(-3) @ (geom_p - box_p.unsqueeze(-2)).unsqueeze(-1)
+                frame.mT.unsqueeze(-3) @ (geom_p - origin.unsqueeze(-2)).unsqueeze(-1)
             ).squeeze(-1)
             # Jacobians need only the two extreme vertices per axis. Retaining
             # every projected hull vertex at every imagined step wastes memory.
@@ -385,10 +395,10 @@ class GripperGeometry:
                 lo, hi = projected.argmin(-2), projected.argmax(-2)
             lower = (vertices[lo] * axes.mT).sum(-1) + centre
             upper = (vertices[hi] * axes.mT).sum(-1) + centre
-            gap = (torch.maximum(lower, -upper) - box_half).amax(-1)
             for i, slot in enumerate(slots):
-                gaps[slot] = gap[..., i]
-        return torch.stack(gaps, -1)
+                lows[slot] = lower[..., i, :]
+                highs[slot] = upper[..., i, :]
+        return torch.stack(lows, -2), torch.stack(highs, -2)
 
 
 def _gripper_rotation_matrices(quaternions):

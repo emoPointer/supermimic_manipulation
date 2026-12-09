@@ -45,26 +45,36 @@ class Fields:
         return {name: [part.start, part.stop] for name, part in self.slices.items()}
 
 
-PREDICTED_FIELDS = (
+_ROBOT_FIELDS = (
     ("arm_q", 7),
     ("arm_dq", 7),
     ("gripper_q", 8),
     ("gripper_dq", 8),
+)
+_OBJECT_FIELDS = (
     ("object_position", 3),
     ("object_rotation", 6),
     ("object_velocity", 6),
+)
+_CONTROLLER_FIELDS = (
     ("q_des", 7),
     ("qdot_des", 7),
     ("command_velocity", 7),
 )
-MODEL_FIELDS = PREDICTED_FIELDS + (
+PREDICTED_FIELDS = _ROBOT_FIELDS + _OBJECT_FIELDS + _CONTROLLER_FIELDS
+_ANALYTIC_FIELDS = (
     ("setpoint_position", 3),
     ("setpoint_rotation", 6),
     ("setpoint_velocity", 6),
     ("gripper_target", 1),
 )
-STATE_FIELDS = MODEL_FIELDS + (("previous_action", 7), ("clock", 1), ("success_count", 1))
+_BOOKKEEPING = (("previous_action", 7), ("clock", 1), ("success_count", 1))
+MODEL_FIELDS = PREDICTED_FIELDS + _ANALYTIC_FIELDS
+STATE_FIELDS = MODEL_FIELDS + _BOOKKEEPING
 STATE = Fields(STATE_FIELDS)
+_HINGE_FIELDS = _ROBOT_FIELDS + (("hinge_q", 1), ("hinge_dq", 1)) + _CONTROLLER_FIELDS
+HINGE_DELTA = Fields(_HINGE_FIELDS)
+HINGE_STATE = Fields(_HINGE_FIELDS + _ANALYTIC_FIELDS + _BOOKKEEPING)
 COMMAND_FIELDS = (
     ("setpoint_translation", 3),
     ("setpoint_turn", 3),
@@ -85,8 +95,8 @@ def six_to_matrix(six):
     return torch.stack((x, y, torch.linalg.cross(x, y)), -1)
 
 
-def rotation_vector(rotation):
-    """Principal axis-angle via the largest quaternion component, including near half turns."""
+def rotation_vector(rotation, *, for_actor=False):
+    """Axis-angle in radians, principal except for the actor's continuous half-turn band."""
     xx, xy, xz = rotation[..., 0, :].unbind(-1)
     yx, yy, yz = rotation[..., 1, :].unbind(-1)
     zx, zy, zz = rotation[..., 2, :].unbind(-1)
@@ -103,7 +113,13 @@ def rotation_vector(rotation):
     index = rows.diagonal(dim1=-2, dim2=-1).argmax(-1)
     quat = rows.gather(-2, index[..., None, None].expand(*index.shape, 1, 4)).squeeze(-2)
     quat = F.normalize(quat, dim=-1)
-    quat = torch.where(quat[..., :1] < 0, -quat, quat)
+    # The actor compares independently measured and FK-rebuilt frames. At a
+    # half turn, roundoff in w can give those readings opposite axis signs.
+    # Keep the largest component positive within one 0.1 rad policy rotation
+    # of pi. A machine-epsilon band just moves the seam into the small tracking
+    # errors of a top-down wrist. Either sign encodes the same rotation.
+    half_turn_band = 0.05 if for_actor else 0.0
+    quat = torch.where(quat[..., :1] < -half_turn_band, -quat, quat)
     half_angle = torch.atan2(torch.linalg.vector_norm(quat[..., 1:], dim=-1), quat[..., 0])
     return 2 * quat[..., 1:] / torch.sinc(half_angle[..., None] / torch.pi)
 
@@ -113,7 +129,7 @@ def _pose_in(p, rotation, origin, basis):
     # enables TF32. A rounded product near pi can flip an entire axis-angle vector.
     position = (basis * (p - origin).unsqueeze(-1)).sum(-2)
     relative_rotation = (basis.unsqueeze(-1) * rotation.unsqueeze(-2)).sum(-3)
-    return torch.cat((position, rotation_vector(relative_rotation)), -1)
+    return torch.cat((position, rotation_vector(relative_rotation, for_actor=True)), -1)
 
 
 def actor_frame(
@@ -131,7 +147,7 @@ def actor_frame(
             arm_q,
             driver_angle,
             tcp_p,
-            rotation_vector(tcp_R),
+            rotation_vector(tcp_R, for_actor=True),
             _pose_in(object_p, object_R, tcp_p, tcp_R),
             _pose_in(fixture_p, fixture_R, tcp_p, tcp_R),
         ),
@@ -140,7 +156,7 @@ def actor_frame(
 
 
 class KukaMDP:
-    """Free-object KUKA rollout. Tasks supply a one-step candidate and dense manipulation reward."""
+    """KUKA rollout with shared controller, actor history, safety costs and success hold."""
 
     action_dim = 7
     gripper_action_index = 6
@@ -160,11 +176,12 @@ class KukaMDP:
         self.required_steps = required_steps
         self.cfg = imp_action_cfg(input_mode="relative")
         self.context_dim = context_fields.size
-        self.input = Fields((*MODEL_FIELDS, *COMMAND_FIELDS, *context_fields.widths.items()))
+        model_fields = tuple(self.state.widths.items())[: -len(_BOOKKEEPING)]
+        self.input = Fields((*model_fields, *COMMAND_FIELDS, *context_fields.widths.items()))
         self.input_dim = self.input.size
         self.critic_dim = self.state_dim + self.context_dim + self.obs_dim
         self.error_floor = torch.full((self.delta_dim,), 1e-2)
-        for name in ("object_position", "object_rotation"):
+        for name in self.delta.slices.keys() & {"object_position", "object_rotation", "hinge_q"}:
             self.error_floor[self.delta.slices[name]] = 1e-3
 
     def _command(self, s, a):
@@ -219,18 +236,26 @@ class KukaMDP:
     def state_error(self, pred, target):
         return self.targets(target, pred)
 
-    def integrate(self, s, delta, a, c):
+    def _integrate_plant(self, s, delta):
         rot = self.state.slices["object_rotation"]
         turn = self.delta.slices["object_rotation"]
         end = self.state.slices["command_velocity"].stop
         rotation = _rotation_from_vector(delta[..., turn]) @ six_to_matrix(s[..., rot])
-        _, new, tendon = self._command(s, a)
-        count = self.state.get(s, "success_count")
-        provisional = torch.cat(
+        return torch.cat(
             (
                 s[..., : rot.start] + delta[..., : turn.start],
                 matrix_to_six(rotation),
                 s[..., rot.stop : end] + delta[..., turn.stop :],
+            ),
+            -1,
+        )
+
+    def integrate(self, s, delta, a, c):
+        _, new, tendon = self._command(s, a)
+        count = self.state.get(s, "success_count")
+        provisional = torch.cat(
+            (
+                self._integrate_plant(s, delta),
                 new.position.to(s.dtype),
                 matrix_to_six(new.rotation).to(s.dtype),
                 new.velocity.to(s.dtype),
@@ -244,14 +269,20 @@ class KukaMDP:
         next_count = self._candidate(provisional, c).unsqueeze(-1) * (count + 1)
         return torch.cat((provisional[..., :-1], next_count), -1)
 
-    def observe(self, s, c):
+    def _actor_poses(self, s, c):
         g, h = self.state.get, self.context.get
-        q = g(s, "arm_q")
-        return actor_frame(
+        return (
             g(s, "object_position"),
             six_to_matrix(g(s, "object_rotation")),
             h(c, "fixture_position"),
             six_to_matrix(h(c, "fixture_rotation")),
+        )
+
+    def observe(self, s, c):
+        g = self.state.get
+        q = g(s, "arm_q")
+        return actor_frame(
+            *self._actor_poses(s, c),
             g(s, "previous_action"),
             q,
             self.gripper.driver_angle(g(s, "gripper_q")),
