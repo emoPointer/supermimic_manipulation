@@ -123,6 +123,16 @@ therefore includes the controller state, split by whether it depends on the plan
   increments of the predicted fields.
 - Networks, losses, schedule: as on `main` (MLP 5 x 2048 world model, 8-step open-loop windows, 16-step
   imagination, TD(lambda) critic, BF16 autocast, 1,000 world-model-only iterations).
+- **Optimizer: Muon** (maintainer decision) for world model, actor and critic, with `torch.optim.Muon` (torch
+  2.9.1): Muon on the 2D weight matrices of every linear layer except each network's output layer; AdamW (main's
+  betas: world model and critic (0.9, 0.999), actor (0.9, 0.95)) on output layers, biases and LayerNorm.
+  `adjust_lr_fn="match_rms_adamw"` so `main`'s learning rate (2e-4) and cosine schedule carry over unchanged to both
+  groups; `weight_decay=0` in both (torch's Muon defaults to 0.1, `main`'s Adam had none); momentum 0.95, Nesterov,
+  5 Newton-Schulz steps; gradient clipping (norm 1) before the step as on `main`. A world-model ensemble with
+  stacked (K, out, in) weights gets Muon per member. `--optimizer adam` keeps `main`'s three Adams for comparison.
+  Before the first training run, an offline check on a fixed replay of real transitions: Adam vs Muon, world-model
+  8-step validation loss against updates and wall-clock; the optimizer step's cost goes into the performance
+  gate's table.
 - Differentiable kinematics in `rl/kinematics.py` (float32): iiwa FK from the controller's chain
   (`cell.control.control_links`, identical geometry to the plant; verify against MuJoCo body poses), TCP, 2F-85 pad
   boxes from the compiled model's gripper chain, guard margins (`WorkspaceGuard.update`'s margin math).
@@ -303,6 +313,12 @@ no action variation, and the action derivatives the policy is later optimized th
   8-step validation loss; `Model/candidate_{surrogate_only,native_only}_rate`; imagined vs native reward gap;
   `would_stop` rate; collection success (with E1-B this is the deterministic policy's own success on the training
   bank).
+
+### E2: Muon vs Adam
+
+All KUKA runs use Muon (see "World model"). **E2** is one reference run with `--optimizer adam` on box_in_bin,
+using E1's better noise setting, so the optimizer's effect on success, world-model loss and wall-clock is measured,
+not assumed. Same comparison metrics as E1.
 
 ## Evaluation
 
