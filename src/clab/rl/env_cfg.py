@@ -53,15 +53,20 @@ def collection_sim_cfg(task):
     return cfg
 
 
-def shelf_startup_scene(scene):
-    """Keep the two shelf props clear of each other before the first native layout reset."""
+def collection_startup_scene(task, scene):
+    """Separate props whose overlapping origins exceed the rollout budget before reset."""
+    if task.name == "banana":
+        fixture, movable = "plate", "banana"
+    elif task.name == "shelf_place":
+        fixture, movable = "shelf", "bowl"
+    else:
+        return scene
 
     def configure(spec):
         scene.spec_fn(spec)
-        # MuJoCo forwards qpos0 before mjlab can run reset events. Both props at
-        # the origin produce 250 contacts; these legal table poses produce zero.
-        spec.body("shelf/shelf").pos = (0.55, 0.15, TABLE_Z)
-        spec.body("bowl/bowl").pos = (0.55, -0.20, TABLE_Z + 0.0005)
+        # Graph warmup steps qpos0 before the first randomized task layout.
+        spec.body(f"{fixture}/{fixture}").pos = (0.55, 0.15, TABLE_Z)
+        spec.body(f"{movable}/{movable}").pos = (0.55, -0.20, TABLE_Z + 0.0005)
 
     return replace(scene, spec_fn=configure)
 
@@ -88,8 +93,7 @@ def make_train_env_cfg(
     scene = make_scene_cfg(
         num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
     )
-    if task.name == "shelf_place":
-        scene = shelf_startup_scene(scene)
+    scene = collection_startup_scene(task, scene)
     props = task.entities()
     sensors = [
         contact_sensor(f"robot_{name}", ("robot", names.ROOT_BODY), (name, _root_body(props[name])))

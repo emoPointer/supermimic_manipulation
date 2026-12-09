@@ -1875,3 +1875,32 @@ during its first native physics step (Warp CUDA 700). Box at both widths
 completed. WP-P2 measured up to 168 constraints in the initial unplaced
 banana/plate geometry, above the configured 160. The box-only loss trials
 use the frozen, smoke-tested box path at `4dbc7d6`.
+
+### Banana cold-start correction
+
+The 32-world native 6D smoke and 1,024-world pinned 195-input CLI both hit Warp
+CUDA error 700 on the first simulation step, before training. The task's
+unplaced banana and plate shared the origin. With a generous GPU workspace the
+first tick produced 28 contacts and 98 constraint rows per world. The matching
+CPU Warp step counted 196 candidate pairs across four identical worlds, above
+the 160 available candidate slots at the rollout-sized setting (40 per world).
+The broadphase counts all pairs even when its storage is full. The convex
+narrowphase consumes that count. Counting only final contacts misses this
+startup requirement. The production elliptic MuJoCo cold forward is 38/128.
+The raw, unconfigured pyramidal compiler's 38/166 does not describe this run.
+
+The training scene now gives the plate and banana disjoint legal table poses
+before the first reset. Clearance between props is 0.1473 m against the
+task's 0.03 m minimum. The first Warp tick uses nine candidate pairs per
+world, zero contacts and 14 constraint rows. The native `randomize` function
+still owns episode placement. Native qpos, mocap positions and quaternions
+matched bitwise at seeds 0/17/47/53. The configured rollout capacities remain
+40/160. An exclusive 255-input GPU run configured the full graph, reset a
+world and ran five real steps at 32, 1,024 and 2,048 worlds. All three passed,
+with zero overflow and maximum raw actor-coordinate errors of 2.98e-7,
+4.17e-7 and 4.77e-7 respectively.
+
+`pytest -q tests/test_rl_env.py -k 'shelf_startup_contact_capacity or startup_capacity_preserves_native_layouts'`
+covers the real warmup sequence and seeded equivalence. The exclusive widths
+probe and raw output are in `runs/p2/banana-startup-widths.py` and
+`runs/p2/banana-startup-widths-r2.log`.

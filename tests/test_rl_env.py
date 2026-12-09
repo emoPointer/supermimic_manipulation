@@ -70,8 +70,12 @@ def test_shelf_startup_contact_capacity(play):
     import mujoco
     from mjlab.scene import Scene
 
+    from clab.tasks import load_task
+
     cfg = make_train_env_cfg("shelf_place", play=play)
+    assert cfg.sim.contact_sensor_maxmatch == load_task("shelf_place").nconmax
     model = Scene(cfg.scene, device="cpu").compile()
+    cfg.sim.mujoco.apply(model)
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     assert data.ncon == 0
@@ -144,26 +148,30 @@ def test_training_boundary(cell):
     )
 
 
-def test_shelf_startup_capacity_preserves_native_layouts():
-    """Construct the small shelf workspace and compare seeded resets to the original scene."""
-    from dataclasses import replace
-
+@pytest.mark.parametrize("task_name", ["shelf_place", "banana"])
+def test_startup_capacity_preserves_native_layouts(task_name):
+    """Exercise the cold graph warmup step, then compare seeded layouts to the native scene."""
     from test_kuka_mdp import _relative_env_cfg
 
-    from clab.rl.env_cfg import collection_sim_cfg, shelf_startup_scene
     from clab.tasks import load_task
 
-    task = load_task("shelf_place")
-    native = _relative_env_cfg(task, 4)
-    sized = replace(native, scene=shelf_startup_scene(native.scene), sim=collection_sim_cfg(task))
+    seeds = [0, 17, 47, 53]
+    task = load_task(task_name)
+    native = _relative_env_cfg(task, len(seeds))
+    sized = make_train_env_cfg(task_name, len(seeds), episode_seeds=seeds)
     states = []
     for cfg in (native, sized):
         env = ManagerBasedRlEnv(cfg, device="cpu")
         try:
             if cfg is sized:
                 assert env.sim.mj_data.ncon == 0 and env.sim.mj_data.nefc < cfg.sim.njmax
-                assert cfg.sim.contact_sensor_maxmatch == task.nconmax
-            reset_episodes(env, [0, 17, 47, 53])
+                env.sim.reset()
+                env.sim.step()
+                assert env.sim.wp_data.ncollision.numpy().item() <= env.sim.wp_data.naconmax
+                assert env.sim.wp_data.nacon.numpy().item() == 0
+                assert env.sim.wp_data.nefc.numpy().max() < cfg.sim.njmax
+                assert not env.sim.wp_data.overflow.numpy().any()
+            reset_episodes(env, seeds)
             plant = env.sim.data
             states.append(
                 tuple(x[:].clone() for x in (plant.qpos, plant.mocap_pos, plant.mocap_quat))

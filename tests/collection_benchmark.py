@@ -58,8 +58,8 @@ def make_cfg(args, task):
             if hasattr(env_cfg, "collection_sim_cfg")
             else native.sim
         )
-        if task.name == "shelf_place" and hasattr(env_cfg, "shelf_startup_scene"):
-            cfg.scene = env_cfg.shelf_startup_scene(cfg.scene)
+        if hasattr(env_cfg, "collection_startup_scene"):
+            cfg.scene = env_cfg.collection_startup_scene(task, cfg.scene)
         cfg.episode_length_s = task.horizon_s
         cfg.events["reset_from_bank"].params["task"] = task
         cfg.terminations["success"].params["predicate"] = task.success
