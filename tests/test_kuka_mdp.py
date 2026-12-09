@@ -525,6 +525,22 @@ def _rollout_inputs(rows, device, dtype):
     return mdp, s, c
 
 
+def test_actor_and_dynamics_on_either_side_of_a_half_turn():
+    """Top-down poses keep a continuous actor axis while physical increments use the shortest turn."""
+    from clab.rl.kuka_mdp import actor_frame, rotation_vector
+
+    angles = torch.tensor([torch.pi - 2e-7, torch.pi + 2e-7])
+    tcp_angles = torch.tensor([0.0, 1.0, 0.0]) * angles[:, None]
+    rotations = rotation_from_vector(tcp_angles)
+    identity = torch.eye(3).expand_as(rotations)
+    pos, arm = torch.zeros(2, 3), torch.zeros(2, 7)
+    frame = actor_frame(pos, identity, pos, identity, arm, arm, arm[:, :1], pos, rotations)
+    torch.testing.assert_close(frame[:, 24:27], tcp_angles, atol=5e-7, rtol=0)
+    increments = rotation_vector(rotations)
+    assert increments[0, 1] > 0 and increments[1, 1] < 0
+    torch.testing.assert_close(rotation_from_vector(increments), rotations, atol=5e-7, rtol=0)
+
+
 def test_fp32_setpoint_retains_live_rotation_roundoff():
     from clab.control.impedance import ImpedanceController
     from clab.rl.kuka_mdp import matrix_to_six, six_to_matrix

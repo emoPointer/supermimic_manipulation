@@ -10,9 +10,9 @@ import torch
 
 from clab.expert import fold_yaw, top_down
 from clab.rl.task_geometry import (
+    _minimum_piece_gap,
     _rest_margins,
     _simple_geometry,
-    pad_gaps,
     part_boxes_on,
     quat_matrix,
     yaw_of,
@@ -28,9 +28,14 @@ def banana_grasp_pose(obj_pos, obj_quat):
 
 
 @cache
-@torch.inference_mode(False)
-def _banana_hull(device, dtype):
-    return torch.tensor(banana.HULL_POINTS, dtype=dtype, device=device)
+@torch.compiler.assume_constant_result
+def _banana_geometry(device, dtype):
+    """Cache the scan landmarks together so repeated AOT calls own distinct output slots."""
+    with torch.inference_mode(False):
+        return (
+            torch.tensor(banana.HULL_POINTS, dtype=dtype, device=device),
+            torch.tensor(banana.FOOTPRINT_CENTRE, dtype=dtype, device=device),
+        )
 
 
 def _banana_surface(radius):
@@ -43,11 +48,16 @@ def _banana_surface(radius):
 def banana_goal(obj_quat, fixture_pos):
     """Centre the rotated footprint and solve for the root height clearing every hull vertex."""
     rot = quat_matrix(obj_quat)
-    points = _banana_hull(obj_quat.device, obj_quat.dtype) @ rot.transpose(-1, -2)
-    centre = rot @ fixture_pos.new_tensor(banana.FOOTPRINT_CENTRE)
+    hull, footprint = _banana_geometry(obj_quat.device, obj_quat.dtype)
+    centre = rot @ footprint
     xy = fixture_pos[:, :2] - centre[:, :2]
-    radius = (points[..., :2] + xy[:, None] - fixture_pos[:, None, :2]).norm(dim=-1)
-    z = fixture_pos[:, 2] + ((_banana_surface(radius) - points[..., 2]).amax(-1) + banana.PLACE_GAP)
+    with torch.no_grad():
+        points = hull @ rot.mT
+        radius = (points[..., :2] + xy[:, None] - fixture_pos[:, None, :2]).norm(dim=-1)
+        lowest = (_banana_surface(radius) - points[..., 2]).argmax(-1)
+    point = (rot @ hull[lowest].unsqueeze(-1)).squeeze(-1)
+    radius = (point[..., :2] + xy - fixture_pos[:, :2]).norm(dim=-1)
+    z = fixture_pos[:, 2] + (_banana_surface(radius) - point[..., 2] + banana.PLACE_GAP)
     return torch.cat((xy, z[:, None]), -1), None
 
 
@@ -65,17 +75,31 @@ def banana_success_geometry(obj_pos, fixture_pos, linear_vel, angular_vel):
     return _simple_geometry(banana_success_margins(obj_pos, fixture_pos, linear_vel, angular_vel))
 
 
+def banana_surface_gap(obj_pos, obj_quat, fixture_pos, fixture_quat):
+    """Minimum hull-sample discrepancy from the finite plate surface, in metres."""
+    rot = quat_matrix(obj_quat)
+    hull, _ = _banana_geometry(obj_quat.device, obj_quat.dtype)
+    fixture_rot = quat_matrix(fixture_quat)
+    delta = obj_pos - fixture_pos
+
+    def surface_distance(points):
+        r = points[..., :2].norm(dim=-1)
+        return torch.maximum((points[..., 2] - _banana_surface(r)).abs(), r - banana.RIM_R)
+
+    with torch.no_grad():
+        points = (delta[:, None] + hull @ rot.mT) @ fixture_rot
+        nearest = surface_distance(points).argmin(-1)
+    point = delta + (rot @ hull[nearest].unsqueeze(-1)).squeeze(-1)
+    return surface_distance((fixture_rot.mT @ point.unsqueeze(-1)).squeeze(-1))
+
+
 def banana_contact_margins(obj_pos, obj_quat, fixture_pos, fixture_quat, pads):
     """Vertex proximity to the finite plate floor/rim profile; collision history is unobserved."""
-    rot = quat_matrix(obj_quat)
-    points = (obj_pos - fixture_pos)[:, None] + _banana_hull(
-        obj_quat.device, obj_quat.dtype
-    ) @ rot.transpose(-1, -2)
-    points = points @ quat_matrix(fixture_quat)
-    r = points[..., :2].norm(dim=-1)
-    gap = torch.maximum((points[..., 2] - _banana_surface(r)).abs(), r - banana.RIM_R).amin(-1)
+    gap = banana_surface_gap(obj_pos, obj_quat, fixture_pos, fixture_quat)
     released = (
-        pad_gaps(pads, obj_pos, obj_quat, part_boxes_on("banana", "banana", obj_pos)).amin(-1)
+        _minimum_piece_gap(
+            pads, (obj_pos, quat_matrix(obj_quat)), part_boxes_on("banana", "banana", obj_pos)
+        )
         - 0.001
     )
     return dict(supported=0.001 - gap, released=released)

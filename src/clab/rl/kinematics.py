@@ -37,9 +37,8 @@ if TYPE_CHECKING:
 class _ArmGeometry:
     offset: torch.Tensor
     mount: torch.Tensor
-    parent_axis: torch.Tensor
+    axis: torch.Tensor
     skew: torch.Tensor
-    skew_squared: torch.Tensor
     tip: torch.Tensor
 
 
@@ -58,11 +57,27 @@ def _arm_model(device: torch.device, dtype: torch.dtype) -> _ArmGeometry:
     return _ArmGeometry(
         tensor([link.position for link in links]),
         mount,
-        (mount @ axis[..., None]).squeeze(-1),
+        axis,
         cross,
-        cross @ cross,
         tensor(np.add(names.FLANGE_IN_LINK_7, names.TCP_IN_FLANGE)),
     )
+
+
+def _mm3(left, right):
+    """Three-column dot products that keep the float32 controller's rounding at large batch sizes."""
+    if left.dtype == torch.float64:
+        return left @ right
+    return (
+        left[..., :, 0, None] * right[..., None, 0, :]
+        + left[..., :, 1, None] * right[..., None, 1, :]
+        + left[..., :, 2, None] * right[..., None, 2, :]
+    )
+
+
+def _mv3(matrix, vector):
+    if matrix.dtype == torch.float64:
+        return matrix @ vector
+    return matrix[..., 0] * vector[0] + matrix[..., 1] * vector[1] + matrix[..., 2] * vector[2]
 
 
 class IiwaKinematics:
@@ -73,18 +88,21 @@ class IiwaKinematics:
         """Return rotation, origin and axis per link with q's leading dimensions."""
         model = _arm_model(q.device, q.dtype)
         eye = torch.eye(3, device=q.device, dtype=q.dtype)
-        local = model.mount @ (
+        # Match the impedance arm's multiplication order. Reassociating the
+        # mounts changes float32 targets precisely when the ramp snaps to them.
+        joint = (
             eye
             + q.sin()[..., None, None] * model.skew
-            + (1 - q.cos())[..., None, None] * model.skew_squared
+            + _mm3((1 - q.cos())[..., None, None] * model.skew, model.skew)
         )
         R = eye.expand(*q.shape[:-1], 3, 3)
         p = q.new_zeros((*q.shape[:-1], 3))
         rotations, origins, axes = [], [], []
         for k in range(7):
-            p = p + R @ model.offset[k]
-            axes.append(R @ model.parent_axis[k])
-            R = R @ local[..., k, :, :]
+            p = p + _mv3(R, model.offset[k])
+            R = _mm3(R, model.mount[k])
+            axes.append(_mv3(R, model.axis[k]))
+            R = _mm3(R, joint[..., k, :, :])
             rotations.append(R)
             origins.append(p)
         return ArmFrames(
@@ -95,7 +113,7 @@ class IiwaKinematics:
     def tcp_from_frames(f: ArmFrames) -> tuple[torch.Tensor, torch.Tensor]:
         R = f.rotation[..., -1, :, :]
         tip = _arm_model(R.device, R.dtype).tip
-        return f.origin[..., -1, :] + R @ tip, R
+        return f.origin[..., -1, :] + _mv3(R, tip), R
 
     @staticmethod
     def flange_from_frames(f: ArmFrames) -> tuple[torch.Tensor, torch.Tensor]:
@@ -191,7 +209,15 @@ def guard_margins(q: torch.Tensor) -> GuardMargins:
 
 def _rotation_from_vector(v: torch.Tensor) -> torch.Tensor:
     """Controller Rodrigues exponential; use its first-order limit at exactly zero."""
-    rotation = rotation_from_vector(v)
+    if v.dtype == torch.float64:
+        rotation = rotation_from_vector(v)
+    else:
+        angle = torch.linalg.vector_norm(v, dim=-1, keepdim=True)
+        cross = skew(v / angle.clamp_min(1e-12))
+        eye = torch.eye(3, device=v.device, dtype=v.dtype)
+        rotation = (
+            eye + angle.sin()[..., None] * cross + _mm3((1 - angle.cos())[..., None] * cross, cross)
+        )
     # The normalized axis is undefined at zero. The exponential has Jacobian skew(dv).
     zero = (v == 0).all(dim=-1)[..., None, None]
     return torch.where(zero, torch.eye(3, device=v.device, dtype=v.dtype) + skew(v), rotation)
@@ -293,7 +319,7 @@ def propagate_setpoint(
             target_p - p, velocity[..., :3], cfg.setpoint_speed, cfg.setpoint_accel, dt
         )
         turn, w = _approach(
-            _rotvec(target_R @ R.mT),
+            _rotvec(_mm3(target_R, R.mT)),
             velocity[..., 3:],
             cfg.setpoint_ang_speed,
             cfg.setpoint_ang_accel,
@@ -301,7 +327,7 @@ def propagate_setpoint(
         )
         next_velocity = torch.cat((v, w), -1)
         acceleration = (next_velocity - velocity) / dt
-        p, R, velocity = p + step, _rotation_from_vector(turn) @ R, next_velocity
+        p, R, velocity = p + step, _mm3(_rotation_from_vector(turn), R), next_velocity
     return SetpointState(p, R, velocity, acceleration)
 
 
@@ -315,7 +341,7 @@ def relative_target(
     """
     p, R = IiwaKinematics.tcp_pose(q)
     delta = action[..., :6].to(q.dtype).clamp(-1, 1)
-    return p + scale[0] * delta[..., :3], _rotation_from_vector(scale[1] * delta[..., 3:]) @ R
+    return p + scale[0] * delta[..., :3], _mm3(_rotation_from_vector(scale[1] * delta[..., 3:]), R)
 
 
 _SPRING = ImpCfg()
@@ -370,14 +396,24 @@ class GripperGeometry:
         Primitive pads already have exact projections in the OBB test. For a
         mesh a positive projected gap certifies separation of the real hull.
         """
-        no_mesh = box_p.new_full(box_p.shape[:-1], -torch.inf)
-        gaps = [no_mesh] * self.geom_position.shape[-2]
+        lower, upper = self.mesh_bounds_on_axes(box_p, box_R)
+        return (torch.maximum(lower, -upper) - box_half.unsqueeze(-2)).amax(-1)
+
+    def mesh_bounds_on_axes(self, origin, frame):
+        """Per-mesh convex support intervals along the three shared axes of one or more boxes.
+
+        Bounds are in the supplied frame, in metres. The four primitive pad slots
+        have unbounded intervals; their box-vs-box projections are already exact.
+        """
+        no_lower = origin.new_full(origin.shape, -torch.inf)
+        lows = [no_lower] * self.geom_position.shape[-2]
+        highs = [-no_lower] * self.geom_position.shape[-2]
         for slots, vertices in self.mesh_hulls:
             geom_p = self.geom_position[..., slots, :]
             geom_R = self.geom_rotation[..., slots, :, :]
-            axes = geom_R.mT @ box_R.unsqueeze(-3)
+            axes = geom_R.mT @ frame.unsqueeze(-3)
             centre = (
-                box_R.mT.unsqueeze(-3) @ (geom_p - box_p.unsqueeze(-2)).unsqueeze(-1)
+                frame.mT.unsqueeze(-3) @ (geom_p - origin.unsqueeze(-2)).unsqueeze(-1)
             ).squeeze(-1)
             # Jacobians need only the two extreme vertices per axis. Retaining
             # every projected hull vertex at every imagined step wastes memory.
@@ -386,10 +422,10 @@ class GripperGeometry:
                 lo, hi = projected.argmin(-2), projected.argmax(-2)
             lower = (vertices[lo] * axes.mT).sum(-1) + centre
             upper = (vertices[hi] * axes.mT).sum(-1) + centre
-            gap = (torch.maximum(lower, -upper) - box_half).amax(-1)
             for i, slot in enumerate(slots):
-                gaps[slot] = gap[..., i]
-        return torch.stack(gaps, -1)
+                lows[slot] = lower[..., i, :]
+                highs[slot] = upper[..., i, :]
+        return torch.stack(lows, -2), torch.stack(highs, -2)
 
 
 def _gripper_rotation_matrices(quaternions):

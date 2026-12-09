@@ -1049,9 +1049,9 @@ the hinge contact tests.
 ### Consolidated verification commands
 
 From `proto/`, the installed KUKA interpreter supplies the authoritative cell
-and assets. Each live test runs at most 64 worlds. The recorded run polled the
-shared GPU lock every 30 seconds while present and checked `nvidia-smi` before
-each GPU process. Timings use the output of the standalone scripts below.
+and assets. Each live test runs at most 64 worlds. The original wrapper
+checked the lock before launch, leaving an interval before CUDA initialized.
+The later production harness reserves the lock throughout each process.
 
 ```bash
 p=../../CLab-kuka/.venv/bin/python
@@ -1166,6 +1166,116 @@ outputs (inputs, integrated state, bounded reward, termination and actor
 history). The run used seed 151 and CUDA disabled. The harness and output
 are `runs/wp4_merge/cpu_aot_parity.py` and `cpu_aot_parity.log`.
 
-The standalone CUDA timing commands above write per-task logs under
-`runs/wp4_merge/` when launched through its `checks.sh timings` harness.
-`gpu.log` records GPU occupancy at launch and the 30-second lock checks.
+The consolidation timing harness completed the kinematics and box measurements.
+Its knob timing overlapped an external performance measurement and is excluded.
+The queue stopped there. The WP4a and WP4b sections contain the original
+per-task compiled timing measurements with their occupancy labels.
+
+## 2026-12-10 JST — Five-task port into the training package
+
+Merge `4bc6c29` joins the five-task prototype (`f165c2d`) to the integrated
+training environment (`f6cfa51`). The five task bindings use the same actor
+frame and relative-action controller replica. The free-object MDPs share
+grasp, carry and release shaping. The articulated MDPs share hinge capture and
+an independently reset imagined success streak. Native sensors determine real
+success, including at a partial autoreset. Both adapter constructor and runner
+interfaces follow the integrated environment. Timeouts bootstrap as before.
+
+CPU checks from the repository root:
+
+```bash
+CUDA_VISIBLE_DEVICES='' uv sync --locked --extra dev
+CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  .venv/bin/python -B -m pytest -m 'not gpu' -q --tb=short
+.venv/bin/ruff check src tests
+```
+
+The packaged CPU suite passed 116 cases, with 10 GPU-marked cases deselected,
+in 28.34 s. Ruff reported `All checks passed!`. The independent actor and
+dynamics half-turn check exercises the raw coordinates on both sides of π.
+A two-world door test produced native termination in one world. The captured
+terminal replay streaks were [2, 2], the live streaks after autoreset were
+[0, 2], and the explicit reset of the remaining world produced [0, 0].
+
+On 200 recorded transitions per new task, the package reproduced the prototype
+exactly for inputs, deltas, integration, reward, done, actor and critic in
+both controller dtypes. All 1,792 action gradients through the FP32 16-step
+return were finite. A CPU full-graph AOT check on four rows per new task
+matched eager execution on every output. The CPU diagnostics are
+`runs/wp4_merge/package_mdp_parity.py` and `package_mdp_aot.py`.
+Production native geometry on 71,040 archived endpoints matched every exact
+native condition. On 64 separate direct MuJoCo reconstructions per new task,
+the largest raw actor-frame discrepancy was 9.537e-7 for each task.
+The sensor config, frame and two measured reward terms for box in bin matched
+the integration parent exactly on 64 endpoints.
+
+The coordinator reported that the optional merged-prototype knob timing
+overlapped another performance run. Exclude that timing from performance
+comparisons. The production acceptance harness polls every 30 seconds for
+the shared lock, reserves it atomically before launching each CUDA process,
+and releases its own reservation after the process exits. CPU-only checks
+and tiny-bank collectors run with CUDA masked.
+
+### Native CLI acceptance
+
+Each release smoke used the default seed 0, 32 CUDA worlds, 23 vector steps,
+three iterations and the task's four saved reset categories plus the native
+layout reset. Banana, shelf and box used WP-C's 16,000-row training banks.
+The knob bank was partial and the door bank unavailable at launch. The two
+local banks each contained two validated states per category; all four native
+expert episodes completed in each CPU collection. These are integration smokes
+on the training banks, distinct from the 256-episode expert audits above.
+
+```bash
+# From the worktree root; CUDA is disabled for these collectors.
+for task in knob_turn door_open; do
+  CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    .venv/bin/clab resets collect --task "$task" --device cpu --per-category 2 \
+    --num-envs 4 --out "runs/wp4_integrated/${task}_tiny.pt"
+done
+
+# The reservation wrapper waits before launching each CLI process.
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 TRITON_DEFAULT_FP_FUSION=0
+for task in banana shelf_place knob_turn door_open box_in_bin; do
+  bank="../supermimic_manipulation/banks/$task/train.pt"
+  case "$task" in knob_turn|door_open) bank="runs/wp4_integrated/${task}_tiny.pt" ;; esac
+  label="$task"
+  if [ "$task" = shelf_place ]; then label=shelf_place-capacity; fi
+  python3 runs/wp4_integrated/reserve.py "$label" .venv/bin/clab train supermimic \
+    --task "$task" --smoke --reset-bank "$bank" --output "runs/wp4_integrated/smoke-$label"
+done
+```
+
+Each completion report recorded 736 real transitions, three model updates, a
+successful checkpoint reload and one further finite model and policy update.
+All five reported zero divergence, physics-overflow and contact-match-overflow
+world-steps. Their logs had zero contact-match warnings on the accepted runs.
+The MDP field slices are saved in each run's `params/mdp.json`. All tasks have
+seven actions and 195 actor observations. Each confusion count below is per real
+transition. “Both” means both the native and surrogate candidate fired.
+
+| Task | State / context / input / delta / critic | Max native actor error | Neither | Surrogate only | Native only | Both |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| box_in_bin | 91 / 160 / 262 / 63 / 446 | 9.537e-7 | 736 | 0 | 0 | 0 |
+| banana | 91 / 217 / 319 / 63 / 503 | 1.431e-6 | 736 | 0 | 0 | 0 |
+| shelf_place | 91 / 265 / 367 / 63 / 551 | 9.537e-7 | 716 | 4 | 0 | 16 |
+| knob_turn | 78 / 157 / 246 / 53 / 430 | 1.431e-6 | 736 | 0 | 0 | 0 |
+| door_open | 78 / 187 / 276 / 53 / 460 | 9.537e-7 | 722 | 0 | 10 | 4 |
+
+The first shelf smoke printed 9,120 contact-match warnings during CUDA graph
+initialization, before collection started. At the default placement, a CPU
+Warp forward found 115 robot/bowl and 97 bowl/shelf matches per world. The
+workspace held 64 matches per sensor. Each warning printed the zero-based slot
+of a discarded match, up through 114. The training and play shelf configs now
+use the task's nominal 256-contact budget for each sensor. Repeating the same CLI
+smoke with the same bank and seed produced zero warnings. The first run remains
+in `runs/wp4_integrated/smoke-shelf_place`; the accepted run uses
+`smoke-shelf_place-capacity`.
+
+In a separate CPU check the saved actors and normalizers for all five tasks
+loaded into clean FP64 play environments. The command was
+`CUDA_VISIBLE_DEVICES='' .venv/bin/python -B runs/wp4_integrated/check_eval.py banana shelf_place knob_turn door_open box_in_bin`.
+Each actor produced 14 finite action components over two worlds. The maximum
+one-step observation errors in that order were 1.192e-7, 2.384e-7, 4.768e-7,
+4.768e-7 and 1.364e-7.

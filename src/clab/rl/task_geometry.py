@@ -113,7 +113,7 @@ def pad_gaps(pads, obj_pos, obj_quat, boxes):
     return pad_gaps_at_pose(pads, (obj_pos, quat_matrix(obj_quat)), boxes)
 
 
-def pad_gaps_at_pose(pads, pose, boxes):
+def pad_gaps_at_pose(pads, pose, boxes, mesh_face_gaps=None):
     """Smallest signed separating-axis gap per probe box against a union of part boxes, metres.
 
     Probe boxes have world centres (N,P,3), rotations (N,P,3,3), half extents (P,3).
@@ -131,6 +131,15 @@ def pad_gaps_at_pose(pads, pose, boxes):
     delta = (inverse @ (centres[:, None] - pad_pos[:, :, None]).unsqueeze(-1)).squeeze(-1)
     relative = inverse @ part_rot[:, None]
     ha, hb = pad_half.unsqueeze(-2), half
+    gap = _obb_pair_gap(delta, relative, ha, hb)
+    if mesh_face_gaps is not None:
+        # Each projection refines its own obstacle before taking the union.
+        gap = torch.maximum(gap, mesh_face_gaps)
+    return gap.amin(-1)
+
+
+def _obb_pair_gap(delta, relative, ha, hb):
+    """Signed SAT distance for paired OBBs with the displacement expressed in the first OBB."""
     a_faces = delta.abs() - ha - (relative.abs() @ hb.unsqueeze(-1)).squeeze(-1)
     b_faces = (
         (relative.transpose(-1, -2) @ delta.unsqueeze(-1)).squeeze(-1).abs()
@@ -139,7 +148,7 @@ def pad_gaps_at_pose(pads, pose, boxes):
     )
     # Nine edge cross products. Parallel edges yield no axis and must not masquerade
     # as a zero gap when boxes overlap.
-    basis = torch.eye(3, dtype=obj_pos.dtype, device=obj_pos.device)[:, None, :]
+    basis = torch.eye(3, dtype=delta.dtype, device=delta.device)[:, None, :]
     cross = torch.linalg.cross(
         basis.expand(*relative.shape[:-2], 3, 3, 3),
         relative.transpose(-1, -2).unsqueeze(-3).expand(*relative.shape[:-2], 3, 3, 3),
@@ -152,7 +161,31 @@ def pad_gaps_at_pose(pads, pose, boxes):
     radii_b = ((axes @ relative).abs() @ hb.unsqueeze(-1)).squeeze(-1)
     edge_gaps = (projection - radii_a - radii_b).masked_fill(length <= 1e-7, -torch.inf)
     gap = torch.maximum(a_faces.amax(-1), b_faces.amax(-1))
-    return torch.maximum(gap, edge_gaps.amax(-1)).amin(-1)
+    return torch.maximum(gap, edge_gaps.amax(-1))
+
+
+def _minimum_piece_gap(probes, pose, boxes):
+    """Select the closest pair in small blocks; differentiate only its signed distance."""
+    p, R, half = probes
+    obj, rot = pose
+    c_local, h, r_local = boxes
+    c = obj[:, None] + c_local @ rot.mT
+    B = rot[:, None] @ r_local
+    # The shelf has 37 bowl colliders. A 16-step tape of every cross-axis
+    # test at 4,096 worlds would dwarf the learned transition network.
+    with torch.no_grad():
+        distances = []
+        for k in range(0, h.shape[0], 8):
+            chunk = slice(k, k + 8)
+            inv = R.mT[:, :, None]
+            t = (inv @ (c[:, None, chunk] - p[:, :, None]).unsqueeze(-1)).squeeze(-1)
+            distances.append(_obb_pair_gap(t, inv @ B[:, None, chunk], half[:, None], h[chunk]))
+        pair = torch.cat(distances, dim=-1).flatten(1).argmin(-1)
+    probe, piece = pair // h.shape[0], pair % h.shape[0]
+    row = torch.arange(obj.shape[0], device=obj.device)
+    inv = R[row, probe].mT
+    t = (inv @ (c[row, piece] - p[row, probe]).unsqueeze(-1)).squeeze(-1)
+    return _obb_pair_gap(t, inv @ B[row, piece], half[probe], h[piece])
 
 
 def _rest_margins(linear_vel, angular_vel):

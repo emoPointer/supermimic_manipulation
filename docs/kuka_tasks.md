@@ -8,12 +8,14 @@ The geometry modules read task thresholds and landmarks from the vendored KUKA t
 
 ## Binding a training task
 
-`clab.rl.tasks.TASK_BINDINGS` maps a native task name to its MDP, context field
-widths, simulator capture class and native measurement class. The
-`box_in_bin` row is used by both `make_train_env_cfg` and `KukaAdapter`.
-The measurement class supplies task sensors, actor frame noise bounds and
-measured reward terms. The capture reads the task's compiled indices and
-the native success counter into replay. The MDP reconstructs the clean
+`make_train_env_cfg` and `KukaAdapter` use the same five rows in
+`clab.rl.tasks.TASK_BINDINGS`. Each row supplies an MDP, context fields,
+simulator capture and native measurements for box in bin, banana, shelf
+placement, knob turning or door opening. The measurement class supplies task
+sensors, actor noise bounds and measured reward terms. Free-object replay
+stores the native success streak. Hinge replay counts consecutive steps meeting
+the imagined hinge and clearance conditions. The native streak determines
+real termination for all five tasks. The MDP reconstructs the clean
 actor frame from the captured state and advances the five-frame history in
 imagination. Its success hold produces an absorbing terminal. The episode
 time limit truncates real collection and retains the value bootstrap.
