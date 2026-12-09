@@ -149,6 +149,7 @@ def train(
             "parameters_normalizers_state_reward": "float32",
             "mlp_autocast": algorithm.amp,
             "controller_ik": "float32",
+            "triton_default_fp_fusion": False if run.compile_world_model or run.compile_policy_update else None,
             "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32,
             "cudnn_allow_tf32": torch.backends.cudnn.allow_tf32,
         },

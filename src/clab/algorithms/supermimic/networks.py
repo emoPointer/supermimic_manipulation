@@ -60,6 +60,7 @@ class RunningNorm(nn.Module):
     @torch.no_grad()
     def update_masked(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         """Merge a collection block (time, worlds, features) and return its device-side finite flag."""
+        x = x.float()
         # As in sequential updates, include the whole vector step crossing max_count.
         per_step = valid.sum(-1)
         prior_count = per_step.cumsum(0) - per_step

@@ -69,6 +69,15 @@ def test_masked_block_moments_match_sequential_updates_and_cutoff():
     assert empty.count == 0 and not empty.mean.any() and (empty.var == 1).all()
 
 
+def test_masked_moments_cast_hinge_increments_before_reduction():
+    x = torch.tensor([1e8, 1e8 + 1], dtype=torch.float64).reshape(1, 2, 1)
+    block, rows = RunningNorm(1), RunningNorm(1)
+    rows.update(x)
+    assert block.update_masked(x, torch.ones(1, 2, dtype=torch.bool))
+    torch.testing.assert_close(block.mean, rows.mean, atol=0, rtol=0)
+    torch.testing.assert_close(block.var, rows.var, atol=0, rtol=0)
+
+
 def test_norm_restores_legacy_float_count_and_keeps_exact_large_sample_cutoff():
     start, worlds = 199_994_160, 973
     legacy = RunningNorm(1).state_dict()

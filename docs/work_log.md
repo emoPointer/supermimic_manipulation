@@ -244,6 +244,1043 @@ WP-C's box source inputs at integration (SHA-256 prefixes) were `collect.py`
 box file SHA-256 prefixes were `52fba1cc9cc8a491` and `c770646f99d2df0e`.
 Collection for the remaining easy tasks continues independently.
 
+## 2026-12-10 01:38 JST — WP-A differentiable kinematics
+
+Added the rollout geometry and fresh-command setpoint update in
+`proto/kinematics.py`, with plant, controller, gradient and timing checks in
+`proto/test_kinematics.py`. The reference was CLab-kuka `d3ebeeb` and the reward
+selection follows the port design at `37ef477`.
+
+The arm uses the seven controller link transforms. The gripper uses the compiled
+body tree, all eight hinges and their pivots. Its 12 collision geoms include
+four pad boxes. Opening is the shortest distance between the two finite inner
+faces, including unequal finger tilt. The actor driver angle is the measured
+split-tendon coordinate in radians. The guard exposes the native bands and all
+15 native labels. Its `workspace` view selects the 13 training margins. The
+spring function returns each joint's load divided by its torque limit.
+
+### Reproduction
+
+Run in the prototype worktree, using the upstream environment and the upstream
+cell assets. The tests use layout seed 17 and action seed 219 for the
+64-world trajectory. Each policy interval contains 10 host cycles and 50
+physics substeps. For the timing, the geometry receives the supplied plant
+angles and the setpoint receives the relative action, as in imagination.
+
+```bash
+cd proto
+export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+../../CLab-kuka/.venv/bin/python -m pytest --rootdir=. -s -q test_kinematics.py
+nvidia-smi --query-gpu=name,memory.free,utilization.gpu --format=csv
+../../CLab-kuka/.venv/bin/python test_kinematics.py
+../../CLab-kuka/.venv/bin/ruff check .
+```
+
+### Observations
+
+The suite passed all 12 tests in 125.85 s. Float64 action gradcheck passed for
+both arrival and in-transit tracking over ten cycles. All 42 tested float32
+action-gradient components were finite, including zero error and clipped
+commands. The five rotation-log samples and four clamp targets matched the
+upstream branch outputs to zero measured error. Ruff passed on both files.
+
+| Check | Maximum observed error |
+| --- | --- |
+| Float64 TCP vs controller, 16 random poses | 0 m and 0 in rotation matrix entries |
+| Float32 arm vs MuJoCo, links 1–7 | 1.843e-7 m and 3.218e-7 rad |
+| Float32 flange vs MuJoCo | 1.549e-7 m and 2.844e-7 rad |
+| Float32 gripper vs MuJoCo, 14 body frames | 3.579e-7 m and 2.728e-7 rad |
+| Float32 finger collision geometry, 12 geoms | 3.579e-7 m and 2.769e-7 rad, with all half sizes equal at float32 precision |
+| Pad opening and driver angle | 9.887e-8 m against constrained least squares on the MuJoCo faces, 0 rad against the tendon |
+| Float32 guard vs native, 64 random poses, 34 inside all margins | 1.797e-7 m for finite margins, 6.706e-10 m for bands. Both report an unbounded upper x margin |
+| Guard directional derivatives vs central differences | 2.054e-9 m/rad |
+| Float64 relative targets and setpoint position, rotation, velocity, acceleration | 0 in every component after each of 200 policy steps in 64 worlds |
+| Float64 spring command and normalized load vs running controller | 0 rad and 0 dimensionless |
+| One gripper target update vs 50 substeps | 1.110e-15 rad in float64, 6.855e-7 rad against the live float32 buffer |
+| Sigmoid command derivative vs analytic derivative | 1.388e-17 |
+
+The GPU trajectory exercised 384 clamped world-steps. At the last host cycle,
+127 and 367 world-steps reached the linear and angular speed limits. The
+corresponding acceleration-limit counts were 12,667 and 12,425. A preliminary
+unconstrained random walk tripped the native guard. The acceptance input uses
+a sustained noisy stroke followed by a recentered random walk with native stops
+enabled. The controller's arrival branch can snap velocity to the remaining
+displacement divided by the host timestep.
+
+At 16,384 float32 rows the eager forward and backward took a median **110.46 ms**
+over 10 CUDA-event measurements after three warmups, with a range of
+83.14–145.99 ms and 476.0 MiB peak PyTorch allocation. The shared RTX 4090
+reported 100% utilization and 16,228 MiB free immediately before this run.
+
+## 2026-12-10 JST — WP2 KUKA MDP and box-in-bin capture
+
+Added the prototype MDP, live capture and box-in-bin reward in `proto/kuka_mdp.py`,
+`proto/capture.py` and `proto/box_in_bin_mdp.py`, with acceptance tests in
+`proto/test_kuka_mdp.py`. Merged WP-D `06a4da6` and used its expert grasp,
+goal, bin geometry and separating-axis calculations. The upstream controller and
+task are CLab-kuka `d3ebeeb`. The algorithm and native success predicate are unchanged.
+
+The single actor term emits 39 columns. Replay histories contain five complete
+frames, oldest first (195 columns). The critic receives state, context and history
+in that order (446 columns). The network sees 262 input features and predicts
+63 metric increments. No derived features were added.
+
+### Packed layout
+
+All ranges below are zero-based and half-open. The first 82 input columns
+share the state layout. Rotation fields store column 1 followed by column 2
+of the local-to-base rotation matrix. Object rotation increments use base axes.
+
+| Field | State (91) | Input (262) | Delta (63) |
+| --- | --- | --- | --- |
+| arm_q | 0–7 | 0–7 | 0–7 |
+| arm_dq | 7–14 | 7–14 | 7–14 |
+| gripper_q | 14–22 | 14–22 | 14–22 |
+| gripper_dq | 22–30 | 22–30 | 22–30 |
+| object_position | 30–33 | 30–33 | 30–33 |
+| object_rotation | 33–39 | 33–39 | 33–36 |
+| object_velocity (linear, angular) | 39–45 | 39–45 | 36–42 |
+| q_des | 45–52 | 45–52 | 42–49 |
+| qdot_des | 52–59 | 52–59 | 49–56 |
+| command_velocity | 59–66 | 59–66 | 56–63 |
+| setpoint_position | 66–69 | 66–69 | — |
+| setpoint_rotation | 69–75 | 69–75 | — |
+| setpoint_velocity | 75–81 | 75–81 | — |
+| gripper_target | 81–82 | 81–82 | — |
+| previous_action | 82–89 | — | — |
+| clock (policy steps) | 89–90 | — | — |
+| success_count (consecutive candidates) | 90–91 | — | — |
+| setpoint_translation | — | 82–85 | — |
+| setpoint_turn (base rotation vector) | — | 85–88 | — |
+| new_setpoint_velocity | — | 88–94 | — |
+| new_gripper_target | — | 94–95 | — |
+| relative_delta (metres, radians) | — | 95–101 | — |
+| commands_open (0 or 1) | — | 101–102 | — |
+| episode context | — | 102–262 | — |
+
+| Episode field | Context (160) | Input (262) |
+| --- | --- | --- |
+| fixture_position | 0–3 | 102–105 |
+| fixture_rotation | 3–9 | 105–111 |
+| body_mass | 9–17 | 111–119 |
+| body_inertia | 17–41 | 119–143 |
+| body_ipos | 41–65 | 143–167 |
+| geom_friction | 65–122 | 167–224 |
+| arm_damping | 122–129 | 224–231 |
+| arm_armature | 129–136 | 231–238 |
+| arm_frictionloss | 136–143 | 238–245 |
+| gripper_damping | 143–151 | 245–253 |
+| gripper_gain | 151–152 | 253–254 |
+| payload (added kg) | 152–153 | 254–255 |
+| cabinet_D | 153–160 | 255–262 |
+
+Body order is the box then iiwa links 1–7. Friction contains three coefficients
+for each of 12 moving finger collisions, the box, the five bin colliders and the
+table top. `GripperKinematics.joint_names` orders the right side first, then the left. Each side uses driver, coupler, spring link and follower.
+The driver angle comes from the measured split tendon. The error floor is
+0.001 for the box position and rotation tangent, and 0.01 for every other delta.
+
+### Implementation and numerical findings
+
+- The runtime captures signed added payload, all eight hinge dampings, and the
+  per-world cabinet damping. Free-joint angular velocity is rotated from the
+  body frame to base axes. The training metric captures the integrated endpoint
+  before autoreset. The bare expert environment tracks the native post-sense
+  predicate with a recorder.
+- One shared actor-frame function accepts FK or measured TCP site poses.
+  With TF32 enabled for the MLP, relative rotation matmuls originally flipped
+  an axis-angle sign near π (maximum raw error 6.283185). Three-component
+  FP32 dot products preserve the actor coordinates under both matmul settings.
+- The first FP32 ten-cycle setpoint ramp exceeded the 1e-5 tolerance with a
+  maximum velocity error of 1.69957e-5. At arrival, the controller divides a small pose
+  residual by its 5 ms host interval. Running the analytic ramp in the native
+  float64 precision and casting its outputs to the replay dtype reduced the
+  maximum on the same 12,800 real transitions to 2.80328e-6.
+- The gripper proxy checks a 45 ± 2 mm pinch band, with box material between the
+  jaws. Once placed, transport credit remains independent of the hand and opening
+  receives its own reward. Early opening uses the pre-step grasp. The agent's
+  existing action-bound hook charges 0.05 per second. The +10 event occurs on
+  the tenth consecutive successful step. Its actor derivative is scaled by 0.02.
+- Box-in-bin release requires more than 1 mm separating-axis clearance from all
+  four finite pads and all eight moving finger meshes. Mesh enclosures include
+  the mesh-local centre offset (up to 5.718 mm). Enclosures alone delayed release
+  by four steps on each of four diagnostic seeds (0, 64, 128, 192). The actual
+  follower mesh was already 5.99–6.36 mm clear at the first native candidate.
+  The final test also projects MuJoCo's convex hull vertices on each box face
+  normal. This certifies separation when the empty corner of a mesh enclosure
+  intersects the box. Backpropagation uses the two extreme vertices per axis.
+  The resulting clearance is a conservative lower bound on Euclidean distance.
+  Of 1,024 near-hand probes, full-mesh contact and the surrogate agreed on 1,020.
+  Four native-clear placements failed the surrogate, and zero native contacts
+  were classified as clear. Support uses at most 1 mm separation
+  from the bin floor or any wall. In the outer-link regression the minimum native
+  pad gap was +9.623 mm and a finger link penetrated by 0.789 mm. The surrogate
+  rejected this endpoint and a separate box hovering 6 mm above the bin floor.
+- Full-graph compilation initially traced the asset file reads inside the eager
+  kinematics caches. Marking the immutable geometry as compile-time constant,
+  and selecting guard margins with a tensor function, kept the native calculations
+  inside the compiled transition.
+
+### Reproduction
+
+Run from this worktree using the sibling upstream environment and its CUDA assets.
+
+```bash
+cd proto
+export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1
+KUKA_PYTHON=../../CLab-kuka/.venv/bin/python
+"$KUKA_PYTHON" -m pytest --rootdir=. -s -q test_kuka_mdp.py test_kinematics.py test_task_geometry.py
+nvidia-smi --query-gpu=name,memory.free,utilization.gpu --format=csv
+TORCHINDUCTOR_COMPILE_THREADS=1 "$KUKA_PYTHON" -u test_kuka_mdp.py
+../../CLab-kuka/.venv/bin/ruff check ../src .
+```
+
+The live reconstruction check runs 200 policy steps on 64 worlds (layout seeds
+17–80), with half following the expert converted to relative commands and half taking a recentered
+random walk (action seed 219). The independent readings use the TCP site, scene
+entity poses and measured tendon. There is no axis-angle wrapping in the error
+metric. Expert agreement uses per-episode layout seeds 0–255 and the stock
+expert converted to relative actions. Each world contributes through its tenth
+consecutive native hit or the 400-step limit. The confusion matrix compares
+one-step predicates, before the success hold. Both trajectory checks use nominal
+plant parameters and the standard expert with its default phase timing. Per-world
+dynamics randomization is exercised separately.
+
+The timing uses 4,096 imagined rows, a supplied metric delta, and the real
+input, integration, shaped reward, action-bound cost and history functions.
+CUDA events time a forward pass. Three warmups per implementation precede
+ten paired samples each, alternating eager/compiled order on the shared GPU.
+Compilation and the MLP are excluded.
+
+### Acceptance measurements
+
+The combined MDP, kinematics and geometry suite passed 26 tests in 688.95 s.
+After parameterizing the 16-step gradient test for both CPU and CUDA,
+`"$KUKA_PYTHON" -m pytest --rootdir=. -s -q test_kuka_mdp.py::test_imagined_gradients`
+passed both cases in 9.56 s. Ruff reported `All checks passed!`.
+
+| Check | Observed maximum or count |
+| --- | --- |
+| Actor frame, 64 worlds × 200 steps | 9.53674e-7 raw coordinate error, with TF32 both enabled and disabled |
+| Integrated predicted fields | 2.38419e-7 (box rotation entries) |
+| Integrated setpoint position / rotation entries / velocity | 5.96046e-8 m / 5.96046e-8 / 2.53413e-6 (m/s or rad/s) |
+| Tendon target / previous action / clock / success counter | 6.85453e-7 rad / 0 / 0 / 0 |
+| World-model commands and five-frame history | Passed against measured endpoint commands and shifted direct frames |
+| Domain-randomized capture | All 11 physical context fields checked in two worlds, with two pre-autoreset terminal snapshots retained |
+| Random frozen MLP, 16 steps, four rows | 448/448 finite action derivatives on CPU and 448/448 on CUDA |
+| Smallest absolute derivative at raw gripper zero, CPU / CUDA | 5.56056e-4 / 3.23011e-4 |
+| Smallest absolute derivative on saturated pose axes, CPU / CUDA | 4.64431e-3 / 4.64431e-3 |
+| Forward timing, 4,096 rows on a contended RTX 4090 | Eager median 121.317 ms (87.780–192.583). Compiled median 25.157 ms (13.445–34.389) |
+| Eager/compiled maximum differences in input, state, reward, done, observation | 0, 5.96046e-8, 3.81470e-6, 0, 1.19209e-6 |
+
+The timing run started with 10,546 MiB free and GPU utilization at 100%.
+Other compute processes shared the card. The two medians give a 4.82× speedup
+under that contention.
+The unchanged SuperMimic agent also completed one eight-step world-model update
+and one 16-step actor/critic update using 20 × 8 rows from the captured trace.
+This CPU interface check used small MLPs (WM 64/64, actor and critic 32/32),
+batch size four and seed 447. Replay reward placeholders were zero in this
+interface check. The actor used the computed imagined reward. The update returned
+WM loss 21.017889, policy loss 0.077088, critic loss 0.116119 and policy gradient norm 0.039104.
+These numbers test the interface and backward pass. Policy training and evaluation
+belong to the integrated work packages.
+
+All 256 expert episodes reached the native ten-step hold. The four 64-world batches
+ran for at most 281, 282, 289 and 294 steps respectively. The upstream graph
+reported 1,146 vector steps, one capture and zero eager retries.
+
+| Layout seeds | Both false | Surrogate only | Native only | Both true |
+| --- | ---: | ---: | ---: | ---: |
+| 0–63 | 15,142 | 82 | 0 | 640 |
+| 64–127 | 15,259 | 84 | 0 | 640 |
+| 128–191 | 15,267 | 82 | 0 | 641 |
+| 192–255 | 15,313 | 77 | 0 | 640 |
+| **Total (63,867 active steps)** | **60,981** | **325** | **0** | **2,561** |
+
+### Which native conditions failed
+
+The first run retained aggregate counts. Individual native checks for its
+325 surrogate-only steps cannot be recovered from that log. We repeated the
+same 256 seeds and recorded both speeds and all seven native conditions at each
+disagreement. The repeated trajectories yielded 335 surrogate-only steps in
+248 episodes. All 256 episodes still reached native success.
+
+```bash
+cd proto
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONUNBUFFERED=1 \
+  ../../CLab-kuka/.venv/bin/python -m pytest --rootdir=. --basetemp=../runs/wp2_native_audit \
+  -s -q test_kuka_mdp.py::test_expert_candidate_agreement
+```
+
+| 256-episode run | Active steps | Both false | Surrogate only | Native only | Both true |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First acceptance run | 63,867 | 60,981 | 325 | 0 | 2,561 |
+| Per-condition audit | 63,869 | 60,973 | 335 | 0 | 2,561 |
+
+| Native condition | Failures among the 335 (overlap included) |
+| --- | ---: |
+| Linear speed ≤ 0.01 m/s | 333 |
+| Angular speed ≤ 0.1 rad/s | 173 |
+| Box supported by bin | 0 |
+| Robot clear of box | 0 |
+| Box within height band | 0 |
+| Inside bin footprint on x / y | 0 / 0 |
+
+The exclusive counts were 162 for linear speed alone, 2 for angular speed
+alone and 171 for both. The surrogate's looser caps (0.03 m/s and 0.5 rad/s)
+explain all 335 audited disagreements. The seven-condition conjunction agreed
+with the recorded native predicate on all 73,344 simulated endpoints, including
+inactive worlds. The audit passed in 244.29 s. The per-step measurements are in
+`runs/wp2_native_audit/test_expert_candidate_agreemen0/surrogate_only.csv`.
+
+The expert comparison scores one-step candidates. At replay start the counter
+comes from native success. An imagined step uses the surrogate candidate, so
+the two counters can differ on these endpoints.
+
+## 2026-12-10 JST — WP4a banana, shelf place and controller precision
+
+The free-object adapter identifies the native task from its live object and
+fixture or takes an explicit task name. It works with native and bank-named
+resets. It obtains the loose body, fixture and ordered collider names from
+each task's parts manifest. A CPU check compiled the
+native entities and compared every selected object and fixture collider name,
+including order. Counts were 6 for box/bin, 25 for banana/plate and 41 for
+bowl/shelf. Per-world friction still begins with the 12 gripper colliders and
+ends with the table top. Each collider contributes its three MuJoCo coefficients.
+
+### Field layouts
+
+The 91 state and 63 delta columns, 7 actions, 39-column actor frame, five-frame
+history and first 102 input columns follow the WP2 table above. Context starts
+at input column 102. The training controller dtype is now an MDP setting.
+
+| Field | Banana context | Banana input | Shelf context | Shelf input |
+| --- | --- | --- | --- | --- |
+| fixture_position | 0–3 | 102–105 | 0–3 | 102–105 |
+| fixture_rotation | 3–9 | 105–111 | 3–9 | 105–111 |
+| body_mass | 9–17 | 111–119 | 9–17 | 111–119 |
+| body_inertia | 17–41 | 119–143 | 17–41 | 119–143 |
+| body_ipos | 41–65 | 143–167 | 41–65 | 143–167 |
+| geom_friction | 65–179 | 167–281 | 65–227 | 167–329 |
+| arm_damping | 179–186 | 281–288 | 227–234 | 329–336 |
+| arm_armature | 186–193 | 288–295 | 234–241 | 336–343 |
+| arm_frictionloss | 193–200 | 295–302 | 241–248 | 343–350 |
+| gripper_damping | 200–208 | 302–310 | 248–256 | 350–358 |
+| gripper_gain | 208–209 | 310–311 | 256–257 | 358–359 |
+| payload | 209–210 | 311–312 | 257–258 | 359–360 |
+| cabinet_D | 210–217 | 312–319 | 258–265 | 360–367 |
+
+| Task | Context | Model input | Critic |
+| --- | ---: | ---: | ---: |
+| banana | 217 | 319 | 503 |
+| shelf_place | 265 | 367 | 551 |
+
+### Task rewards and geometry
+
+Banana reaches for the expert's middle-section pinch. Its 39–51 mm opening
+band includes the measured 44.49–45.38 mm expert grasps. A held fruit earns
+transport toward the orientation-dependent expert goal, centred on the plate
+using its rotated footprint. Opening is rewarded near the plate when the
+footprint is centred and a hull sample is within 8 mm of the finite landing
+surface (5 mm expert gap plus 3 mm servo tolerance). Reaching stops there.
+Support for success still requires a sample within 1 mm of the plate.
+
+Shelf place reaches for the rim segment selected by the expert. The 4–14 mm
+opening band covers the observed 6.25–10.87 mm rim grasps and the pads must
+straddle bowl material. Away from the board the transport score includes the
+expert's 270 mm TCP carry height. Over the board it follows the foot-compensated
+landing goal. The held bowl can tilt during opening. Final success uses the
+native 10° upright limit, board footprint, ±3 mm bottom-centre height band and
+the support and release margins. Both tasks retain the 0.03 m/s and 0.5 rad/s
+imagined speed caps and the shared ten-step bonus. Their WP-D release tests
+require all four pads to clear every object collider enclosure by more than
+1 mm. The box task retains its separate 12-collider release test.
+
+The opening bonus has zero forward progress while the object is held. Its
+straight-through derivative spans the measured grasp band so the imagined actor
+can begin to open at the landing region. In the held-grasp tests the full reward
+derivative along increasing opening was +14.285712 reward/m at 45.044 mm for
+banana and +16.666668 reward/m at 6.564 mm for shelf. The derivative of this
+term is zero outside the landing region and after full opening credit.
+
+The closest bowl contact and banana hull point are selected without retaining
+all other candidates in the backward pass. Replaying WP-D's stored expert
+trajectories gave the original native-limit candidate counts: 11,757 joint
+positives and 21 native-only on 20,480 banana endpoints, and 3,817 joint
+positives and 25 native-only on 12,800 shelf endpoints. All exact state-based
+conditions matched. These are WP-D geometry checks on its original trajectories.
+
+### Actor rotations
+
+One shelf endpoint had a direct and reconstructed object-in-TCP rotation
+only 2.26e-7 rad apart. Principal axis-angle chose opposite axes at the half
+turn, giving a 5.90877 rad raw coordinate difference. The actor now chooses
+the quaternion whose largest-magnitude component is positive before computing
+axis-angle. This represents the exact orientation and moves the sign boundary
+away from the frequent top-down half turns. Actor angles can reach 3π/2. The
+world model still uses the principal rotation vector for physical increments.
+Real observations and imagination use the same actor function. Previously
+generated actor frames must be regenerated for this convention. The
+actor-loading contract records the sign convention in `coordinates`.
+
+### Setpoint precision
+
+The adapter takes the live controller's setpoint dtype. The standalone MDP
+defaults to the upstream evaluation dtype (FP64). Training uses the copied WP-B
+FP32 controller. The source SHA-256 of `proto/impedance.py` is
+`3751226511a4f41d399f570a236218946814bd0f415761a8e45aa6bbca830211`.
+The action and its graph helper are also copied from the tested WP-B prototype.
+
+The measured FP32 accumulator reached a maximum elementwise
+`abs(R.transpose(-1,-2) @ R - I)` of 2.82526e-5. Orthogonalizing its stored
+columns changes the real controller memory. The FP32 replica keeps both
+measured columns and reconstructs the third by cross product. The 3×3
+controller products retain native operation order across replay batch sizes and
+the MLP's TF32 settings. No additional replay columns are required.
+
+A 12,800-row FP32 diagnostic compared the same captured inputs and actions
+against the real FP32 endpoints. Eager max velocity error was 5.36325e-6.
+Default Triton floating-point contraction raised the compiled error to
+2.17376e-5 with 127 rows above 1e-5. With `TRITON_DEFAULT_FP_FUSION=0`,
+full-graph compilation gave 5.36977e-6 and zero rows above tolerance. Set
+this variable before compiling training transitions and use a fresh
+`TORCHINDUCTOR_CACHE_DIR` when changing it to avoid reusing earlier kernels.
+
+The fresh end-to-end runs used 32 scripted-relative and 32 random-walk
+worlds, layout seeds 17–80 and action seed 219. Each precision ran for 200
+policy steps. In both runs the previous action, clock and streak were exact.
+The eager command maxima were identical for the MLP TF32 switch off and on.
+The largest raw actor coordinate error was 2.86103e-6 in both cases.
+
+| Source and replica | Max position | Max rotation-column entry | Max velocity | Max tendon |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 training, eager | 0 | 1.46218e-7 | 8.94722e-6 | 6.85454e-7 |
+| FP32 training, fullgraph with fusion disabled | 5.96047e-8 | 1.46218e-7 | 8.94722e-6 | 6.85454e-7 |
+| FP64 evaluation, eager | 5.96047e-8 | 5.96047e-8 | 2.76929e-6 | 6.85454e-7 |
+
+### Reproduction
+
+Run from `proto/` with the sibling KUKA package and assets. The reference
+tests use that installed package throughout. Use fresh run and compiler cache
+directories when repeating the recorded runs.
+
+```bash
+export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1
+P=../../CLab-kuka/.venv/bin/python
+"$P" -m pytest --rootdir=. -s -q test_setpoint_precision.py
+"$P" -m pytest --rootdir=. -s -q test_kuka_mdp.py::test_actor_axis_angle_across_half_turn test_free_object_rewards.py test_task_geometry.py
+"$P" -m pytest --rootdir=. -s -q --basetemp=../runs/wp4_experts test_free_object_mdp.py
+"$P" -m pytest --rootdir=. -s -q test_kuka_mdp.py::test_randomized_context_and_terminal_snapshot test_kuka_mdp.py::test_positive_candidate_survives_autoreset
+export TRITON_DEFAULT_FP_FUSION=0 TORCHINDUCTOR_COMPILE_THREADS=1
+export TORCHINDUCTOR_CACHE_DIR="$(mktemp -d)"
+"$P" test_free_object_mdp.py bench shelf_place
+"$P" test_free_object_mdp.py bench banana
+../../CLab-kuka/.venv/bin/ruff check ../src .
+```
+
+The precision nodes were run separately. Training passed in 81.64 s and
+evaluation passed in 58.38 s. The final CPU gradient, half-turn and geometry
+suite passed 19 tests in 8.31 s. The CPU kinematics and task geometry regressions
+passed 16 cases.
+
+The production task factory loaded the read-only actor contract without
+installing a recorder. Four live factory, randomized-physics and terminal
+snapshot tests passed in 18.08 s. In the positive-candidate test, an autoreset
+cleared both worlds' live counters. The saved terminal candidate was
+`[True, False]` and the saved streak was `[1, 0]`.
+In this prototype the tests call the KUKA capture installer explicitly. When
+moving the adapter into the training package, point the retained task factory's
+`configure_supermimic` at that installer.
+
+### Task acceptance
+
+Each mixed trace contains 12,800 real transitions (64 worlds × 200 steps).
+The object, fixture, TCP site and measured tendon supply the independent actor
+reference. The actor and integration maxima below are identical with TF32 on
+and off. The setpoint columns describe the upstream FP64 evaluation controller,
+with states stored in FP32. The dedicated training-dtype trace is reported above.
+
+| Maximum error on the mixed trace | Banana | Shelf place |
+| --- | ---: | ---: |
+| Raw actor frame | 3.33786e-6 | 1.43051e-6 |
+| Predicted fields after measured delta integration | 2.98023e-7 | 2.98023e-7 |
+| Setpoint position / rotation entries | 5.96046e-8 / 5.96046e-8 | 5.96046e-8 / 5.96046e-8 |
+| Setpoint velocity | 2.29944e-6 | 4.24916e-6 |
+| Tendon target | 6.85453e-7 | 6.85453e-7 |
+| Previous action / clock / success count | 0 / 0 / 0 | 0 / 0 / 0 |
+
+The expert audit used nominal dynamics, relative actions converted from the
+standard expert, layout seeds 0–255, and four batches of 64. It saves the full
+per-world states, native condition flags and speeds. Only active world-steps
+through the tenth consecutive native hit or episode horizon contribute. Shelf
+used the native graph step. Banana used the native eager step to preserve the
+plate sensor's 50-substep contact history.
+
+Shelf place yielded 63,382 joint negatives, 3 surrogate-only, 190 native-only
+and 2,370 joint positives over 65,945 active steps. All 256 experts completed
+the native hold. The three surrogate-only angular speeds were 0.10128, 0.10400
+and 0.10186 rad/s (native cap 0.1). All passed native x, y, height, tilt, linear
+speed, support and release. In all 190 native-only steps the sole failing
+imagined condition was pad clearance. In 130 cases the estimated clearance was
+positive and below 1 mm. In the other 60 the pad and a bowl enclosure overlapped
+or touched. The estimated signed gap ranged from −1.694 to +0.938 mm across
+182 episodes, with median +0.160 mm.
+
+Banana yielded 61,704 joint negatives, 384 surrogate-only, 182 native-only
+and 2,631 joint positives over 64,901 active steps. All 256 experts completed
+the native hold. Every surrogate-only step failed only the native angular-speed
+limit (measured 0.10014–0.49566 rad/s). Every native-only step failed only the
+imagined release clearance. The estimated gap was positive but below 1 mm in 56
+cases and nonpositive in 126. The median was −0.732 mm (range −7.206 to +0.997 mm).
+There were zero disagreements attributable to the native plate-contact history,
+height, footprint, robot touch or linear speed on these rollouts.
+
+Both audits reconstructed their combined candidates from the individual
+conditions with zero mismatches. A final CPU replay of the four banana
+cohorts matched every GPU disagreement by layout seed, step, direction and
+failed condition (566/566).
+
+Both task MDPs also completed one unchanged eight-step world-model update
+and one 16-step actor/critic update on 20 × 8 rows of their respective
+mixed traces. This CPU interface test used the same small MLPs, seed and
+zero replay reward placeholders as WP2. World-model loss and policy gradient
+norm were 24.206326 / 0.024394 for banana and 27.342901 / 0.037927 for shelf.
+
+The gradient test differentiated a 16-step return through a randomly
+initialized world model on four worlds, with seven action dimensions per
+step. The table reports the CUDA derivatives on the final implementation.
+
+| Task | Finite derivatives | Max absolute derivative | Min absolute gripper derivative at zero | Min absolute saturated pose derivative |
+| --- | ---: | ---: | ---: | ---: |
+| banana | 448/448 | 0.29774204 | 1.1177215e-4 | 0.0046443148 |
+| shelf_place | 448/448 | 1.5386305 | 3.096927e-5 | 0.0046443148 |
+
+### Compiled transition timing
+
+Each measurement includes inputs, integration, reward with the action bound,
+termination and history advancement for 4,096 rows. The MLP is excluded.
+Both runs used an FP32 replica, `torch.compile(fullgraph=True)`, fusion disabled,
+three warmups per mode and ten alternating CUDA-event samples per mode.
+Both timings were contended. The RTX 4090 reported 100% utilization immediately
+before launch with three other compute processes for banana and five for shelf.
+The exclusive GPU lock was absent before both launches.
+
+| Task | Eager median [range], ms | Compiled median [range], ms | Peak PyTorch allocation |
+| --- | --- | --- | ---: |
+| banana | 120.612 [56.935, 163.932] | 21.319 [16.795, 30.503] | 199.8 MiB |
+| shelf_place | 120.367 [66.079, 137.389] | 37.543 [31.271, 51.796] | 192.9 MiB |
+
+For both tasks, eager and compiled maxima by output were 2.981e-8 for model
+inputs, 5.961e-8 for the next state, 3.815e-6 for reward, zero for termination
+and 1.193e-6 for the observation. The initial banana compile failed because
+AOT assigned duplicate constant sources to repeated accesses of the hull
+tensor. Caching the hull and its footprint centre as a tuple resolved the
+full-graph compile. Fresh compilation and benchmarking took 108.92 s for
+banana and 115.00 s for shelf.
+
+## 2026-12-10 JST — WP4b articulated MDP prototypes
+
+Implemented the two passive-hinge MDPs against the installed CLab-kuka package.
+The starting revision was `a830abe` on `kuka-wpF`. The actor uses the knob body
+or vertical door pull relative to its goal key frame, measured TCP and previous
+action. The knob goal points the stripe at the robot base. The door goal is 45°,
+and its native opening condition starts at 40°.
+
+### Fields and units
+
+Each range is zero-based and half-open. State and model increments use radians,
+radians/s and SI controller units. Stored rotations are the first two matrix
+columns, local to base. The model input starts with state columns 0–69. Its
+metric output covers state columns 0–53 in the same order.
+
+| State or model input field | State | Input | Predicted increment |
+| --- | --- | --- | --- |
+| Arm q, dq | 0–7, 7–14 | same | same |
+| Gripper q, dq | 14–22, 22–30 | same | same |
+| Hinge q, dq | 30–31, 31–32 | same | same |
+| q_des, qdot_des, command_velocity | 32–39, 39–46, 46–53 | same | same |
+| Setpoint position, rotation, velocity | 53–56, 56–62, 62–68 | same | analytic |
+| Gripper tendon target | 68–69 | same | analytic |
+| Previous raw action, clock, imagined success streak | 69–76, 76–77, 77–78 | — | analytic |
+| Setpoint translation, base-frame turn | — | 69–72, 72–75 | — |
+| New setpoint velocity, tendon target | — | 75–81, 81–82 | — |
+| Scaled pose delta, binary open | — | 82–88, 88–89 | — |
+| Episode context | — | 89–246 knob, 89–276 door | — |
+
+| Episode field | Knob context | Door context |
+| --- | --- | --- |
+| Fixture position, rotation | 0–3, 3–9 | 0–3, 3–9 |
+| Body masses, principal inertias, local CoMs | 9–17, 17–41, 41–65 | 9–17, 17–41, 41–65 |
+| Geom friction triples | 65–116 | 65–146 |
+| Arm damping, armature, frictionloss | 116–123, 123–130, 130–137 | 146–153, 153–160, 160–167 |
+| Gripper damping, actuator gain | 137–145, 145–146 | 167–175, 175–176 |
+| Added payload, cabinet D | 146–147, 147–154 | 176–177, 177–184 |
+| Hinge damping, armature, frictionloss | 154–155, 155–156, 156–157 | 184–185, 185–186, 186–187 |
+
+The moving knob or door body precedes iiwa links 1–7. Friction contains sliding,
+torsional and rolling coefficients for all 12 moving finger/pad geoms, the
+fixture and tabletop. The four knob geoms cover the base, collar, grip and stripe.
+The 14 door geoms cover carcass (5), display (1), dial (1), door (4) and handle
+(3). The actor frame is 39 columns, its five-frame history 195. Critic widths
+are 430 for the knob and 460 for the door.
+
+### Capture, reward and geometry
+
+- The capture reads unwrapped hinge coordinates and velocities from the fixture
+  entity, including compliance at a physical stop. Real success and episode
+  termination use the native contact predicate and its hold. The articulated
+  replay state carries its own consecutive geometric-candidate count. The bare
+  expert env advances that count after sensing. With autoreset, the metric
+  advances and saves it before resetting the finished rows. Repeated reads
+  do not advance either streak.
+- Measured increments use a float64 subtraction so integrating a small velocity
+  across a sign reversal recovers the float32 endpoint exactly. The model's
+  normalizer, predicted increments, rollout state and loss stay in float32.
+  Only measured targets take this path. The setpoint replica remains WP2's.
+- Native contact can end before the required 1 mm clearance. On an initial
+  mixed trace, a finger mesh's enclosing box also overlapped the knob skirt
+  or the pull bar after the real mesh had cleared it. In addition to the
+  12-collider separating-axis checks, project the true moving finger hulls onto
+  the shared face normals of the swung door and pull, or onto the pinch, tangent
+  and hinge axes of the knob cylinder. In the original 112 knob and 188 door native-only mixed
+  steps this resolved 101 and 156 false vetoes respectively. The other 11
+  and 32 failed a CPU MuJoCo contact probe at a 1 mm collision margin.
+  Over 400 expert steps, the pull's upper return and the door's upper frame
+  also entered the enclosures. In door seeds 0–63, refining the vertical bar
+  alone left 161 false vetoes before native termination and 37 afterward.
+  The final implementation projects each hull once and compares its bounds
+  separately to all seven moving boxes. Each retains its own centre and size.
+- A grasp requires both jaws near the moving grip, the key axis between them
+  and a pad opening within 2 mm of the grip width. On 32 varied WP-D expert
+  episodes per task the openings of moving, touched fixtures spanned
+  56.86–57.18 mm for the knob and 14.58–14.82 mm for the door. The knob pads
+  span its skirt. Reaching uses the knob's pre-wound wrist or either equivalent
+  door pinch orientation. Transport uses WP-D's far and near angular kernels.
+  Both tasks use the native 0.1 rad/s speed cap. After the angular goal,
+  opening earns up to 0.2, and 20 mm of settled retreat beyond the 1 mm
+  clearance earns up to 0.05. Early opening costs 2 on the pre-step grasp.
+  The shared workspace, spring-load and action costs still apply.
+- At a half turn, independent FK and MuJoCo readings can select opposite signs
+  of the same quaternion. The first box regression exhibited a raw actor
+  coordinate discrepancy of 6.283185. Actor pose encoding now keeps the
+  largest quaternion component positive within one policy rotation (about
+  0.1 rad) of π. This rotates through π continuously in a top-down grasp.
+  Measured targets, controller rotation increments and the underlying poses
+  retain their definitions.
+
+### Reproduction
+
+Run from `proto/` with the sibling CLab-kuka environment. The mixed run uses
+layout seeds 17–80, action seed 219, 32 recentered random worlds and 32
+absolute experts converted to relative commands. Independent readings use
+the TCP site, measured tendon, moving knob body or pull-bar geom. The door
+goal rotates the measured bar about the measured pivot. Check raw actor
+coordinates and integrator errors with TF32 both enabled and disabled.
+
+The expert run uses the nominal plant and standard relative-converted expert on
+seeds 0–255 in four batches of 64. Record all 380 knob or 400 door policy steps
+for every world. Score one-step confusion through the tenth native hit or
+timeout. Score each predicate's ten-step episode hold over the full horizon.
+The CLI can replay the saved batches after a change in the geometric proxy.
+
+```bash
+cd proto
+export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+KUKA_PYTHON=../../CLab-kuka/.venv/bin/python
+for task in knob_turn door_open; do
+  for check in test_live_mixed test_expert_agreement test_articulated_context; do
+    while test -e ../../supermimic_manipulation/runs/gpu_exclusive.lock; do sleep 30; done
+    "$KUKA_PYTHON" -m pytest --rootdir=. -s -q \
+      --basetemp="../runs/wpf/${check}_${task}_data" "test_articulated_mdp.py::${check}[${task}]" || exit 1
+  done
+  records=(../runs/wpf/test_expert_agreement_${task}_data/*0/${task}_{0,64,128,192}.pt)
+  CUDA_VISIBLE_DEVICES= "$KUKA_PYTHON" test_articulated_mdp.py "$task" \
+    --replay "${records[@]}" --audit "../runs/wpf/${task}_final.csv" || exit 1
+  while test -e ../../supermimic_manipulation/runs/gpu_exclusive.lock; do sleep 30; done
+  "$KUKA_PYTHON" test_articulated_mdp.py "$task" --replay "${records[@]}" \
+    --replay-device cuda --audit "../runs/wpf/${task}_final_cuda.csv" || exit 1
+  cmp "../runs/wpf/${task}_final.csv" "../runs/wpf/${task}_final_cuda.csv" || exit 1
+  while test -e ../../supermimic_manipulation/runs/gpu_exclusive.lock; do sleep 30; done
+  nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv
+  TORCHINDUCTOR_COMPILE_THREADS=1 "$KUKA_PYTHON" -u test_articulated_mdp.py "$task" || exit 1
+done
+"$KUKA_PYTHON" -m pytest --rootdir=. -s -q test_articulated_mdp.py::test_grasp_release_and_success \
+  test_articulated_mdp.py::test_imagined_gradients test_articulated_mdp.py::test_hinge_streak_across_partial_autoreset
+"$KUKA_PYTHON" -m pytest --rootdir=. -s -q test_kuka_mdp.py
+CUDA_VISIBLE_DEVICES= "$KUKA_PYTHON" -m pytest --rootdir=. -q test_task_geometry.py
+../../CLab-kuka/.venv/bin/ruff check ../src .
+```
+
+### Expert candidate agreement
+
+This table uses the final hull projections on the same recorded physics
+endpoints. CPU and CUDA replay produced byte-identical per-step disagreement
+CSVs for both tasks. The live runs each captured one substep graph and used zero eager
+retries. The knob supplied 1,520 vector steps and the door 1,600. Full-horizon
+native and surrogate holds were 256/256 for both tasks.
+
+| Task and layout seeds | Both false | Surrogate only | Native only | Both true |
+| --- | ---: | ---: | ---: | ---: |
+| Knob 0–63 | 14,040 | 0 | 64 | 576 |
+| Knob 64–127 | 13,620 | 0 | 64 | 576 |
+| Knob 128–191 | 14,218 | 0 | 64 | 576 |
+| Knob 192–255 | 13,580 | 0 | 64 | 576 |
+| **Knob total, 58,018 active steps** | **55,458** | **0** | **256** | **2,304** |
+| Door 0–63 | 11,860 | 0 | 64 | 576 |
+| Door 64–127 | 11,825 | 0 | 64 | 576 |
+| Door 128–191 | 11,788 | 0 | 64 | 576 |
+| Door 192–255 | 11,826 | 0 | 64 | 576 |
+| **Door total, 49,859 active steps** | **47,299** | **0** | **256** | **2,304** |
+
+There were zero failed native conditions among surrogate positives. On all 512
+native-only steps the native angle, speed and release conditions passed. The
+surrogate angle and speed passed, and its 1 mm clearance failed. There was one
+such step per episode. Among closed commands in contact during the expert turn
+or swing, the grasp gate passed 23,887/23,887 knob and 16,384/16,384 door
+endpoints. The 5th/50th/95th opening percentiles were 56.917/56.967/57.017 mm
+and 14.691/14.757/14.762 mm respectively.
+
+Across all 97,280 knob endpoints, counts in the same column order were
+55,458 / 0 / 256 / 41,566. Across all 102,400 door endpoints they were
+47,299 / 0 / 288 / 54,813. The door had 32 further native-only steps
+during retreat after native success (5, 8, 10 and 9 by seed batch). A CPU
+MuJoCo probe with a 1 mm finger contact margin found actual pad-to-pull
+proximity on all 256 active door disagreements. On those 32 subsequent
+steps the spring link had cleared the upper door frame, while the separating
+axes still gave a conservative lower bound.
+
+### Compiled transition
+
+Both 4,096-row CUDA benchmarks were contended. The knob run started with
+9,076 MiB free and 99% utilization, the door run with 12,152 MiB and 99%.
+Three warmups per implementation preceded ten paired forward samples in
+alternating order. The transition includes inputs, integration, the complete
+shaped reward, done, raw-action bound cost and history. Physics, MLP time and
+compilation are excluded.
+
+| Task | Eager median [min, max] ms | Full-graph compiled median [min, max] ms |
+| --- | --- | --- |
+| Knob | 311.225 [200.599, 409.015] | 69.431 [55.966, 109.285] |
+| Door | 378.093 [214.945, 593.526] | 105.231 [74.600, 139.236] |
+
+Both tasks' maximum eager/compiled discrepancies were 0 for model inputs,
+0 for integrated state, 3.815e−6 for reward, 0 for done and 9.537e−7 for
+actor history.
+
+### Live reconstruction and gradients
+
+Each column below is a maximum over 12,800 live transitions. TF32 on and off
+gave the same maxima for each task. The 53 predicted fields and three
+bookkeeping fields matched bit for bit. The 39-column actor comparison used
+raw axis-angle coordinates.
+
+| Check | Knob | Door |
+| --- | ---: | ---: |
+| Actor frame | 1.31131e−6 | 1.19210e−6 |
+| Predicted plant and coupled controller | 0 | 0 |
+| Analytic setpoint position / rotation entries | 5.96047e−8 / 5.96047e−8 | 5.96047e−8 / 5.96047e−8 |
+| Analytic setpoint velocity | 2.27837e−6 | 3.32832e−6 |
+| Gripper target | 6.85454e−7 | 6.85454e−7 |
+| Previous action / clock / imagined streak | 0 / 0 / 0 | 0 / 0 / 0 |
+
+The two 64-world tests passed in 112.18 s and 278.51 s. The two-world
+per-task context tests passed in 9.37 s and 11.77 s, including distinct
+per-world changes to all three hinge coefficients. The two-door partial
+autoreset test passed in 8.20 s. The native tenth hit ended only one row,
+its imagined terminal count of 2 survived, and a repeated read left the
+live counts at [0, 2].
+
+| Random frozen MLP, 16 steps × 4 rows × 7 actions | Knob CPU | Knob CUDA | Door CPU | Door CUDA |
+| --- | ---: | ---: | ---: | ---: |
+| Finite action gradients | 448/448 | 448/448 | 448/448 | 448/448 |
+| Min absolute derivative at raw gripper zero | 0.00215149 | 0.00225213 | 0.00299018 | 0.00295109 |
+| Min absolute derivative at saturated pose axes | 0.00464431 | 0.00464431 | 0.00464431 | 0.00464431 |
+| Max absolute action derivative | 1.15657 | 0.46695 | 0.12599 | 0.51713 |
+
+Initial door-hinge return derivatives at 0° and 110° were +0.95630 and
++0.62772 on CPU, +1.04053 and +0.69005 on CUDA. The continuous knob was
+initialized at both −π and +π. The four gradient cases passed in 12.99 s.
+The focused reward tests also verified the raw early-opening derivative
+[0, −1, −1, −1] at commands [−2, −0.5, 0, 3], withdrawal credit after
+opening, and one +10 event on the tenth consecutive hit.
+
+### WP2 regression and scope
+
+The full box MDP test file passed all 8 cases in 652.09 s. The box actor's
+maximum raw error was 9.537e−7 under both TF32 settings. All 256 box expert
+episodes reached native success. Its active confusion was 60,980 / 325 / 0 /
+2,560, with zero native-component conjunction mismatches on 73,344 simulated
+endpoints. The two-world randomized context and pre-autoreset snapshot checks
+also passed. The 9 WP-D geometry tests and 2 task-specific reward regressions
+passed together in 2.98 s. Ruff passed for `src` and `proto`.
+
+The live reference here is upstream's installed float64 impedance controller.
+Porting and measuring the training controller's float32 setpoint replica
+belongs to the separate precision change. This prototype measures expert
+trajectories and imagined transitions. Policy training and evaluation remain
+in the integrated work package.
+
+## 2026-12-10 JST — five-task prototype consolidation
+
+Merged the accepted WP4b hinge models (`42b6125`) into WP4a (`6599ee4`).
+Each task now uses the same `KukaAdapter`, actor frame, setpoint replica and
+history update. The moving object and fixture determine the live state
+layout and context. On the two hinge tasks, the native hold still governs
+real termination while the 1 mm clearance predicate advances the replay
+streak. All five tasks take their controller precision from the live action term.
+
+For collision checks against several parts, the shared separating-axis
+function refines the distance to each part with that part's mesh projection
+before taking the minimum over the parts. Banana and shelf still evaluate the
+closest pair in blocks. The actor uses the same largest-quaternion-component
+sign convention for the free objects, knob body and door pull. Kinematics
+retains the measured FP32 ramp and exports the gripper mesh bounds used by
+the hinge contact tests.
+
+| Task | State | Context | Input | Delta | Actor history | Critic |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| box_in_bin | 91 | 160 | 262 | 63 | 195 | 446 |
+| banana | 91 | 217 | 319 | 63 | 195 | 503 |
+| shelf_place | 91 | 265 | 367 | 63 | 195 | 551 |
+| knob_turn | 78 | 157 | 246 | 53 | 195 | 430 |
+| door_open | 78 | 187 | 276 | 53 | 195 | 460 |
+
+### Consolidated verification commands
+
+From `proto/`, the installed KUKA interpreter supplies the authoritative cell
+and assets. Each live test runs at most 64 worlds. The original wrapper
+checked the lock before launch, leaving an interval before CUDA initialized.
+The later production harness reserves the lock throughout each process.
+
+```bash
+p=../../CLab-kuka/.venv/bin/python
+export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export TRITON_DEFAULT_FP_FUSION=0 TORCHINDUCTOR_COMPILE_THREADS=1
+export TORCHINDUCTOR_CACHE_DIR="$(mktemp -d)"
+"$p" -B -m pytest --rootdir=. --collect-only -q
+for module in test_task_geometry test_kinematics test_free_object_rewards \
+              test_articulated_mdp test_kuka_mdp test_setpoint_precision test_free_object_mdp; do
+    "$p" -B -m pytest --rootdir=. -s -q "$module.py" || exit 1
+done
+records=(../../smm-wpD/runs/wpd/{box_in_bin,banana,shelf_place,knob_turn,door_open}.pt)
+for device in cpu cuda; do
+    "$p" -B test_task_geometry.py compare --device "$device" "${records[@]}" || exit 1
+done
+"$p" -B -c 'import torch, pytest; torch.set_default_device("cuda"); raise SystemExit(pytest.main(["--rootdir=.", "-s", "-q", "test_task_geometry.py"]))'
+"$p" -B test_kinematics.py
+"$p" -B test_kuka_mdp.py
+for task in knob_turn door_open; do "$p" -B test_articulated_mdp.py "$task" || exit 1; done
+for task in banana shelf_place; do "$p" -B test_free_object_mdp.py bench "$task" || exit 1; done
+../../CLab-kuka/.venv/bin/ruff check ../src .
+```
+
+Each unchanged SuperMimic agent completed one eight-step model update and
+one 16-step actor/critic update on 20 real transitions from eight worlds.
+The CPU smoke used seed 447, batch size four and zero replay reward and done
+placeholders. Return and termination in imagination used each task's MDP.
+The box trace came from the FP32 training controller. The four other traces
+came from the native FP64 controller. The smoke harness and per-task logs
+are under `runs/wp4_merge/` (`bash ../runs/wp4_merge/agent_smoke.sh`).
+
+| Task | World-model loss | Policy gradient norm |
+| --- | ---: | ---: |
+| box_in_bin | 21.017937 | 0.033252 |
+| banana | 24.206326 | 0.024394 |
+| shelf_place | 27.342901 | 0.037927 |
+| knob_turn | 18.119099 | 0.042552 |
+| door_open | 37.409206 | 0.039849 |
+
+The WP-D replay checked 71,040 recorded endpoints (32 seeds per task).
+All 364,160 exact condition comparisons matched on CPU and again on CUDA.
+The maximum pose discrepancies were 1.229e-7 m and 6.109e-7 rad on CPU,
+and 1.335e-7 m and 5.128e-7 rad on CUDA.
+
+Re-evaluating WP4a and WP4b's saved expert states with the merged MDP
+reproduced all 1,271 disagreement rows, including their seed, step, direction,
+failed condition and order (566 banana, 193 shelf, 256 knob and 256 door).
+On fresh knob episodes, the native release sensor cleared at step 236 for
+seed 30, one step earlier than in WP4b. This was the only native candidate
+that changed over the 97,280 endpoints. The episode ended at step 245 in
+the fresh run and 246 in the original. The other 255 completion times matched.
+
+The fresh box expert run produced 334 surrogate-only steps. Its native
+condition audit found 172 failures of linear speed alone, one of angular
+speed alone, and 161 of both. Footprint, height, bin support and robot release
+passed in all 334. There were zero native-only steps. Comparing the CSV with
+WP4b's 325-step box regression, 306 seed/step pairs appeared in both files.
+The measured native velocities differed at all 306 shared pairs. Both live
+runs completed all 256 episodes.
+
+Each fresh mixed-action trace includes 64 worlds and 200 policy steps. The
+table shows maximum absolute errors against independent actor reads and
+measured post-step states. All three bookkeeping fields matched exactly in
+each task. Repeating the checks with TF32 enabled gave the same values.
+
+| Task | Raw actor frame | Integrated predicted fields | Setpoint velocity |
+| --- | ---: | ---: | ---: |
+| box_in_bin | 3.338e-6 | 2.384e-7 | 2.803e-6 |
+| banana | 1.907e-6 | 2.980e-7 | 5.895e-7 |
+| shelf_place | 2.861e-6 | 2.980e-7 | 4.249e-6 |
+| knob_turn | 2.384e-6 | 0 | 2.279e-6 |
+| door_open | 1.192e-6 | 0 | 3.327e-6 |
+
+On the separate 12,800-step FP32 controller trace, maximum setpoint
+velocity error was 4.798e-6 eager and 4.813e-6 compiled. The largest
+compiled errors in position, rotation entries and tendon target were
+5.960e-8, 1.462e-7 and 6.855e-7. The FP64 evaluation trace gave a
+maximum velocity error of 2.616e-6.
+
+All 64 collected pytest cases passed. The additional CUDA-default geometry
+run passed the same nine geometry cases on the GPU.
+
+| Prototype test file | Passed | Elapsed (s) |
+| --- | ---: | ---: |
+| test_kinematics.py | 12 | 118.56 |
+| test_task_geometry.py | 9 | 2.78 CPU, 4.80 CUDA |
+| test_kuka_mdp.py | 12 | 370.62 |
+| test_free_object_rewards.py | 8 | 2.69 |
+| test_free_object_mdp.py | 8 | 351.41 |
+| test_articulated_mdp.py | 13 | 1756.84 |
+| test_setpoint_precision.py | 2 | 182.86 |
+
+All 1,280 fresh expert episodes reached native success, using 256 seeds per
+task. The following counts cover active steps through native success or the
+time limit. The training monitor `candidate_surrogate_only` uses the same
+candidate comparison. For banana and shelf every surrogate-only step exceeded
+the native angular speed cap. In every native-only step across all five tasks,
+the sole failing imagined condition was release clearance.
+
+| Task | Neither | Surrogate only | Native only | Both |
+| --- | ---: | ---: | ---: | ---: |
+| box_in_bin | 60,972 | 334 | 0 | 2,560 |
+| banana | 61,712 | 378 | 178 | 2,633 |
+| shelf_place | 63,392 | 1 | 183 | 2,377 |
+| knob_turn | 55,457 | 0 | 256 | 2,304 |
+| door_open | 47,299 | 0 | 256 | 2,304 |
+
+On four FP32 rows per task, CPU `torch.compile(backend="aot_eager",
+fullgraph=True)` and eager execution agreed exactly on all five transition
+outputs (inputs, integrated state, bounded reward, termination and actor
+history). The run used seed 151 and CUDA disabled. The harness and output
+are `runs/wp4_merge/cpu_aot_parity.py` and `cpu_aot_parity.log`.
+
+The consolidation timing harness completed the kinematics and box measurements.
+Its knob timing overlapped an external performance measurement and is excluded.
+The queue stopped there. The WP4a and WP4b sections contain the original
+per-task compiled timing measurements with their occupancy labels.
+
+## 2026-12-10 JST — Five-task port into the training package
+
+Merge `4bc6c29` joins the five-task prototype (`f165c2d`) to the integrated
+training environment (`f6cfa51`). The five task bindings use the same actor
+frame and relative-action controller replica. The free-object MDPs share
+grasp, carry and release shaping. The articulated MDPs share hinge capture and
+an independently reset imagined success streak. Native sensors determine real
+success, including at a partial autoreset. Both adapter constructor and runner
+interfaces follow the integrated environment. Timeouts bootstrap as before.
+
+CPU checks from the repository root:
+
+```bash
+CUDA_VISIBLE_DEVICES='' uv sync --locked --extra dev
+CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  .venv/bin/python -B -m pytest -m 'not gpu' -q --tb=short
+.venv/bin/ruff check src tests
+```
+
+The packaged CPU suite passed 116 cases, with 10 GPU-marked cases deselected,
+in 28.34 s. Ruff reported `All checks passed!`. The independent actor and
+dynamics half-turn check exercises the raw coordinates on both sides of π.
+A two-world door test produced native termination in one world. The captured
+terminal replay streaks were [2, 2], the live streaks after autoreset were
+[0, 2], and the explicit reset of the remaining world produced [0, 0].
+
+On 200 recorded transitions per new task, the package reproduced the prototype
+exactly for inputs, deltas, integration, reward, done, actor and critic in
+both controller dtypes. All 1,792 action gradients through the FP32 16-step
+return were finite. A CPU full-graph AOT check on four rows per new task
+matched eager execution on every output. The CPU diagnostics are
+`runs/wp4_merge/package_mdp_parity.py` and `package_mdp_aot.py`.
+Production native geometry on 71,040 archived endpoints matched every exact
+native condition. On 64 separate direct MuJoCo reconstructions per new task,
+the largest raw actor-frame discrepancy was 9.537e-7 for each task.
+The sensor config, frame and two measured reward terms for box in bin matched
+the integration parent exactly on 64 endpoints.
+
+The coordinator reported that the optional merged-prototype knob timing
+overlapped another performance run. Exclude that timing from performance
+comparisons. The production acceptance harness polls every 30 seconds for
+the shared lock, reserves it atomically before launching each CUDA process,
+and releases its own reservation after the process exits. CPU-only checks
+and tiny-bank collectors run with CUDA masked.
+
+### Native CLI acceptance
+
+Each release smoke used the default seed 0, 32 CUDA worlds, 23 vector steps,
+three iterations and the task's four saved reset categories plus the native
+layout reset. Banana, shelf and box used WP-C's 16,000-row training banks.
+The knob bank was partial and the door bank unavailable at launch. The two
+local banks each contained two validated states per category; all four native
+expert episodes completed in each CPU collection. These are integration smokes
+on the training banks, distinct from the 256-episode expert audits above.
+
+```bash
+# From the worktree root; CUDA is disabled for these collectors.
+for task in knob_turn door_open; do
+  CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    .venv/bin/clab resets collect --task "$task" --device cpu --per-category 2 \
+    --num-envs 4 --out "runs/wp4_integrated/${task}_tiny.pt"
+done
+
+# The reservation wrapper waits before launching each CLI process.
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 TRITON_DEFAULT_FP_FUSION=0
+for task in banana shelf_place knob_turn door_open box_in_bin; do
+  bank="../supermimic_manipulation/banks/$task/train.pt"
+  case "$task" in knob_turn|door_open) bank="runs/wp4_integrated/${task}_tiny.pt" ;; esac
+  label="$task"
+  if [ "$task" = shelf_place ]; then label=shelf_place-capacity; fi
+  python3 runs/wp4_integrated/reserve.py "$label" .venv/bin/clab train supermimic \
+    --task "$task" --smoke --reset-bank "$bank" --output "runs/wp4_integrated/smoke-$label"
+done
+```
+
+Each completion report recorded 736 real transitions, three model updates, a
+successful checkpoint reload and one further finite model and policy update.
+All five reported zero divergence, physics-overflow and contact-match-overflow
+world-steps. Their logs had zero contact-match warnings on the accepted runs.
+The MDP field slices are saved in each run's `params/mdp.json`. All tasks have
+seven actions and 195 actor observations. Each confusion count below is per real
+transition. “Both” means both the native and surrogate candidate fired.
+
+| Task | State / context / input / delta / critic | Max native actor error | Neither | Surrogate only | Native only | Both |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| box_in_bin | 91 / 160 / 262 / 63 / 446 | 9.537e-7 | 736 | 0 | 0 | 0 |
+| banana | 91 / 217 / 319 / 63 / 503 | 1.431e-6 | 736 | 0 | 0 | 0 |
+| shelf_place | 91 / 265 / 367 / 63 / 551 | 9.537e-7 | 716 | 4 | 0 | 16 |
+| knob_turn | 78 / 157 / 246 / 53 / 430 | 1.431e-6 | 736 | 0 | 0 | 0 |
+| door_open | 78 / 187 / 276 / 53 / 460 | 9.537e-7 | 722 | 0 | 10 | 4 |
+
+The first shelf smoke printed 9,120 contact-match warnings during CUDA graph
+initialization, before collection started. At the default placement, a CPU
+Warp forward found 115 robot/bowl and 97 bowl/shelf matches per world. The
+workspace held 64 matches per sensor. Each warning printed the zero-based slot
+of a discarded match, up through 114. The training and play shelf configs now
+use the task's nominal 256-contact budget for each sensor. Repeating the same CLI
+smoke with the same bank and seed produced zero warnings. The first run remains
+in `runs/wp4_integrated/smoke-shelf_place`; the accepted run uses
+`smoke-shelf_place-capacity`.
+
+In a separate CPU check the saved actors and normalizers for all five tasks
+loaded into clean FP64 play environments. The command was
+`CUDA_VISIBLE_DEVICES='' .venv/bin/python -B runs/wp4_integrated/check_eval.py banana shelf_place knob_turn door_open box_in_bin`.
+Each actor produced 14 finite action components over two worlds. The maximum
+one-step observation errors in that order were 1.192e-7, 2.384e-7, 4.768e-7,
+4.768e-7 and 1.364e-7.
+
+
 ## 2026-12-10 · WP-P1 learning performance gate
 
 Baseline source is `f6cfa51`. Benchmark the 1,024-world box environment, FP32
@@ -409,3 +1446,38 @@ with the expected repeat-noise scale for a difference of group means.
 For three eager and two compiled runs the estimated noise scale is
 `sqrt(mean(eager_pair_distance²) / 6 + compiled_pair_distance² / 4)`.
 There is only one compiled-repeat pair, so its variance estimate is descriptive.
+
+## 2026-12-10 JST — five-task integration and continuous actor observations
+
+Integrated the production package from `kuka-wpE` at `61fe296` over
+`39683a7`. The separate `proto/` source and test copies remain readable on
+the accepted prototype branch. A reset regression exposed a hinge success streak
+from the previous episode in the first new critic observation. The metrics
+reset now clears it before the observation manager runs and leaves the
+terminal POST snapshot intact.
+
+The coordinator supplied a top-down yaw counterexample at 89.9° and 90.1°
+for the largest-quaternion-component sign convention. All five actors now
+use four poses of nine components each: xyz in metres, rotation column 0,
+then column 1. Each of five frames also contains the seven previous actions,
+seven arm positions and one gripper driver angle, for 255 actor inputs.
+MuJoCo site measurements provide the real TCP orientation independently of
+the learner's FK. World-model rotation increments still use shortest-turn
+vectors. Former 195-input actor checkpoints and their normalization buffers
+belong to the earlier representation. Native success, bank state and the
+plant-prediction targets are unchanged.
+
+The old-format fourth curve (the second compiled trial) finished. The queued
+third eager trial was cancelled on the change of actor coordinates, before it
+launched training. The `matched-*` directories above record the original
+195-input experiments. For the final representation use fresh seed-0 runs in
+`runs/wpp1/6d`, identical collection and training budgets, and the same
+whole-curve RMS log-loss statistic. Five prespecified runs (three eager and
+two compiled) give within-mode repeat estimates for both modes. The held-out
+validation worlds remain excluded from model fits.
+
+The CUDA learner selects a separate `clab-no-fma` Inductor kernel cache and
+sets `TRITON_DEFAULT_FP_FUSION=0` before compilation, as required for the
+controller replica. Masked normalizer updates convert the articulated
+double-precision training targets to FP32 before accumulating moments, as
+the row-wise normalizer did.

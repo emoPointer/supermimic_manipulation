@@ -104,6 +104,7 @@ def knob_success_geometry(fixture_pos, fixture_quat, hinge_q, hinge_dq):
 
 
 @cache
+@torch.compiler.assume_constant_result
 @torch.inference_mode(False)
 def _knob_profile(device, dtype):
     """Outer radial profile of the task's collision mesh; each slice is a coaxial circle."""
@@ -117,19 +118,27 @@ def _knob_profile(device, dtype):
     )
 
 
-def knob_release_margin(fixture_pos, fixture_quat, hinge_q, pads):
-    """Signed 1 mm clearance of all pads against the fixed base/collar and rotating knob/stripe."""
+def knob_grip_gaps(knob, probes):
+    """Per-probe gap to the moving grip, including the skirt, in metres."""
+    position, _ = knob
+    grip_boxes = part_boxes_on("knob_turn", "knob", position)
+    profile = _knob_profile(position.device, position.dtype)
+    return torch.maximum(
+        pad_gaps_at_pose(probes, knob, grip_boxes), _radial_face_gaps(probes, knob, profile)
+    )
+
+
+def knob_release_margin(fixture_pos, fixture_quat, hinge_q, pads, grip_mesh_gaps=None):
+    """Signed 1 mm clearance of all supplied probes from the fixed and turning fixture parts."""
     base = (fixture_pos, quat_matrix(fixture_quat))
     knob = knob_key_frame(fixture_pos, fixture_quat, hinge_q)
-    grip_profile = _knob_profile(fixture_pos.device, fixture_pos.dtype)
     base_boxes = part_boxes_on("knob_turn", "base", fixture_pos)
     block_boxes = tuple(t[:1] for t in base_boxes)
     collar_boxes = tuple(t[1:] for t in base_boxes)
     block = pad_gaps_at_pose(pads, base, block_boxes)
     collar = _cylinder_gaps(pads, base, collar_boxes)
-    grip_boxes = part_boxes_on("knob_turn", "knob", fixture_pos)
-    grip = torch.maximum(
-        pad_gaps_at_pose(pads, knob, grip_boxes), _radial_face_gaps(pads, knob, grip_profile)
-    )
+    grip = knob_grip_gaps(knob, pads)
+    if grip_mesh_gaps is not None:
+        grip = torch.maximum(grip, grip_mesh_gaps)
     stripe = pad_gaps_at_pose(pads, knob, part_boxes_on("knob_turn", "stripe", fixture_pos))
     return torch.stack((block, collar, grip, stripe)).amin(dim=(0, -1)) - 0.001

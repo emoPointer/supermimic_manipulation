@@ -125,9 +125,60 @@ def test_raw_actor_frame_at_half_turns():
         site = env.sim.mj_model.site("robot/" + names.TCP_SITE).id
         site_R = env.sim.data.site_xmat[:, site].reshape(-1, 3, 3)
         box_R = env.sim.data.xmat[:, box.indexing.root_body_id].reshape(-1, 3, 3)
-        frame = actual[:, -39:]
-        for vector, reference in ((frame[:, 24:27], site_R), (frame[:, 30:33], site_R.mT @ box_R)):
-            torch.testing.assert_close(rotation_from_vector(vector), reference, atol=2e-6, rtol=0)
+        frame = actual[:, -51:]
+        for columns, reference in ((frame[:, 27:33], site_R), (frame[:, 36:42], site_R.mT @ box_R)):
+            torch.testing.assert_close(columns[:, :3], reference[:, :, 0], atol=2e-6, rtol=0)
+            torch.testing.assert_close(columns[:, 3:], reference[:, :, 1], atol=2e-6, rtol=0)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize(("task_name", "kind", "part"), [
+    ("banana", "body", "banana/banana"),
+    ("shelf_place", "body", "bowl/bowl"),
+    ("knob_turn", "body", "knob/knob"),
+    ("door_open", "geom", "cabinet/handle_collision_0"),
+])
+@torch.inference_mode()
+def test_task_actor_pose_against_mujoco(task_name, kind, part):
+    """Decode the clean actor's TCP-relative object pose and compare to MuJoCo's world frame."""
+    from clab.rl.adapter import KukaAdapter
+    from clab.rl.env_cfg import make_train_env_cfg
+
+    env = ManagerBasedRlEnv(make_train_env_cfg(task_name, 2, play=True), device="cpu")
+    try:
+        reset_episodes(env, [47, 53])
+        if task_name in ("knob_turn", "door_open"):
+            hinge = env.scene["knob" if task_name == "knob_turn" else "cabinet"]
+            angles = torch.tensor([[0.31], [0.69]])
+            hinge.write_joint_state_to_sim(angles, torch.zeros_like(angles))
+            env.sim.forward()
+            env.sim.sense()
+        adapter = KukaAdapter(env)
+        observed = env.observation_manager.compute(update_history=True)
+        live = adapter.read()
+        assert adapter.validate_observation(*live, observed["actor"]) <= 1e-5
+        torch.testing.assert_close(adapter.read(observed), live, rtol=0, atol=0)
+
+        frame = observed["actor"][:, -51:]
+        model, data = env.sim.mj_model, env.sim.data
+        site = model.site("robot/" + names.TCP_SITE).id
+        tcp = data.site_xpos[:, site]
+        tcp_rotation = data.site_xmat[:, site].reshape(-1, 3, 3)
+        if kind == "body":
+            key = model.body(part).id
+            position, rotation = data.xpos[:, key], data.xmat[:, key]
+        else:
+            key = model.geom(part).id
+            position, rotation = data.geom_xpos[:, key], data.geom_xmat[:, key]
+        torch.testing.assert_close(frame[:, 24:27], tcp, rtol=0, atol=1e-6)
+        torch.testing.assert_close(frame[:, 27:33].reshape(-1, 2, 3).mT, tcp_rotation[..., :2], rtol=0, atol=2e-6)
+        torch.testing.assert_close(
+            tcp + (tcp_rotation @ frame[:, 33:36, None]).squeeze(-1), position, rtol=0, atol=2e-6,
+        )
+        torch.testing.assert_close(
+            tcp_rotation @ frame[:, 36:42].reshape(-1, 2, 3).mT, rotation.reshape(-1, 3, 3)[..., :2], rtol=0, atol=2e-6,
+        )
     finally:
         env.close()
 
@@ -158,7 +209,7 @@ def _mixed_trace(env, task, adapter):
 def _check_mixed(mdp, trace):
     s, a, s1, c, frame = trace
     # Batch short blocks of contiguous real transitions without changing their coordinates.
-    obs_err = s.new_zeros(39)
+    obs_err = s.new_zeros(mdp.frame_dim)
     state_err = s.new_zeros(mdp.state_dim)
     for start in range(0, s.shape[0], 4):
         state, action, post, context, reference = (
@@ -193,13 +244,13 @@ def _check_mixed(mdp, trace):
     ):
         torch.testing.assert_close(f(features, name), measured, rtol=0, atol=1e-5)
     names = (
-        ("object_in_target", 6),
+        ("object_in_target", 9),
         ("previous_action", 7),
         ("arm_q", 7),
         ("driver", 1),
-        ("tcp", 6),
-        ("object_in_tcp", 6),
-        ("target_in_tcp", 6),
+        ("tcp", 9),
+        ("object_in_tcp", 9),
+        ("target_in_tcp", 9),
     )
     errors = {
         name: float(x.max())
@@ -458,8 +509,8 @@ def test_observation_history_and_terminal_snapshot(corruption):
         clean = actor_observation(env, "box_in_bin")
         torch.testing.assert_close(clean, _direct_actor_frame(env), atol=1e-5, rtol=0)
         history = obs["actor"]
-        torch.testing.assert_close(history[:, :-39], initial_history[:, 39:], atol=0, rtol=0)
-        assert bool((history[:, -39:] != clean).any()) == corruption
+        torch.testing.assert_close(history[:, :-51], initial_history[:, 51:], atol=0, rtol=0)
+        assert bool((history[:, -51:] != clean).any()) == corruption
         error = adapter.validate_observation(live, context, history)
         assert error <= 1e-5
         torch.testing.assert_close(obs["critic"], mdp.critic_features(live, context, history),
@@ -633,6 +684,34 @@ def test_world_model_fit_matches_full_task_rollout(member):
         torch.testing.assert_close(actual, reference, rtol=3e-5, atol=2e-7)
 
 
+@pytest.mark.parametrize("centre", [-torch.pi / 2, torch.pi / 2])
+def test_top_down_yaw_keeps_continuous_actor_pose_columns(centre):
+    """Top-down yaw across either quarter turn leaves each actor pose continuous."""
+    from clab.expert import top_down
+    from clab.rl.kuka_mdp import actor_frame
+
+    angles = centre + torch.tensor([-1e-5, 1e-5])
+    rotations = top_down(angles)
+    identity = torch.eye(3).expand_as(rotations)
+    pos, arm = torch.zeros(2, 3), torch.zeros(2, 7)
+    frame = actor_frame(pos, identity, pos, rotations, arm, arm, arm[:, :1], pos, rotations)
+    assert frame.shape == (2, 51)
+    for start, expected in ((3, rotations.mT), (27, rotations), (36, rotations.mT), (45, identity)):
+        torch.testing.assert_close(frame[:, start : start + 3], expected[..., 0])
+        torch.testing.assert_close(frame[:, start + 3 : start + 6], expected[..., 1])
+    assert (frame[0] - frame[1]).abs().max() < 3e-5
+
+
+def test_physical_rotation_increments_use_the_shortest_turn():
+    from clab.rl.kuka_mdp import rotation_vector
+
+    angles = torch.tensor([torch.pi - 2e-7, torch.pi + 2e-7])
+    rotations = rotation_from_vector(torch.tensor([0.0, 1.0, 0.0]) * angles[:, None])
+    increments = rotation_vector(rotations)
+    assert increments[0, 1] > 0 and increments[1, 1] < 0
+    torch.testing.assert_close(rotation_from_vector(increments), rotations, atol=5e-7, rtol=0)
+
+
 def test_fp32_setpoint_retains_live_rotation_roundoff():
     from clab.control.impedance import ImpedanceController
     from clab.rl.kuka_mdp import matrix_to_six, six_to_matrix
@@ -721,7 +800,7 @@ def test_imagination_uses_task_plant_and_actor_poses(monkeypatch):
     post, _, _, next_obs = mdp.imagine_endpoint(state, action, context, obs, delta, command, tendon)
     torch.testing.assert_close(fit_state[:, :end], expected[:, :end], atol=0, rtol=0)
     torch.testing.assert_close(post[:, :end], expected[:, :end], atol=0, rtol=0)
-    torch.testing.assert_close(next_obs[:, -39:], expected_obs, atol=0, rtol=0)
+    torch.testing.assert_close(next_obs[:, -51:], expected_obs, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])

@@ -30,17 +30,68 @@ def cell(request, tmp_path, monkeypatch):
         env.close()
 
 
+@pytest.mark.parametrize(
+    ("task", "state_dim", "context_dim", "delta_dim"),
+    [
+        ("banana", 91, 217, 63),
+        ("shelf_place", 91, 265, 63),
+        ("knob_turn", 78, 157, 53),
+        ("door_open", 78, 187, 53),
+    ],
+)
+@torch.inference_mode()
+def test_easy_task_training_binding(task, state_dim, context_dim, delta_dim):
+    """Exercise the registered measurement, physics capture and imagination on a real step."""
+    from clab.rl.adapter import KukaAdapter
+
+    env = ManagerBasedRlEnv(make_train_env_cfg(task, 2, seed=17), device="cpu")
+    try:
+        env.reset()
+        adapter = KukaAdapter(env)
+        mdp = adapter.mdp
+        state, context = adapter.read()
+        action = torch.tensor([[0.25, 0, 0, 0.1, 0, 0, -1], [0, 0.2, 0, 0, 0, 0, 1]])
+        observed, reward, terminated, truncated, _ = env.step(action)
+        post = adapter.post_step()
+        assert not (terminated | truncated).any() and reward.isfinite().all()
+        assert (mdp.state_dim, mdp.context_dim, mdp.delta_dim) == (state_dim, context_dim, delta_dim)
+        assert observed["critic"].shape == (2, state_dim + context_dim + 255)
+        assert adapter.validate_observation(post, context, observed["actor"]) <= 1e-5
+        rebuilt = mdp.integrate(state, mdp.targets(state, post), action, context)
+        torch.testing.assert_close(rebuilt, post, atol=1e-5, rtol=0)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("play", [False, True], ids=["training", "play"])
+def test_shelf_startup_contact_capacity(play):
+    """The unplaced shelf scene must fit every sensor's matches during graph warmup."""
+    import mujoco
+    from mjlab.scene import Scene
+
+    cfg = make_train_env_cfg("shelf_place", play=play)
+    model = Scene(cfg.scene, device="cpu").compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+
+    # Contact sensors with the MuJoCo 'found' bit report their match count first.
+    contact = model.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT
+    found = (model.sensor_intprm[:, 0] & 1) != 0
+    peak_matches = data.sensordata[model.sensor_adr[contact & found]].max()
+    assert 64 < peak_matches <= cfg.sim.contact_sensor_maxmatch
+
+
 def test_training_boundary(cell):
     env = cell
     arm = arm_term(env)
     play = arm.cfg.stop_mode == "terminate"
     observations = env.get_observations()
     assert arm.controller.dtype == (torch.float64 if play else torch.float32)
-    assert observations["actor"].shape == (4, 195)
-    assert observations["critic"].shape[-1] == 446
-    assert torch.equal(observations["critic"][:, -195:], observations["actor"])
+    assert observations["actor"].shape == (4, 255)
+    assert observations["critic"].shape[-1] == 506
+    assert torch.equal(observations["critic"][:, -255:], observations["actor"])
     clean = actor_observation(env, "box_in_bin")
-    newest = observations["actor"][:, -39:]
+    newest = observations["actor"][:, -51:]
     if play:
         assert torch.equal(newest, clean)
     else:

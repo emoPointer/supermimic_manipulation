@@ -1,14 +1,26 @@
 """Task bindings for the state-based KUKA training environment and world model.
 
-TASK_BINDINGS["box_in_bin"] groups native measurements, replay fields and
-imagined equations for the same task. Poses are in iiwa_link_0, SI, wxyz.
+`TASK_BINDINGS[task_name]` groups native measurements, replay fields and
+imagined equations for each easy task. Poses are in iiwa_link_0, SI, wxyz.
 """
 
 from typing import NamedTuple
 
+from clab.rl.tasks.banana.capture import BANANA_CONTEXT_FIELDS, BananaCapture
+from clab.rl.tasks.banana.mdp import BananaMDP
+from clab.rl.tasks.banana.native import BananaMeasurements
 from clab.rl.tasks.box_in_bin.capture import BOX_CONTEXT_FIELDS, BoxCapture
 from clab.rl.tasks.box_in_bin.mdp import BoxInBinMDP
 from clab.rl.tasks.box_in_bin.native import BoxMeasurements
+from clab.rl.tasks.door_open.capture import DOOR_CONTEXT_FIELDS, DoorOpenCapture
+from clab.rl.tasks.door_open.mdp import DoorOpenMDP
+from clab.rl.tasks.door_open.native import DoorOpenMeasurements
+from clab.rl.tasks.knob_turn.capture import KNOB_CONTEXT_FIELDS, KnobTurnCapture
+from clab.rl.tasks.knob_turn.mdp import KnobTurnMDP
+from clab.rl.tasks.knob_turn.native import KnobTurnMeasurements
+from clab.rl.tasks.shelf_place.capture import SHELF_CONTEXT_FIELDS, ShelfPlaceCapture
+from clab.rl.tasks.shelf_place.mdp import ShelfPlaceMDP
+from clab.rl.tasks.shelf_place.native import ShelfPlaceMeasurements
 
 
 class TaskBinding(NamedTuple):
@@ -20,4 +32,10 @@ class TaskBinding(NamedTuple):
 
 TASK_BINDINGS = {
     "box_in_bin": TaskBinding(BoxInBinMDP, BOX_CONTEXT_FIELDS, BoxCapture, BoxMeasurements),
+    "banana": TaskBinding(BananaMDP, BANANA_CONTEXT_FIELDS, BananaCapture, BananaMeasurements),
+    "shelf_place": TaskBinding(
+        ShelfPlaceMDP, SHELF_CONTEXT_FIELDS, ShelfPlaceCapture, ShelfPlaceMeasurements
+    ),
+    "knob_turn": TaskBinding(KnobTurnMDP, KNOB_CONTEXT_FIELDS, KnobTurnCapture, KnobTurnMeasurements),
+    "door_open": TaskBinding(DoorOpenMDP, DOOR_CONTEXT_FIELDS, DoorOpenCapture, DoorOpenMeasurements),
 }

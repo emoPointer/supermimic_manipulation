@@ -8,12 +8,14 @@ The geometry modules read task thresholds and landmarks from the vendored KUKA t
 
 ## Binding a training task
 
-`clab.rl.tasks.TASK_BINDINGS` maps a native task name to its MDP, context field
-widths, simulator capture class and native measurement class. The
-`box_in_bin` row is used by both `make_train_env_cfg` and `KukaAdapter`.
-The measurement class supplies task sensors, actor frame noise bounds and
-measured reward terms. The capture reads the task's compiled indices and
-the native success counter into replay. The MDP reconstructs the clean
+`make_train_env_cfg` and `KukaAdapter` use the same five rows in
+`clab.rl.tasks.TASK_BINDINGS`. Each row supplies an MDP, context fields,
+simulator capture and native measurements for box in bin, banana, shelf
+placement, knob turning or door opening. The measurement class supplies task
+sensors, actor noise bounds and measured reward terms. Free-object replay
+stores the native success streak. Hinge replay counts consecutive steps meeting
+the imagined hinge and clearance conditions. The native streak determines
+real termination for all five tasks. The MDP reconstructs the clean
 actor frame from the captured state and advances the five-frame history in
 imagination. Its success hold produces an absorbing terminal. The episode
 time limit truncates real collection and retains the value bootstrap.
@@ -95,6 +97,8 @@ The positive hinge axis is fixture +z. `knob_key_frame` places the moving knob b
 
 Use `knob_transport` while grasped or on mark. It averages `1 − tanh(abs(error) / scale)` at 0.5 and 0.05 rad, so an angle just across ±π receives the same transport as its equivalent wrapped value. Gate reaching on an open hand or a grasp, and keep the closed-on-knob grasp proxy straight-through. Once on mark, stop reaching and reward opening progress. Penalize opening a held knob before it reaches the angular window. Keep the native speed criterion and ten-step success hold, with the shared actor-gradient scaling and action bounds.
 
+The articulated MDP scores the expert's pre-wound wrist directly. For a grasp, both jaws must straddle the knob axis and each must have a pad within 1 mm of the moving grip. The pad-opening band is 57.2 ± 2 mm, set by the flared skirt. Release tests all 12 moving gripper colliders against the base, collar, knob and stripe. To distinguish finger-mesh clearance from overlap of the enclosing boxes, it also projects the convex finger hulls and the knob's circumscribing cylinder onto the jaw, tangent and hinge axes. [WP4b measurements](work_log.md#2026-12-10-jst--wp4b-articulated-mdp-prototypes)
+
 ## Door opening (`door_open`)
 
 | Native target or condition | Tensor counterpart |
@@ -110,6 +114,8 @@ Use `knob_transport` while grasped or on mark. It averages `1 − tanh(abs(error
 **Reset categories.** 0 samples the closed cabinet layout with the robot at home. 1 enters `close` at the end of `pick_descend` with the hand open. 2 enters `swing` at the end of `close` while holding the closed door. 3 is the first crossing of approximately 20° during `swing`, while still grasped. 4 enters `open` at the end of `swing` while holding the pull at approximately 45°. These are the expert's actual phase names. There is no lift or carry phase.
 
 **Imagination shaping.** Use the moving pull's grasp pose for reaching. Pay reaching to an open hand or a jaw grasp on the pull. While held, pay the hinge-distance kernel for progress toward the expert endpoint. Gate the early-open command cost on being held short of the opening threshold. Once open, retire reaching and reward jaw opening, stillness and clearance from the entire cabinet so a policy can back away while the hinge settles. The 40° acceptance threshold and the 45° swing target play different roles. Use the shared straight-through gates and ten-step success hold.
+
+The articulated MDP requires the jaws to straddle the vertical bar, with one pad per jaw within 1 mm of it and opening within 2 mm of its 14.98 mm width. Release tests all 12 moving gripper colliders against the whole cabinet subtree. The four door-frame boxes and all three pull boxes share face normals. Each finger hull is projected once onto those normals and tested against each box's individual extents, including the upper and lower pull returns. For both hinge tasks, opening by 2 mm beyond the grasp width earns the full 0.2 opening reward. Once the hinge meets the angle and speed criteria, whole-fixture clearance earns up to an additional 0.05, increasing linearly from 1 mm to 21 mm. [WP4b measurements](work_log.md#2026-12-10-jst--wp4b-articulated-mdp-prototypes)
 
 ## Validation log · 2026-12-10 JST
 

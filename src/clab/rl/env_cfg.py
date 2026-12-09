@@ -43,7 +43,7 @@ def make_train_env_cfg(
     forced_category=None,
     episode_seeds=None,
 ) -> ManagerBasedRlEnvCfg:
-    """Build box_in_bin for training or evaluation; bank=None supplies native category zero."""
+    """Build a registered KUKA task. With no bank, resets use native category zero."""
     task = load_task(task_name)
     if task.name not in TASK_BINDINGS:
         raise ValueError(f"No SuperMimic training environment defined for {task.name}")
@@ -137,5 +137,9 @@ def make_train_env_cfg(
         is_finite_horizon=False,
         auto_reset=True,
     )
+    if task.name == "shelf_place":
+        # The bowl's many hulls can supply over 100 simultaneous matches to the
+        # shelf support sensor. Give it the task's full nominal contact budget.
+        cfg.sim.contact_sensor_maxmatch = task.nconmax
     install_capture(cfg)
     return cfg

@@ -8,7 +8,9 @@ history and analytic reward/termination. No learned reward head is introduced.
 from __future__ import annotations
 
 import math
+import os
 from contextlib import contextmanager
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -207,6 +209,19 @@ class SuperMimicAgent:
         self._world_model_graph = None
         self._compiled_imagine_step = None
 
+    def _compile_step(self, step):
+        if self.device.type == "cuda":
+            from torch._inductor.runtime.cache_dir_utils import cache_dir
+
+            # The controller replica rounds products before addition. Triton's
+            # default FMA can cross the IK saturation tolerance, and Inductor
+            # can reuse an old binary when only Triton's environment changes.
+            os.environ["TRITON_DEFAULT_FP_FUSION"] = "0"
+            cache = Path(cache_dir())
+            if cache.name != "clab-no-fma":
+                os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache / "clab-no-fma")
+        return torch.compile(step, fullgraph=True, dynamic=False)
+
     def enable_world_model_compile(self, enabled: bool = True) -> None:
         """Compile a fixed-shape fitting step and capture complete CUDA updates.
 
@@ -220,7 +235,7 @@ class SuperMimicAgent:
         # A single update uses the same step eight times. Compile its forward and
         # backward once per input gradient layout without unrolling the whole window.
         self._world_model_fit_call = (
-            torch.compile(self._world_model_fit_step, fullgraph=True, dynamic=False)
+            self._compile_step(self._world_model_fit_step)
             if enabled
             else self._world_model_fit_step
         )
@@ -239,7 +254,7 @@ class SuperMimicAgent:
         if type(enabled) is not bool:
             raise ValueError("Policy-update compilation must be explicitly enabled or disabled")
         self._compiled_imagine_step = (
-            torch.compile(self._imagine_step, fullgraph=True, dynamic=False, mode="default")
+            self._compile_step(self._imagine_step)
             if enabled
             else None
         )
