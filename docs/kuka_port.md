@@ -55,12 +55,19 @@ algorithms/supermimic algorithms/ppo cuda_graphs.py simulation.py logging/ cli/
 
 ### Training-mode controller (`rl/control.py`, `TrainImpAction`, a subclass; vendored files keep upstream behaviour by default)
 
-1. **Per-world stops.** Upstream raises `ImpedanceStop` and halts the whole batch when any world's guard freezes,
-   a braking bound is infeasible or contact is sustained 0.5 s. In training a stop **terminates only that world**:
-   no exception and no host sync; `stopped` (N,) bool is latched on device, the episode ends at the end of the
-   policy step as a failure (`terminated`, not `time_out`) with reward `stop_penalty` (-5). Non-finite IK velocity
-   in a world: that world is zeroed and stopped likewise (use the upstream `graph_flags` device-flag path, never
-   `bool(tensor)` in the step).
+1. **Safety stops: soft in training, hard in evaluation.** Upstream raises `ImpedanceStop` and halts the whole
+   batch when any world's guard freezes, a braking bound is infeasible or contact is sustained 0.5 s. The action
+   term has `stop_mode`:
+   - `"log"` (training): no stop and no termination. The guard does not latch `frozen`, so its wall torques keep
+     acting; the contact governor keeps bounding the spring torque; joint-limit braking stays. Every stop
+     condition is recorded per world in a device flag `would_stop` (cleared at reset) and logged per reset category
+     as `Train/would_stop_rate`. Only a world with non-finite IK velocity is terminated (zero its velocity; upstream
+     `graph_flags` device-flag path). Reason: these soft mechanisms are the real controller's dynamics and stay;
+     the hard stop as an episode end cuts exactly the near-table, near-object exploration a grasp needs, and
+     SuperMimic learns from imagined costs, not from real terminations (`workspace`, `spring_load` below).
+   - `"terminate"` (evaluation, and an optional final fine-tuning): a stop ends only that world, as a failure,
+     with no exception and no host sync. Evaluation always uses it, so a reported success never contains a stop.
+   Never `bool(tensor)` or `.item()` inside the step.
 2. **Null-space posture = home** (`HOME_POSE_DEG`) for every episode, whatever the reset state. On the real robot a
    RUN starts at home, so this is what a deployed policy sees. Upstream sets posture = joint angles at reset.
 3. **Gripper state at reset** comes from the reset state: for a grasped start the tendon target and goal are
@@ -142,12 +149,14 @@ Shared terms, weights per step (20 Hz):
 | `reaching` | mean of `1 - tanh(d / 0.5)` (far) and `1 - tanh(d / 0.05)` (near), `d` = TCP-to-grasp-pose distance (position + 0.05 m/rad x the angle to the expert's grasp rotation, minimized over the object's symmetries); pays only an open hand or a grasp; stops paying once the object is placed | 0.2 |
 | `transport` | mean of `1 - tanh(d / 0.5)` and `1 - tanh(d / 0.05)`, `d` = object-to-goal distance (the expert's goal), while grasped or placed | 0.2 |
 | `success` | native success event (held 0.5 s) | +10 once |
-| `guard` | `sum(relu(1 - margin / band)^2)` over guard margins (TCP box, floors), band = guard's own bands + 2 cm | -0.5 |
-| `spring_saturation` | `sum(relu(|q_cmd - q| K / cap - 0.5)^2)`: the contact governor's load | -0.5 |
-| `stop` | impedance stop (guard freeze, infeasible bound, sustained contact) | -5 once, terminate |
+| `workspace` | `sum(relu(1 - margin / 0.03)^2)` over the guard's TCP x/y/reach margins and the floor margins of links 2-7, flange and tool body. **Not** the fingertip floor or the TCP floor: fingers near the table are how objects are grasped, and the table stops them physically | -0.5 |
+| `spring_load` | `sum_j (relu(load_j - 0.6) / 0.4)^2`, `load_j = |q_cmd - q| K / cap`: the contact governor's load; sustained load >= 1 is what stops the real robot | -0.5 |
 
-`guard` and `spring_saturation` are differentiable in imagination (FK of predicted `q`; `q_cmd = q_des + lead *
-qdot_des` from predicted controller state); they are how imagination sees the real robot's safety stops.
+No stop penalty and no stop termination in training (see "Safety stops"). `workspace` and `spring_load` are
+differentiable in imagination (FK of predicted `q`; `q_cmd = q_des + lead * qdot_des` from predicted controller
+state); they are how imagination sees the real robot's safety stops. Evaluation reports success (stops count as
+failures) and the stop rate separately; if the stop rate exceeds 2 %, raise these two weights first, then add an
+analytic stop predicate to imagination (hard forward, straight-through backward, -5 terminal).
 Imagination-only shaping keeps what `main` learned the hard way (`git show main:docs/supermimic.md`, "Imagined
 reward and success"); apply all of it from the start, not after the failure reappears:
 
@@ -183,29 +192,36 @@ iteration as on `main` (steps per env = 10,240 / num_envs).
 
 ## Tasks and stages
 
-Phase-1 to -4 tasks are the KUKA counterparts of the five `main` tasks; CLab-kuka defines all five.
+**The easy suite first**: CLab's five easy tasks. Three are pick-and-place of a free object onto a fixture; two
+are articulated fixtures (a hinge the gripper turns or swings), where the "object" of the world model is the hinge
+(`q`, `dq`) and its key frame (knob body, door pull bar) follows by forward kinematics of the fixture.
 
-| `main` (ARX) | KUKA task | Horizon | Order |
-| --- | --- | --- | --- |
-| `box_in_bin` | `box_in_bin` | 20 s | 1st (pipeline bring-up) |
-| `lemon` | `banana` | 32 s | 2nd |
-| `square` | `square` | 20 s | 3rd |
-| `mug_hang` | `mug_hang` | 24 s | 3rd |
-| `drawer` | `drawer` | 60 s | 4th |
+| Order | Task | Kind | Horizon | Success (CLab, native) |
+| --- | --- | --- | --- | --- |
+| 1 | `box_in_bin` | free object -> fixture | 20 s | box inside the bin footprint, resting on the floor, touching the bin, at rest, released |
+| 2 | `banana` | free object -> fixture | 32 s | within 5 cm of the plate in xy, height band, banana-plate contact, at rest, released |
+| 3 | `shelf_place` | free object -> fixture | 20 s | bowl over the box top, height within 3 mm, tilt <= 10 deg, supported, at rest, released |
+| 4 | `knob_turn` | articulated (hinge) | 19 s | stripe within +-10 deg of the goal direction, hinge speed <= 0.1 rad/s, released |
+| 5 | `door_open` | articulated (hinge) | 20 s | door angle >= 40 deg, hinge speed <= 0.1 rad/s, released |
+
+Then the medium/hard counterparts of `main`'s tasks (`square`, `mug_hang`, `drawer`), with the same machinery.
 
 Reset categories (`end of X` = snapshot when the expert finishes phase X; pick = approach, descend, close, lift;
-place = carry, hover, lower, release, retreat):
+place = carry, hover, lower, release, retreat; map to each expert's real phase names and document the mapping):
 
-| Task | 0 | 1 | 2 | 3 | 4 | 5 |
-| --- | --- | --- | --- | --- | --- | --- |
-| `box_in_bin` | full task | pre-grasp (end of `descend`) | grasped on table (end of `close`) | grasped in air (end of `lift`) | over the bin (end of `hover`) | |
-| `banana` | full task | pre-grasp | grasped on table | grasped in air | over the plate (end of `hover`) | |
-| `square` | full task | pre-grasp | grasped on table | grasped in air (incl. after the in-air turn) | nut over the peg, aligned (end of `hover`) | nut on the peg, partly lowered (mid `lower`) |
-| `mug_hang` | full task | pre-grasp | grasped on table | grasped in air | pre-thread (end of `carry`) | threaded (end of `thread`) |
-| `drawer` | full task | pre-grasp | grasped on table | pod over the drawer (end of `hover`) | pod released in the drawer (end of `retreat`) | mid push |
+| Task | 0 | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- | --- |
+| `box_in_bin` | full task | pre-grasp (end of `descend`) | grasped on table (end of `close`) | grasped in air (end of `lift`) | over the bin (end of `hover`) |
+| `banana` | full task | pre-grasp | grasped on table | grasped in air | over the plate (end of `hover`) |
+| `shelf_place` | full task | pre-grasp at the rim | rim grasped on table | bowl lifted / carried (end of `lift`, mid carry) | over the box top (end of `hover`) |
+| `knob_turn` | full task | pre-grasp on the knob axis, wrist pre-wound, open | knob grasped (end of `close`) | mid turn (half the required turn) | turned to the goal, still grasped (end of `turn`) |
+| `door_open` | full task | pre-grasp at the pull bar, open | pull bar grasped, door closed | door partly open (~20 deg, mid swing) | door at 45 deg, still grasped (end of swing) |
 
+Category 0 is always the real task: home pose, open gripper, layout from the task's own `randomize`.
 Grasp points and goals for `reaching` / `transport` come from each task's expert (`grasp(ctx)`, `goal(ctx)`), so
-the dense rewards point where the scripted expert goes.
+the dense rewards point where the scripted expert goes. For the articulated tasks `transport` becomes progress of
+the hinge toward its goal (knob: angle to the goal direction; door: opening angle toward 45 deg), with the same far
++ near kernel shape.
 
 ## Hooks in vendored code
 
@@ -223,15 +239,15 @@ Everything else (training-mode controller, posture, gripper reset, stop handling
 
 | WP | Scope | Depends on | Acceptance |
 | --- | --- | --- | --- |
-| 0 | Branch skeleton: delete ARX code, vendor the sim-domain core, pyproject (`uv sync` works), CLab's unit tests that apply (layering adapted, placement, task helpers, registry) pass, `clab expert <task>` runs | - | For box_in_bin, banana, square, mug_hang, drawer: scripted-expert success on seeds 0..63 is identical to CLab-kuka's (same per-seed outcome), compiled-model fingerprints equal |
+| 0 | Branch skeleton: delete ARX code, vendor the sim-domain core, pyproject (`uv sync` works), CLab's unit tests that apply (layering adapted, placement, task helpers, registry) pass, `clab expert <task>` runs | - | For the easy suite (box_in_bin, banana, shelf_place, knob_turn, door_open) and square, mug_hang, drawer: scripted-expert success on seeds 0..63 is identical to CLab-kuka's (same per-seed outcome), compiled-model fingerprints equal |
 | A | Kinematics + setpoint replica + guard margins (`rl/kinematics.py`) | - (prototype against CLab-kuka's package) | tolerances above; tests |
-| B | `TrainImpAction`, substep CUDA graphs with the imp controller, throughput benchmark on the 4090 | - (prototype as a subclass against CLab-kuka) | per-world stop works (forced guard breach in one world ends only it); graph replay bitwise equal to eager over 50 steps; table of steps/s and memory for 512..4096 worlds, box_in_bin and mug_hang |
-| C | Reset-bank collector + restore + validation, box_in_bin first, then the other four | WP0 for integration | per-category acceptance rate and counts; restored grasped states keep the object for 0.5 s in >= 95 % |
+| B | `TrainImpAction`, substep CUDA graphs with the imp controller, throughput benchmark on the 4090 | - (prototype as a subclass against CLab-kuka) | `stop_mode="log"`: a forced guard breach in one world flags `would_stop` there only, walls keep acting, nothing terminates; `"terminate"`: it ends only that world; graph replay bitwise equal to eager over 50 steps; table of steps/s and memory for 512..4096 worlds, box_in_bin, banana and door_open |
+| C | Reset-bank collector + restore + validation, box_in_bin first, then the rest of the easy suite | WP0 for integration | per-category acceptance rate and counts; restored grasped states keep the object for 0.5 s in >= 95 % |
 | 1 | Training env (`rl/env_cfg.py`, terms, DR) | 0, B | env steps with all terms finite; reward and success logged per category |
 | 2 | KUKA SuperMimic adapter + box_in_bin MDP | 0, A, 1 | `clab train supermimic --task box_in_bin --smoke` passes; native observation rebuild error <= 1e-5; candidate agreement rates reported |
 | 3 | box_in_bin full training + evaluation | 2, C | held-out success per category; category 0 success with CLab eval seeds 10,000,000 + i |
-| 4 | banana, square, mug_hang | 3 | as 3 |
-| 5 | drawer; one-step latency option; real-robot export of the actor | 4 | as 3 |
+| 4 | banana, shelf_place, knob_turn, door_open (the rest of the easy suite) | 3 | as 3 |
+| 5 | square, mug_hang, drawer; one-step latency option; real-robot export of the actor | 4 | as 3 |
 
 ## Evaluation
 
