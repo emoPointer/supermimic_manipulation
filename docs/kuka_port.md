@@ -190,6 +190,32 @@ phase 1; a one-step latency option comes in phase 5 (eval100-v2 has it). The con
 model and replay; expected 2,048). One training run at a time on the GPU. Collection of 10,240 transitions per
 iteration as on `main` (steps per env = 10,240 / num_envs).
 
+### Performance gate (before any full training run)
+
+No full training run starts before one complete SuperMimic iteration on the 4090 has been profiled and optimized
+(WP-P). Measure the iteration as collection (env steps, resets, observation/reward/capture), world-model update,
+imagination + actor update, critic update, logging; then fix the largest items. Required, in this order of
+expected payoff:
+
+1. **Env step without launch overhead or host syncs**: the whole decimation loop (impedance controller + physics)
+   as substep CUDA graphs (`--cuda-graph-mode substeps`), no `.item()`/`bool(tensor)`/CPU copies inside a step, the
+   reset path off the CPU where it costs (the cabinet damping's `mj_fullM` loop), each step's FK computed once and
+   shared by observations, rewards and capture.
+2. **The float64 controller on a GPU with 1/64-rate FP64**: profile FK, Jacobian, the batched 6x7 SVD, guard and
+   cabinet per host cycle. Evaluation keeps the upstream code. If the SVD dominates, training may use the exact
+   algebraic equivalent `J^T (J J^T + lambda^2 I)^-1` (only the smallest singular value sets `lambda`, from the 6x6
+   Gram matrix) solved by Cholesky, provided per-step parity with upstream is <= 1e-9 rad in `q_des` and 1,000-step
+   trajectories show no drift beyond 1e-6.
+3. **Imagination and updates compiled**: `torch.compile` the imagined transition (kinematics, analytic fields,
+   world model, reward, observation advance) and the world-model loss, static shapes, no recompiles after warm-up
+   (log recompilations); BF16 autocast for MLPs, TF32 matmuls, fused Adam; logging reductions every N iterations,
+   not per step.
+4. **Batch sizes and `num_envs`** chosen for throughput under 21 GB, from measurements.
+
+Acceptance: a before/after table of seconds per iteration by phase; compile warm-up time; peak memory; and the
+first 50 iterations' world-model loss with the optimizations on vs off on the same seed agree within run-to-run
+noise.
+
 ## Tasks and stages
 
 **The easy suite first**: CLab's five easy tasks. Three are pick-and-place of a free object onto a fixture; two
@@ -245,7 +271,8 @@ Everything else (training-mode controller, posture, gripper reset, stop handling
 | C | Reset-bank collector + restore + validation, box_in_bin first, then the rest of the easy suite | WP0 for integration | per-category acceptance rate and counts; restored grasped states keep the object for 0.5 s in >= 95 % |
 | 1 | Training env (`rl/env_cfg.py`, terms, DR) | 0, B | env steps with all terms finite; reward and success logged per category |
 | 2 | KUKA SuperMimic adapter + box_in_bin MDP | 0, A, 1 | `clab train supermimic --task box_in_bin --smoke` passes; native observation rebuild error <= 1e-5; candidate agreement rates reported |
-| 3 | box_in_bin full training + evaluation | 2, C | held-out success per category; category 0 success with CLab eval seeds 10,000,000 + i |
+| P | Performance gate: profile and optimize one full iteration (see "Performance gate") | 2, B | before/after table by phase; parity of the loss curves; recommended `num_envs` and batch sizes |
+| 3 | box_in_bin full training + evaluation | 2, C, P | held-out success per category; category 0 success with CLab eval seeds 10,000,000 + i |
 | 4 | banana, shelf_place, knob_turn, door_open (the rest of the easy suite) | 3 | as 3 |
 | 5 | square, mug_hang, drawer; one-step latency option; real-robot export of the actor | 4 | as 3 |
 
