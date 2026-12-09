@@ -283,6 +283,27 @@ Everything else (training-mode controller, posture, gripper reset, stop handling
 | 4 | banana, shelf_place, knob_turn, door_open (the rest of the easy suite) | 3 | as 3 |
 | 5 | square, mug_hang, drawer; one-step latency option; real-robot export of the actor | 4 | as 3 |
 
+## Experiments
+
+### E1: collection without action noise (maintainer request)
+
+On `main` collection adds Gaussian noise (`action_noise` 0.1, all seven raw axes) to the deterministic actor for
+the whole run. Hypothesis: after the world-model-only phase the noise hurts more than it helps on this cell: noise
+on the raw gripper flips its binary decision when the command is near 0 and drops held objects, and the data then
+differ from the deterministic policy that is evaluated. During the world-model-only phase the noise stays: the
+actor is a fixed random initialization with near-zero outputs, so noise-free data would show the world model almost
+no action variation, and the action derivatives the policy is later optimized through would be unidentified.
+
+- Runner settings: `action_noise` (default 0.1) for the world-model-only phase and
+  `action_noise_after_model_phase` (default: equal to `action_noise`).
+- Runs (box_in_bin, same seed, bank, budget and settings otherwise): **E1-A** 0.1 throughout (`main`'s default);
+  **E1-B** 0.1 during the world-model-only phase, 0 after. If E1-B wins on success but its world model's
+  validation loss on fresh data degrades, add **E1-C**: noise on the six pose axes only, the gripper noise-free.
+- Compare every 1,000 iterations: held-out success per category and category 0 on CLab's eval seeds; world-model
+  8-step validation loss; `Model/candidate_{surrogate_only,native_only}_rate`; imagined vs native reward gap;
+  `would_stop` rate; collection success (with E1-B this is the deterministic policy's own success on the training
+  bank).
+
 ## Evaluation
 
 `clab eval policy --task T --checkpoint ... --bank held_out.pt`: complete episodes per reset category with the
