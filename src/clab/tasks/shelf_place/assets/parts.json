@@ -1,0 +1,338 @@
+{
+ "shelf": {
+  "file": "print/shelf.stl",
+  "rgba": [
+   0.62,
+   0.4,
+   0.25,
+   1.0
+  ],
+  "colliders": [
+   {
+    "type": "box",
+    "size": [
+     0.076055,
+     0.085165,
+     0.06274
+    ],
+    "pos": [
+     0.0,
+     0.0,
+     0.06274
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "type": "box",
+    "size": [
+     0.077555,
+     0.08816500000000001,
+     0.00832
+    ],
+    "pos": [
+     0.0015,
+     0.0,
+     0.1338
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "type": "box",
+    "size": [
+     0.008,
+     0.025,
+     0.0065
+    ],
+    "pos": [
+     0.08405499999999999,
+     0.0,
+     0.03137
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "type": "box",
+    "size": [
+     0.008,
+     0.025,
+     0.0065
+    ],
+    "pos": [
+     0.08405499999999999,
+     0.0,
+     0.09411
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  ],
+  "extents_mm": [
+   168.1,
+   176.3,
+   142.1
+  ],
+  "volume_cm3": 3726.96,
+  "infill": 0.25,
+  "note": "real wooden box, clamped to the table",
+  "mass": 1.0,
+  "com": [
+   0.0006522777912895253,
+   -1.0913777480595157e-18,
+   0.07141740219384735
+  ],
+  "inertia": [
+   [
+    0.004120789392953043,
+    3.906066987229538e-20,
+    -7.35602557265144e-06
+   ],
+   [
+    3.906066987229538e-20,
+    0.003660399506408178,
+    -3.082927234184753e-19
+   ],
+   [
+    -7.35602557265144e-06,
+    -3.082927234184753e-19,
+    0.004392666360740337
+   ]
+  ],
+  "depth": 0.15211,
+  "width": 0.17033,
+  "top_z": 0.14212,
+  "top_size": [
+   0.15511,
+   0.17633000000000001
+  ],
+  "top_x": 0.0015
+ },
+ "bowl": {
+  "file": "print/bowl.stl",
+  "rgba": [
+   0.68,
+   0.76,
+   0.86,
+   1.0
+  ],
+  "colliders": [
+   {
+    "type": "cylinder",
+    "size": [
+     0.028325,
+     0.0015,
+     0.0
+    ],
+    "pos": [
+     0.0,
+     0.0,
+     0.0015
+    ],
+    "quat": [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_1.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_2.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_3.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_4.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_5.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_6.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_7.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_8.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_9.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_10.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_11.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_12.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_13.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_14.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_15.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_16.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_17.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_18.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_19.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_20.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_21.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_22.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_23.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_24.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_25.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_26.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_27.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_28.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_29.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_30.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_31.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_32.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_33.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_34.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_35.stl"
+   },
+   {
+    "type": "mesh",
+    "file": "collision/bowl_36.stl"
+   }
+  ],
+  "extents_mm": [
+   115.0,
+   115.0,
+   59.1
+  ],
+  "volume_cm3": 52.04,
+  "infill": 0.25,
+  "note": "real bowl",
+  "mass": 0.07,
+  "com": [
+   -4.069301598941644e-18,
+   -5.425735465255525e-18,
+   0.027903223752773564
+  ],
+  "inertia": [
+   [
+    0.00010106813611118652,
+    -2.373759266049291e-21,
+    -1.032202357834445e-20
+   ],
+   [
+    -2.373759266049291e-21,
+    0.00010106813611118652,
+    -1.0597685749726874e-20
+   ],
+   [
+    -1.032202357834445e-20,
+    -1.0597685749726874e-20,
+    0.00015373812123394253
+   ]
+  ],
+  "rim_r": 0.05665,
+  "height": 0.05906,
+  "wall": 0.0025,
+  "floor": 0.003,
+  "foot_r": 0.028325
+ }
+}

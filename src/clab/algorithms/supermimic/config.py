@@ -22,6 +22,7 @@ class SuperMimicConfig:
     wm_batch_size: int = 2048
     policy_batch_size: int = 4096
     learning_rate: float = 2e-4
+    optimizer: str = "muon"
     gamma: float = 0.99
     lambda_return: float = 0.95
     critic_epochs: int = 5
@@ -48,6 +49,8 @@ class SuperMimicConfig:
         self.validate()
 
     def validate(self) -> None:
+        if self.optimizer not in ("muon", "adam"):
+            raise ValueError("optimizer must be 'muon' or 'adam'")
         if self.amp not in ("none", "bf16"):
             raise ValueError("amp must be 'none' or 'bf16'")
         if type(self.tf32) is not bool:

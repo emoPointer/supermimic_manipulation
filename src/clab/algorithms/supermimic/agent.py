@@ -22,6 +22,51 @@ def _finite(name: str, value: torch.Tensor) -> None:
         raise FloatingPointError(f"SuperMimic non-finite {name}")
 
 
+class _MuonAndAdamW:
+    """Step and checkpoint the two optimizers for one network or ensemble."""
+
+    def __init__(self, model, learning_rate, betas):
+        mlps = model.nets if isinstance(model, WorldModelEnsemble) else (model.net,)
+        hidden_weights = [
+            layer.weight for mlp in mlps for layer in mlp[:-1] if isinstance(layer, nn.Linear)
+        ]
+        hidden_set = set(hidden_weights)
+        self.muon = torch.optim.Muon(
+            hidden_weights,
+            lr=learning_rate,
+            momentum=0.95,
+            nesterov=True,
+            ns_steps=5,
+            adjust_lr_fn="match_rms_adamw",
+            weight_decay=0,
+        )
+        self.adamw = torch.optim.AdamW(
+            [param for param in model.parameters() if param not in hidden_set],
+            lr=learning_rate,
+            betas=betas,
+            weight_decay=0,
+        )
+
+    @property
+    def param_groups(self):
+        return self.muon.param_groups + self.adamw.param_groups
+
+    def zero_grad(self, *, set_to_none):
+        self.muon.zero_grad(set_to_none=set_to_none)
+        self.adamw.zero_grad(set_to_none=set_to_none)
+
+    def step(self):
+        self.muon.step()
+        self.adamw.step()
+
+    def state_dict(self):
+        return {"muon": self.muon.state_dict(), "adamw": self.adamw.state_dict()}
+
+    def load_state_dict(self, state):
+        self.muon.load_state_dict(state["muon"])
+        self.adamw.load_state_dict(state["adamw"])
+
+
 @contextmanager
 def _fixed_parameters(*modules):
     """Freeze weights, not input derivatives, and restore flags even on failure."""
@@ -94,11 +139,15 @@ class SuperMimicAgent:
         self.critic = Critic(
             mdp.critic_dim, cfg.critic_hidden, cfg.normalizer_max_count, amp=cfg.amp
         ).to(self.device)
-        self.wm_optimizer = torch.optim.Adam(self.wm.parameters(), lr=cfg.learning_rate)
-        self.policy_optimizer = torch.optim.Adam(
-            self.policy.parameters(), lr=cfg.learning_rate, betas=(0.9, 0.95)
-        )
-        self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=cfg.learning_rate)
+
+        def optimizer(model, betas=(0.9, 0.999)):
+            if cfg.optimizer == "adam":
+                return torch.optim.Adam(model.parameters(), lr=cfg.learning_rate, betas=betas)
+            return _MuonAndAdamW(model, cfg.learning_rate, betas)
+
+        self.wm_optimizer = optimizer(self.wm)
+        self.policy_optimizer = optimizer(self.policy, betas=(0.9, 0.95))
+        self.critic_optimizer = optimizer(self.critic)
         self.world_model_updates = self.policy_updates = 0
         # Device-side validity of every world-model update since construction.
         self._world_model_ok = torch.ones((), dtype=torch.bool, device=self.device)
@@ -231,7 +280,7 @@ class SuperMimicAgent:
         """One WM step; ``env_range`` keeps held-out validation worlds out of fitting.
 
         An ensemble fits every member on its own minibatch (members share no
-        parameters, so one Adam step equals independent steps) and clips each
+        parameters, so one optimizer step equals independent steps) and clips each
         member's gradient separately. Validity (finite predictions, errors, loss
         and gradient norm, some valid target) accumulates on the device, so
         successive updates queue without host synchronization; the caller runs
@@ -477,7 +526,7 @@ class SuperMimicAgent:
         }
 
     def load_state_dict(self, state: dict) -> None:
-        """Restore parameter/Adam state; caller must validate task/config contracts."""
+        """Restore model and optimizer states; the caller validates the task and config."""
         expected = set(self.state_dict())
         if set(state) != expected:
             raise ValueError(f"Agent checkpoint keys differ: {set(state) ^ expected}")

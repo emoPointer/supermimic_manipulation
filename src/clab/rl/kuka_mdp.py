@@ -1,0 +1,358 @@
+"""The differentiable SuperMimic transition and deployable actor frame for the KUKA cell.
+
+Use `mdp.inputs(s, a, c)` for the dynamics network and `mdp.integrate(s, delta, a, c)`
+for its endpoint. The environment and replay own the measured plant and native success.
+Positions are metres in iiwa_link_0, angles radians, velocities per second. Relative
+commands and object rotation increments are left-multiplied in base axes.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from clab.cell.control import POLICY_DT, imp_action_cfg
+from clab.rl.kinematics import (
+    IiwaKinematics,
+    SetpointState,
+    _rotation_from_vector,
+    gripper_target_step,
+    guard_margins,
+    propagate_setpoint,
+    relative_target,
+    spring_load,
+    workspace_margins,
+)
+
+
+class Fields:
+    """Ordered, half-open column slices of a packed per-world tensor."""
+
+    def __init__(self, widths):
+        self.widths = dict(widths)
+        self.slices = {}
+        self.size = 0
+        for name, width in self.widths.items():
+            self.slices[name] = slice(self.size, self.size + width)
+            self.size += width
+
+    def get(self, values, name):
+        return values[..., self.slices[name]]
+
+    def pack(self, values):
+        return torch.cat([values[name].flatten(1) for name in self.slices], -1)
+
+    def contract(self):
+        return {name: [part.start, part.stop] for name, part in self.slices.items()}
+
+
+PREDICTED_FIELDS = (
+    ("arm_q", 7),
+    ("arm_dq", 7),
+    ("gripper_q", 8),
+    ("gripper_dq", 8),
+    ("object_position", 3),
+    ("object_rotation", 6),
+    ("object_velocity", 6),
+    ("q_des", 7),
+    ("qdot_des", 7),
+    ("command_velocity", 7),
+)
+MODEL_FIELDS = PREDICTED_FIELDS + (
+    ("setpoint_position", 3),
+    ("setpoint_rotation", 6),
+    ("setpoint_velocity", 6),
+    ("gripper_target", 1),
+)
+STATE_FIELDS = MODEL_FIELDS + (("previous_action", 7), ("clock", 1), ("success_count", 1))
+STATE = Fields(STATE_FIELDS)
+COMMAND_FIELDS = (
+    ("setpoint_translation", 3),
+    ("setpoint_turn", 3),
+    ("new_setpoint_velocity", 6),
+    ("new_gripper_target", 1),
+    ("relative_delta", 6),
+    ("commands_open", 1),
+)
+
+
+def matrix_to_six(rotation):
+    return rotation[..., :, :2].mT.flatten(-2)
+
+
+def six_to_matrix(six):
+    x = F.normalize(six[..., :3], dim=-1)
+    y = F.normalize(six[..., 3:] - (x * six[..., 3:]).sum(-1, keepdim=True) * x, dim=-1)
+    return torch.stack((x, y, torch.linalg.cross(x, y)), -1)
+
+
+def rotation_vector(rotation):
+    """Principal axis-angle via the largest quaternion component, including near half turns."""
+    xx, xy, xz = rotation[..., 0, :].unbind(-1)
+    yx, yy, yz = rotation[..., 1, :].unbind(-1)
+    zx, zy, zz = rotation[..., 2, :].unbind(-1)
+    # Each row is the same unit quaternion scaled by four times one component.
+    rows = torch.stack(
+        (
+            torch.stack((1 + xx + yy + zz, zy - yz, xz - zx, yx - xy), -1),
+            torch.stack((zy - yz, 1 + xx - yy - zz, xy + yx, xz + zx), -1),
+            torch.stack((xz - zx, xy + yx, 1 - xx + yy - zz, yz + zy), -1),
+            torch.stack((yx - xy, xz + zx, yz + zy, 1 - xx - yy + zz), -1),
+        ),
+        -2,
+    )
+    index = rows.diagonal(dim1=-2, dim2=-1).argmax(-1)
+    quat = rows.gather(-2, index[..., None, None].expand(*index.shape, 1, 4)).squeeze(-2)
+    quat = F.normalize(quat, dim=-1)
+    quat = torch.where(quat[..., :1] < 0, -quat, quat)
+    half_angle = torch.atan2(torch.linalg.vector_norm(quat[..., 1:], dim=-1), quat[..., 0])
+    return 2 * quat[..., 1:] / torch.sinc(half_angle[..., None] / torch.pi)
+
+
+def _pose_in(p, rotation, origin, basis):
+    # Three-component column dot products must keep FP32 accuracy when the MLP
+    # enables TF32. A rounded product near pi can flip an entire axis-angle vector.
+    position = (basis * (p - origin).unsqueeze(-1)).sum(-2)
+    relative_rotation = (basis.unsqueeze(-1) * rotation.unsqueeze(-2)).sum(-3)
+    return torch.cat((position, rotation_vector(relative_rotation)), -1)
+
+
+def actor_frame(
+    object_p, object_R, fixture_p, fixture_R, previous_action, arm_q, driver_angle, tcp_p, tcp_R
+):
+    """Build one 39-D frame from base-frame poses, measured tendon angle and last raw action.
+
+    A training observation term can supply the measured TCP site directly. Imagination
+    supplies FK at the predicted joints. History holds five complete frames oldest first.
+    """
+    return torch.cat(
+        (
+            _pose_in(object_p, object_R, fixture_p, fixture_R),
+            previous_action,
+            arm_q,
+            driver_angle,
+            tcp_p,
+            rotation_vector(tcp_R),
+            _pose_in(object_p, object_R, tcp_p, tcp_R),
+            _pose_in(fixture_p, fixture_R, tcp_p, tcp_R),
+        ),
+        -1,
+    )
+
+
+class KukaMDP:
+    """Free-object KUKA rollout. Tasks supply a one-step candidate and dense manipulation reward."""
+
+    action_dim = 7
+    gripper_action_index = 6
+    obs_dim = 5 * 39
+    reward_matches_native = False
+    state = STATE
+    delta = Fields(
+        (name, 3 if name == "object_rotation" else width) for name, width in PREDICTED_FIELDS
+    )
+    state_dim = state.size
+    delta_dim = delta.size
+
+    def __init__(self, gripper, context_fields, *, max_steps=400, required_steps=10, action_cfg=None):
+        self.gripper = gripper
+        self.context = context_fields
+        self.max_steps = max_steps
+        self.required_steps = required_steps
+        self.cfg = imp_action_cfg(input_mode="relative") if action_cfg is None else action_cfg
+        self.context_dim = context_fields.size
+        self.input = Fields((*MODEL_FIELDS, *COMMAND_FIELDS, *context_fields.widths.items()))
+        self.input_dim = self.input.size
+        self.critic_dim = self.state_dim + self.context_dim + self.obs_dim
+        self.error_floor = torch.full((self.delta_dim,), 1e-2)
+        for name in ("object_position", "object_rotation"):
+            self.error_floor[self.delta.slices[name]] = 1e-3
+
+    def _command(self, s, a):
+        g = self.state.get
+        # Match the real action term throughout the ten host cycles, including its
+        # precision on the final approach to a target.
+        dtype = self.cfg.dtype
+        stored = g(s, "setpoint_rotation").to(dtype)
+        if dtype == torch.float32:
+            # The controller accumulates roundoff. Its two measured columns
+            # are part of the ramp state; only the missing column is reconstructed.
+            x, y = stored.split(3, dim=-1)
+            rotation = torch.stack((x, y, torch.linalg.cross(x, y)), dim=-1)
+        else:
+            rotation = six_to_matrix(stored)
+        old = SetpointState(
+            g(s, "setpoint_position").to(dtype),
+            rotation,
+            g(s, "setpoint_velocity").to(dtype),
+        )
+        scale = (self.cfg.position_scale, self.cfg.orientation_scale)
+        p, rot = relative_target(g(s, "arm_q").to(dtype), a, scale)
+        new = propagate_setpoint(old, p, rot, self.cfg)
+        tendon = gripper_target_step(g(s, "gripper_target"), a[..., 6:7])
+        return old, new, tendon
+
+    def inputs(self, s, a, c):
+        old, new, tendon = self._command(s, a)
+        pose = a[..., :6].clamp(-1, 1)
+        raw = a[..., 6:7]
+        soft = raw.sigmoid()
+        opened = (raw >= 0).to(raw.dtype) + (soft - soft.detach())
+        return torch.cat(
+            (
+                s[..., : self.state.slices["previous_action"].start],
+                (new.position - old.position).to(s.dtype),
+                rotation_vector(new.rotation @ old.rotation.mT).to(s.dtype),
+                new.velocity.to(s.dtype),
+                tendon,
+                self.cfg.position_scale * pose[..., :3],
+                self.cfg.orientation_scale * pose[..., 3:],
+                opened,
+                c,
+            ),
+            -1,
+        )
+
+    def targets(self, s, s1):
+        rot = self.state.slices["object_rotation"]
+        end = self.state.slices["command_velocity"].stop
+        turn = rotation_vector(six_to_matrix(s1[..., rot]) @ six_to_matrix(s[..., rot]).mT)
+        return torch.cat(
+            (
+                s1[..., : rot.start] - s[..., : rot.start],
+                turn,
+                s1[..., rot.stop : end] - s[..., rot.stop : end],
+            ),
+            -1,
+        )
+
+    def state_error(self, pred, target):
+        return self.targets(target, pred)
+
+    def integrate(self, s, delta, a, c):
+        rot = self.state.slices["object_rotation"]
+        turn = self.delta.slices["object_rotation"]
+        end = self.state.slices["command_velocity"].stop
+        rotation = _rotation_from_vector(delta[..., turn]) @ six_to_matrix(s[..., rot])
+        _, new, tendon = self._command(s, a)
+        count = self.state.get(s, "success_count")
+        provisional = torch.cat(
+            (
+                s[..., : rot.start] + delta[..., : turn.start],
+                matrix_to_six(rotation),
+                s[..., rot.stop : end] + delta[..., turn.stop :],
+                new.position.to(s.dtype),
+                matrix_to_six(new.rotation).to(s.dtype),
+                new.velocity.to(s.dtype),
+                tendon,
+                a,
+                self.state.get(s, "clock") + 1,
+                count,
+            ),
+            -1,
+        )
+        next_count = self._candidate(provisional, c).unsqueeze(-1) * (count + 1)
+        return torch.cat((provisional[..., :-1], next_count), -1)
+
+    def observe(self, s, c):
+        g, h = self.state.get, self.context.get
+        q = g(s, "arm_q")
+        return actor_frame(
+            g(s, "object_position"),
+            six_to_matrix(g(s, "object_rotation")),
+            h(c, "fixture_position"),
+            six_to_matrix(h(c, "fixture_rotation")),
+            g(s, "previous_action"),
+            q,
+            self.gripper.driver_angle(g(s, "gripper_q")),
+            *IiwaKinematics.tcp_pose(q),
+        )
+
+    def advance_obs(self, obs, s1, a, c):
+        return torch.cat((obs[..., 39:], self.observe(s1, c)), -1)
+
+    def critic_features(self, s, c, obs):
+        return torch.cat((s, c, obs), -1)
+
+    @staticmethod
+    def _gate(margin, scale=0.01):
+        soft = torch.sigmoid(margin / scale)
+        return (margin >= 0).to(margin.dtype) + (soft - soft.detach())
+
+    def _band(self, value, low, high, scale):
+        return self._gate(value - low, scale) * self._gate(high - value, scale)
+
+    @staticmethod
+    def _commands_open(a):
+        raw = a[..., 6]
+        # A correct decision stops receiving a cost gradient past the one-unit margin.
+        soft = (raw + 1).clamp_min(0) * 0.5
+        return (raw >= 0).to(raw.dtype) + (soft - soft.detach())
+
+    @staticmethod
+    def _commands_closed(a):
+        raw = a[..., 6]
+        soft = (1 - raw).clamp_min(0) * 0.5
+        return (raw < 0).to(raw.dtype) + (soft - soft.detach())
+
+    def _stable(self, s):
+        v = self.state.get(s, "object_velocity")
+        return self._gate(0.03 - torch.linalg.vector_norm(v[..., :3], dim=-1)) * self._gate(
+            0.5 - torch.linalg.vector_norm(v[..., 3:], dim=-1)
+        )
+
+    @staticmethod
+    def action_bound_cost(a):
+        """SuperMimicAgent subtracts this hook once per imagined step (weight per second)."""
+        pose = (a[..., :6].abs() - 1).relu().square().sum(-1)
+        gripper = (a[..., 6].abs() - 3).relu().square()
+        return (0.05 * POLICY_DT) * (pose + gripper)
+
+    def _candidate(self, s, c):
+        raise NotImplementedError
+
+    def _task_reward(self, s, a, s1, c):
+        raise NotImplementedError
+
+    def reward(self, s, a, s1, c):
+        g = self.state.get
+        q = g(s1, "arm_q")
+        margins = workspace_margins(guard_margins(q).margins)
+        workspace = (1 - margins / 0.03).relu().square().sum(-1)
+        load = spring_load(q, g(s1, "q_des"), g(s1, "qdot_des"))
+        spring = ((load - 0.6).relu() / 0.4).square().sum(-1)
+        previous = g(s, "success_count").squeeze(-1)
+        count = self._candidate(s1, c) * (previous + 1)
+        reached = self._gate(count - self.required_steps, 0.5)
+        success = reached.detach() + 0.02 * (reached - reached.detach())
+        # Even when reward() receives a captured native endpoint, diagnose the surrogate.
+        event = success * (previous < self.required_steps)
+        reward = (
+            self._task_reward(s, a, s1, c)
+            + 10 * event
+            - 1e-4 * a.square().sum(-1)
+            - 1e-3 * (a - g(s, "previous_action")).square().sum(-1)
+            - 1e-2 * g(s1, "arm_dq").square().sum(-1)
+            - 0.5 * (workspace + spring)
+        )
+        # An episode time limit truncates real collection; its value is bootstrapped.
+        return reward, success
+
+    def contract(self):
+        return {
+            "task": self.task,
+            "reward_mode": "imagined_endpoint",
+            "state_dim": self.state_dim,
+            "context_dim": self.context_dim,
+            "input_dim": self.input_dim,
+            "delta_dim": self.delta_dim,
+            "action_dim": self.action_dim,
+            "obs_dim": self.obs_dim,
+            "critic_dim": self.critic_dim,
+            "state_fields": self.state.contract(),
+            "context_fields": self.context.contract(),
+            "input_fields": self.input.contract(),
+            "delta_fields": self.delta.contract(),
+            "max_steps": self.max_steps,
+            "required_steps": self.required_steps,
+        }

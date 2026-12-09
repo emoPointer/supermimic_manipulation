@@ -1,1 +1,0 @@
-"""Reusable scene fixtures."""

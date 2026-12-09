@@ -1,0 +1,141 @@
+"""Compose native KUKA physics, reset banks and state-based policy signals.
+
+Build `ManagerBasedRlEnv(make_train_env_cfg("box_in_bin", 8), device="cpu")`.
+Set play=True for nominal dynamics, clean observations and per-world hard stops.
+Arm commands are relative TCP deltas in iiwa_link_0 (metres and radians after
+scaling). The environment and SuperMimic use rewards per 50 ms policy step.
+"""
+
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import torch
+from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
+from mjlab.managers.recorder_manager import RecorderTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.managers.termination_manager import TerminationTermCfg
+from mjlab.utils.noise.noise_cfg import UniformNoiseCfg
+
+from clab.cell import names
+from clab.cell.control import DECIMATION, imp_action_cfg, imp_robot_cfg, sim_cfg
+from clab.cell.scene import make_scene_cfg
+from clab.env.make import _root_body
+from clab.env.task import contact_sensor
+from clab.rl import terms
+from clab.rl.adapter import install_capture
+from clab.rl.control import TrainImpActionCfg
+from clab.rl.randomization import randomize_dynamics
+from clab.rl.resets import ResetFromBank, maintain_layout_pool, prepare_layout_pool
+from clab.rl.tasks import TASK_BINDINGS
+from clab.tasks import load_task
+
+
+def make_train_env_cfg(
+    task_name: str,
+    num_envs: int = 1,
+    bank: str | Path | None = None,
+    play: bool = False,
+    *,
+    seed: int = 0,
+    forced_category=None,
+    episode_seeds=None,
+) -> ManagerBasedRlEnvCfg:
+    """Build box_in_bin for training or evaluation; bank=None supplies native category zero."""
+    task = load_task(task_name)
+    if task.name not in TASK_BINDINGS:
+        raise ValueError(f"No SuperMimic training environment defined for {task.name}")
+    scene = make_scene_cfg(
+        num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
+    )
+    props = task.entities()
+    sensors = [
+        contact_sensor(f"robot_{name}", ("robot", names.ROOT_BODY), (name, _root_body(props[name])))
+        for name in task.objects
+    ]
+    measurements = TASK_BINDINGS[task_name].measurements
+    sensors.extend(measurements.sensors())
+    scene = replace(
+        scene,
+        entities={**scene.entities, "robot": imp_robot_cfg(scene.entities["robot"]), **props},
+        sensors=(*sensors, *task.sensors),
+    )
+
+    mode, dtype = ("terminate", torch.float64) if play else ("log", torch.float32)
+    action = TrainImpActionCfg(
+        **vars(imp_action_cfg(input_mode="relative", dtype=dtype)), stop_mode=mode
+    )
+    reset = EventTermCfg(
+        func=ResetFromBank,
+        mode="reset",
+        params=dict(
+            task=task,
+            bank_path=bank,
+            category=forced_category,
+            seed=seed,
+            episode_seeds=episode_seeds,
+        ),
+    )
+    events = {"reset_from_bank": reset}
+    if not play:
+        events["dynamics"] = EventTermCfg(
+            func=randomize_dynamics, mode="startup", params={"seed": seed}
+        )
+    events["prepare_layout_pool"] = EventTermCfg(func=prepare_layout_pool, mode="startup")
+    events["maintain_layout_pool"] = EventTermCfg(func=maintain_layout_pool, mode="step")
+    amplitude = measurements.noise
+    frame = ObservationTermCfg(
+        func=terms.actor_observation,
+        params={"task_name": task.name},
+        history_length=5,
+        noise=UniformNoiseCfg(n_min=tuple(-x for x in amplitude), n_max=amplitude),
+    )
+    cfg = ManagerBasedRlEnvCfg(
+        seed=seed,
+        scene=scene,
+        actions={"arm": action},
+        events=events,
+        observations={
+            "actor": ObservationGroupCfg(terms={"frame": frame}, enable_corruption=not play),
+            "critic": ObservationGroupCfg(
+                terms={
+                    "features": ObservationTermCfg(
+                        func=terms.critic_observation, params={"task_name": task.name}
+                    )
+                }
+            ),
+        },
+        rewards={
+            "action_l2": RewardTermCfg(func=terms.action_l2, weight=-1e-4),
+            "action_rate": RewardTermCfg(func=terms.action_rate, weight=-1e-3),
+            "joint_vel": RewardTermCfg(func=terms.joint_vel, weight=-1e-2),
+            "reaching": RewardTermCfg(
+                func=terms.reaching, params={"task_name": task.name}, weight=0.2
+            ),
+            "transport": RewardTermCfg(
+                func=terms.transport, params={"task_name": task.name}, weight=0.2
+            ),
+            "success": RewardTermCfg(func=terms.success_reward, weight=10.0),
+            "workspace": RewardTermCfg(func=terms.workspace_cost, weight=-0.5),
+            "spring_load": RewardTermCfg(func=terms.spring_cost, weight=-0.5),
+        },
+        terminations={
+            "success": TerminationTermCfg(
+                func=terms.TrainingSuccess, params={"predicate": task.success}
+            ),
+            "impedance_stopped": TerminationTermCfg(func=terms.hard_stop),
+            "nonfinite": TerminationTermCfg(func=terms.nonfinite),
+            "time_out": TerminationTermCfg(func=terms.expired, time_out=True),
+        },
+        recorders={"episode": RecorderTermCfg(func=terms.EpisodeOutcomes)},
+        sim=sim_cfg(nconmax=task.nconmax, njmax=task.njmax),
+        decimation=DECIMATION,
+        episode_length_s=task.horizon_s,
+        scale_rewards_by_dt=False,
+        is_finite_horizon=False,
+        auto_reset=True,
+    )
+    install_capture(cfg)
+    return cfg

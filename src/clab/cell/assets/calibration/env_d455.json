@@ -1,0 +1,59 @@
+{
+ "setup": "eye_to_hand",
+ "camera": {
+  "model": "D455",
+  "name": "Intel RealSense D455",
+  "serial": "343622300603",
+  "firmware": "5.16.0.1"
+ },
+ "parent_frame": "iiwa_link_0",
+ "image_topic": "/d455/color/image_raw",
+ "parent_from_optical": [
+  [
+   -0.01041656003764957,
+   0.8030147587777534,
+   -0.5958680998862826,
+   0.8530950235131556
+  ],
+  [
+   0.9991430390016666,
+   -0.015513778384182109,
+   -0.03837330184856247,
+   0.01073413777689101
+  ],
+  [
+   -0.04005849337526873,
+   -0.5957571819670775,
+   -0.8021650062444452,
+   0.45762842264995823
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "optical_axes": "colour optical (x right, y down, z forward)",
+ "intrinsics": {
+  "width": 1280,
+  "height": 720,
+  "fx": 644.03125,
+  "fy": 643.4440307617188,
+  "ppx": 644.85302734375,
+  "ppy": 353.58880615234375,
+  "model": "distortion.inverse_brown_conrady",
+  "coeffs": [
+   -0.055609330534935,
+   0.06421833485364914,
+   0.00015911555965431035,
+   0.0009567462257109582,
+   -0.020880578085780144
+  ]
+ },
+ "holdout_translation_rms_mm": 0.6906738522826739,
+ "holdout_rotation_rms_deg": 0.25206437463499415,
+ "views": 32,
+ "chain_rms_px": 1.181,
+ "source": "outputs/kuka_fri/hand_eye/env2/solution/hand_eye_result.json (2026-11-02, ChArUco 7x7, hand_eye_solve.py --board-scale 1 1.006667); re-calibrated after the D455 was knocked on 2026-11-02 (pitched ~2 deg); the 2026-10-30 record is outputs/kuka_fri/hand_eye/env1/solution/env_d455_asset_20261030.json"
+}

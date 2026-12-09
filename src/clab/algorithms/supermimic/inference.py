@@ -1,31 +1,16 @@
-"""Strict actor-only loading for task-contracted state-based SuperMimic policies.
+"""Load the deterministic KUKA actor and its running observation normalizer.
 
-Loading is read-only: no world model, optimizer, capture hook or simulator step is
-created. Evaluation keeps native task resets, actions and success accounting. Only
-the actor's interface must match the current task model; imagination-only settings
-(surrogate reward and success, world-model state) may differ, unlike resume.
+Use `load_policy(env, checkpoint, task_name="box_in_bin")(env.obs_buf)` with
+a clean evaluation environment. Actions are relative TCP commands in base axes
+and a binary gripper command. The evaluator owns resets and success accounting.
 """
 
-from copy import deepcopy
 from pathlib import Path
 
 import torch
 
-from clab.contracts import checkpoint_environment, validate_environment_contract
-
 from .config import SuperMimicConfig
 from .networks import ACTOR_INPUT_NORMALIZATION, Policy
-
-# Task-model contract entries that define the actor's interface.
-ACTOR_CONTRACT_KEYS = (
-    "task",
-    "obs_dim",
-    "action_dim",
-    "actor_history",
-    "coordinates",
-    "binding",
-    "world_model_action",
-)
 
 
 class SuperMimicPolicy:
@@ -53,49 +38,17 @@ class SuperMimicPolicy:
         return action
 
 
-def load_policy(
-    env,
-    checkpoint: Path,
-    *,
-    mdp_contract: dict,
-    task_name: str,
-    training_env_config: Path | None = None,
-):
-    """Validate saved environment/model semantics, then load actor weights only."""
-    checkpoint = Path(checkpoint).expanduser().resolve(strict=True)
-    saved_environment, _ = checkpoint_environment(checkpoint, training_env_config)
-    comparison_cfg = deepcopy(env.cfg)
-    # The common evaluator validates training settings before disabling actor
-    # noise. Preserve that existing evaluation allowance without mutating env.cfg.
-    corruption = saved_environment.get("observations", {}).get("actor", {}).get("enable_corruption")
-    if corruption not in ("true", "false"):
-        raise ValueError("Saved actor corruption setting must be explicit")
-    comparison_cfg.observations["actor"].enable_corruption = corruption == "true"
-    validate_environment_contract(saved_environment, comparison_cfg)
-    if not isinstance(mdp_contract, dict) or mdp_contract.get("task") != task_name:
-        raise ValueError("SuperMimic requires the selected task's explicit model contract")
-    obs_dim, action_dim = mdp_contract.get("obs_dim"), mdp_contract.get("action_dim")
-    if any(type(value) is not int or value < 1 for value in (obs_dim, action_dim)):
-        raise ValueError("SuperMimic task-model dimensions must be positive integers")
-    if (
-        env.observation_manager.group_obs_dim["actor"] != (obs_dim,)
-        or env.action_manager.total_action_dim != action_dim
-    ):
-        raise ValueError(
-            "SuperMimic task-model observation/action dimensions differ from the environment"
-        )
+def load_policy(env, checkpoint: Path, *, task_name: str):
+    """Restore the deterministic actor and its saved observation normalizer for evaluation."""
+    obs_dim, = env.observation_manager.group_obs_dim["actor"]
+    action_dim = env.action_manager.total_action_dim
     state = torch.load(checkpoint, map_location=env.device, weights_only=True)
     if not isinstance(state, dict) or state.get("algorithm") != "supermimic":
         raise ValueError("Expected an explicit SuperMimic checkpoint")
     if state.get("task") != task_name:
         raise ValueError("Checkpoint/current SuperMimic task mismatch")
     if state.get("actor_input_normalization") != ACTOR_INPUT_NORMALIZATION:
-        raise ValueError("This actor requires matching PPO observation normalization")
-    saved_contract = state.get("mdp_contract")
-    if not isinstance(saved_contract, dict) or any(
-        saved_contract.get(key) != mdp_contract.get(key) for key in ACTOR_CONTRACT_KEYS
-    ):
-        raise ValueError("Checkpoint/current SuperMimic actor interface mismatch")
+        raise ValueError("This actor requires the saved observation normalization")
     if not isinstance(state.get("config"), dict):
         raise ValueError("SuperMimic checkpoint requires its algorithm configuration")
     config = SuperMimicConfig(**state["config"])

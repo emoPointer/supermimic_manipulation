@@ -1,27 +1,53 @@
-"""``clab resets collect``: collect a task's reset bank; ``pregrasp`` derives a category."""
+"""Collect KUKA expert states from 20 Hz trajectories and save a validated reset bank.
 
-from __future__ import annotations
+    clab resets collect --task box_in_bin --per-category 4000 --out banks/box_in_bin/train.pt
 
-import argparse
+A completed bank replaces the batch checkpoint at OUT.partial. Use --resume to
+continue an interrupted collection. Poses are in iiwa_link_0, in metres and radians.
+"""
 
-from clab.tasks.registry import load_task, task_names
+import itertools
+from pathlib import Path
 
-
-def collect(argv: list[str], prog: str) -> None:
-    """Dispatch to the task's own collector, which defines the remaining options."""
-    parser = argparse.ArgumentParser(prog=prog, add_help=False)
-    parser.add_argument("--task", choices=task_names())
-    args, rest = parser.parse_known_args(argv)
-    if args.task is None:
-        tasks = ", ".join(task_names())
-        print(f"usage: {prog} --task {{{tasks}}} --output NEW_BANK.pt [task options]")
-        print(f"Run '{prog} --task TASK --help' for a task's collection options.")
-        raise SystemExit(0 if {"-h", "--help"} & set(rest) else 2)
-    load_task(args.task).module("collect").main(rest, prog=f"{prog} --task {args.task}")
+from clab.tasks import TIERS
 
 
-def pregrasp(argv: list[str], prog: str) -> None:
-    """Append the open-gripper pre-grasp category to a bank collected without it."""
-    from clab.tasks.pregrasp import main
+def add_arguments(parser):
+    """Configure the `clab resets collect` subcommand."""
+    parser.add_argument("--task", required=True, choices=TIERS["easy"])
+    parser.add_argument("--per-category", type=int, required=True)
+    parser.add_argument("--seed-start", type=int, default=0)
+    parser.add_argument("--num-envs", type=int, default=64, choices=range(1, 513), metavar="1..512")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--gpu-lock", type=Path, help="Override the shared benchmark lock path")
+    parser.add_argument("--resume", action="store_true", help="Continue from OUT.partial")
 
-    main(argv, prog=prog)
+
+def run(args):
+    """Collect or resume a bank and publish its checkpoint at the requested path."""
+    import torch
+
+    from clab.rl.collect import collect
+    from clab.rl.reset_categories import categories_for
+
+    if args.per_category < 1:
+        raise ValueError("--per-category must be positive")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    partial = args.out.with_suffix(args.out.suffix + ".partial")
+    initial = torch.load(partial, weights_only=True) if args.resume else None
+    first = initial["meta"]["seeds"][-1] + 1 if initial else args.seed_start
+    bank = collect(
+        args.task,
+        categories_for(args.task),
+        itertools.count(first),
+        args.num_envs,
+        args.device,
+        per_category=args.per_category,
+        checkpoint=partial,
+        initial=initial,
+        gpu_lock=args.gpu_lock,
+    )
+    partial.replace(args.out)
+    count = sum(len(s["seed"]) for s in bank["states"].values())
+    print(f"{args.out}: {count} rows, {count / bank['meta']['wall_s']:.2f} states/s", flush=True)

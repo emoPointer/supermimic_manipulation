@@ -1,0 +1,197 @@
+"""Capture the KUKA plant, impedance memory and episode context for SuperMimic.
+
+Before stepping, call `adapter = KukaAdapter(env)` or `state, context = capture_state(env)`.
+For training, call `install_capture(cfg)` before constructing the env and use a
+native success termination exposing its counter and candidate. The bare CLab
+expert env has no termination term; an env-local recorder tracks its native
+predicate after sensing and clears the hold on reset.
+
+All sampled values stay on the simulation device. Position and angular/linear
+velocity are in iiwa_link_0 (m, rad, s); CoMs are body-local, principal inertias
+are kg m², and payload is the added mass in kg. Collection runs without autograd.
+"""
+
+from __future__ import annotations
+
+import torch
+from mjlab.managers.metrics_manager import MetricsTermCfg
+from mjlab.managers.recorder_manager import RecorderManager, RecorderTerm, RecorderTermCfg
+
+from clab.env.make import success_steps
+from clab.rl.kuka_mdp import Fields, KukaMDP
+from clab.rl.tasks import TASK_BINDINGS
+
+__all__ = ["Fields", "KukaAdapter", "KukaMDP", "NativeSuccessHold", "capture_state", "install_capture"]
+
+
+class NativeSuccessHold(RecorderTerm):
+    """The native consecutive-step counter, shared with termination or the expert recorder."""
+
+    @torch.inference_mode(False)
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.required_steps = success_steps()
+        self.counter = torch.zeros(env.num_envs, dtype=torch.int32, device=env.device)
+        self.candidate = torch.zeros_like(self.counter, dtype=torch.bool)
+
+    def __call__(self, env, predicate):
+        self.candidate.copy_(predicate(env) & (env.episode_length_buf > 0))
+        self.counter.copy_(torch.where(self.candidate, self.counter + 1, 0))
+        return self.counter >= self.required_steps
+
+    def reset(self, env_ids):
+        self.counter[env_ids] = 0
+        self.candidate[env_ids] = False
+
+    def record_post_step(self):
+        self(self._env, self.cfg.params["predicate"])
+
+    def record_post_reset(self, env_ids):
+        self.reset(env_ids)
+
+
+def _success_hold(env, task):
+    if "success" in env.termination_manager.active_terms:
+        return env.termination_manager.get_term_cfg("success").func
+    # make_env() has no success term. Use its post-sense evaluation timing even
+    # when a caller only samples a subset of transitions.
+    key = "kuka_success_hold"
+    recorder = env.recorder_manager
+    if key not in recorder:
+        cfg = RecorderTermCfg(func=NativeSuccessHold, params={"predicate": task.success})
+        if recorder.active_terms:
+            recorder._terms[key] = NativeSuccessHold(cfg, env)
+        else:
+            env.recorder_manager = RecorderManager({key: cfg}, env)
+    return env.recorder_manager.get_term(key)
+
+
+def _task(env):
+    events = env.cfg.events
+    reset = events["reset_from_bank"] if "reset_from_bank" in events else events["reset"]
+    return reset.params["task"]
+
+
+def _binding(env):
+    if not hasattr(env, "_kuka_mdp_capture"):
+        task = _task(env)
+        env._kuka_mdp_capture = TASK_BINDINGS[task.name].capture(env, _success_hold(env, task))
+    return env._kuka_mdp_capture
+
+
+@torch.no_grad()
+def capture_state(env):
+    """Return independent float32 (state, context) snapshots of all parallel worlds."""
+    binding = _binding(env)
+    return binding.state(), binding.context()
+
+
+class _TransitionCapture:
+    def __init__(self, cfg, env):
+        self.step = -1
+        env._kuka_transition = self
+
+    @torch.no_grad()
+    def __call__(self, env):
+        binding = _binding(env)
+        self.state = binding.state()
+        self.native_candidate = binding.success.candidate.clone()
+        self.overflow = env.sim.data.overflow.clone()
+        self.step = env.common_step_counter
+        return self.native_candidate.float()
+
+
+def install_capture(cfg):
+    """Snapshot integrated state and the native candidate before mjlab can autoreset."""
+    if cfg.auto_reset and cfg.terminations:
+        cfg.metrics["transition_capture"] = MetricsTermCfg(func=_TransitionCapture, reduce="last")
+
+
+class KukaAdapter:
+    """SuperMimic runner interface for the active KUKA task and its pre-autoreset endpoint."""
+
+    def __init__(self, env, **imagination):
+        self.env = env
+        self.before_reset = None
+        if env.cfg.auto_reset and env.termination_manager.active_terms:
+            if (
+                not hasattr(env, "_kuka_transition")
+                or "success" not in env.termination_manager.active_terms
+            ):
+                raise ValueError(
+                    "Training with autoreset requires install_capture(cfg) and native success"
+                )
+            self.before_reset = env._kuka_transition
+        self.binding = _binding(env)
+        task = _task(env)
+        # The native expert CLI adds ten seconds to its unused env timeout.
+        # For its bare scene, use the actual benchmark horizon.
+        horizon = (
+            env.max_episode_length
+            if env.termination_manager.active_terms
+            else round(task.horizon_s / env.step_dt)
+        )
+        self.mdp = TASK_BINDINGS[task.name].mdp(
+            self.binding.gripper,
+            self.binding.context_fields,
+            max_steps=horizon,
+            action_cfg=self.binding.arm.cfg,
+            required_steps=self.binding.success.required_steps,
+            **imagination,
+        )
+
+    @property
+    def native_candidate(self):
+        return self.binding.success.candidate
+
+    def read(self):
+        return capture_state(self.env)
+
+    @property
+    def step_overflow(self):
+        """MuJoCo Warp overflow bits for the integrated endpoint, before any autoreset."""
+        if self.before_reset is None:
+            return self.env.sim.data.overflow
+        return self.before_reset.overflow
+
+    @torch.no_grad()
+    def post_step(self):
+        # A manual-reset or termination-free env still contains the integrated
+        # endpoint after step(). Only active autoreset can destroy that state.
+        snapshot = self.before_reset
+        if snapshot is None:
+            return self.binding.state()
+        if snapshot.step != self.env.common_step_counter:
+            raise RuntimeError("No pre-autoreset snapshot for the current step")
+        return snapshot.state.clone()
+
+    def candidate_comparison(self, post, context):
+        snapshot = self.before_reset
+        native = self.native_candidate if snapshot is None else snapshot.native_candidate
+        return self.mdp._candidate(post, context).detach() > 0.5, native.clone()
+
+    def validate_observation(self, state, context, observations, *, atol=1e-5):
+        """Check the newest deployable frame, including the sampled actor noise bounds.
+
+        The native term reads the TCP site and tendon directly. Calling its clean
+        function leaves mjlab's five-frame history and its noise generator untouched.
+        """
+        if observations.shape != (len(state), self.mdp.obs_dim):
+            raise ValueError(f"Expected a ({len(state)}, {self.mdp.obs_dim}) actor history")
+        predicted = self.mdp.observe(state, context)
+        newest = observations[..., -predicted.shape[-1] :]
+        actor = self.env.cfg.observations.get("actor")
+        reference = newest
+        if actor is not None and actor.enable_corruption:
+            frame = actor.terms["frame"]
+            reference = frame.func(self.env, **frame.params)
+            residual = newest - reference
+            noise = frame.noise
+            low = newest.new_tensor(noise.n_min)
+            high = newest.new_tensor(noise.n_max)
+            if not bool(((residual >= low - atol) & (residual <= high + atol)).all()):
+                raise RuntimeError("Actor frame exceeds configured observation noise bounds")
+        error = (predicted - reference).abs().amax().item()
+        if not error <= atol:
+            raise RuntimeError(f"Actor frame max absolute error {error:.9g} exceeds {atol}")
+        return error

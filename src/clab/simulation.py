@@ -1,16 +1,18 @@
-"""Simulation helpers shared by the training workflows."""
+"""Capture the training cell's impedance cycles and physics substeps in CUDA graphs.
+
+Use ``configure_cuda_graph(env, "substeps")`` before the first training reset.
+Graph capture owns the substep loop; the environment still computes observations,
+termination and reset. The cell uses metres, radians, seconds and the iiwa base frame.
+"""
 
 from __future__ import annotations
 
 import dataclasses
-import hashlib
-import inspect
 import types
 from contextlib import contextmanager
 
 import torch
 import warp as wp
-from mjlab.envs import ManagerBasedRlEnv
 from mjlab.sim.sim_data import TorchArray, WarpBridge, _contains_warp_arrays
 
 from clab.cuda_graphs import SegmentedGraph
@@ -21,8 +23,6 @@ MODES = ("auto", "plain", "substeps")
 # contact) and physics is unchanged. Every other overflow bit drops contacts or
 # constraints, so that world's physics is no longer trustworthy.
 CONTACT_MATCH_OVERFLOW = 1 << 6
-# ManagerBasedRlEnv.step of mjlab 1.5.3, which _step_with_substep_graph mirrors.
-_MJLAB_STEP_SHA256 = "5608d76da560356fc8be7d95dd11a49c564c67eee0ad5520cee7e57b89ce6a14"
 
 
 def configure_cuda_graph(env, mode: str) -> dict:
@@ -63,24 +63,27 @@ def configure_cuda_graph(env, mode: str) -> dict:
 def capture_substeps(env) -> dict:
     """Replay the decimation loop of ``env.step`` from CUDA graphs.
 
-    Per policy step the loop runs ``decimation`` times: action terms (the OSC),
-    actuator controls, ``mujoco_warp.step`` and entity/sensor updates, thousands
-    of small kernel launches. One substep is captured, as graph segments around
-    the eager eigendecompositions of :func:`clab.cuda_graphs.graph_break`, and
-    ``env.step`` replays it ``decimation`` times; the kernels, memory and order
-    are unchanged. (Capturing all substeps would keep every substep's
-    ``mujoco_warp`` scratch allocations alive at once.) Host-side effects of the
-    loop (the substep counter, sensor cache invalidation) are applied after the
-    replays. Physics advances by one policy step and one substep during capture;
-    callers reset afterwards.
+    Capture one FRI host cycle (5 ms), with the SVD as an eager break. The first
+    physics tick computes FK, guard, IK and pushes the cabinet packet. Every tick
+    applies its phase's cabinet torque and advances the plant by 1 ms. Reusing
+    this schedule ten times per policy step keeps one Warp physics workspace:
+    each cabinet phase launches the same plain physics graph. Warmup and capture
+    each advance one host cycle; reset afterwards.
     """
-    _check_capturable(env)
     sim = env.sim
+    arm = env.action_manager.get_term("arm")
+    cycles, tail = divmod(env.cfg.decimation, arm._host_substeps)
+    assert tail == 0 and arm._phase == 0, "Capture must span whole impedance host cycles"
     histories = [
         sensor._history_state
         for sensor in env.scene.sensors.values()
         if getattr(sensor, "_history_state", None) is not None
     ]
+
+    graph = SegmentedGraph(env.device)
+
+    def physics():
+        wp.capture_launch(sim.step_graph, graph.warp_stream)
 
     def substep():
         # Contact history rolls into a new tensor every substep; a graph would keep
@@ -88,7 +91,7 @@ def capture_substeps(env) -> dict:
         start = [dict(history) for history in histories]
         env.action_manager.apply_action()
         env.scene.write_data_to_sim()
-        sim.step()
+        graph.reuse(physics)
         env.scene.update(dt=env.physics_dt)
         env.metrics_manager.compute_substep()
         for history, tensors in zip(histories, start, strict=True):
@@ -96,94 +99,37 @@ def capture_substeps(env) -> dict:
                 tensor.copy_(history[key])
                 history[key] = tensor
 
-    def loop():
-        for _ in range(env.cfg.decimation):
+    def host_cycle():
+        for _ in range(arm._host_substeps):
             substep()
 
-    graph = SegmentedGraph(env.device)
     for bridge in (sim.data, sim.model):
         _wrap_arrays(bridge)
-    before = _tensor_addresses(env)
-    with _capturable_writes(sim):
+    with _capturable_writes():
         # Loads every kernel and initializes cuSOLVER before capture.
-        graph.run_eagerly(loop)
-        graph.capture(substep)
+        graph.run_eagerly(host_cycle)
+        graph.capture(host_cycle)
     torch.cuda.synchronize(env.device)
     warp_stream = wp.get_stream(sim.wp_device).cuda_stream
     for bridge in (sim.data, sim.model):
         _check_arrays(bridge, warp_stream)
-    after = _tensor_addresses(env)
-    moved = sorted(path for path, address in before.items() if after.get(path) != address)
-    if moved:
-        raise RuntimeError(f"The decimation loop rebinds tensors a graph cannot follow: {moved}")
     env._clab_substep_graph = graph
-    env._clab_warp_stream = torch.cuda.ExternalStream(
-        wp.get_stream(sim.wp_device).cuda_stream, device=env.device
-    )
+    env._clab_host_cycles = cycles
     env.step = types.MethodType(_step_with_substep_graph, env)
     for sensor in env.scene.sensors.values():
         sensor._invalidate_cache()
     print(
-        f"Substep CUDA Graph active ({graph.graphs} segments per substep, "
-        f"{env.cfg.decimation} substeps per policy step)",
+        f"Substep CUDA Graph active ({graph.graphs} segments, {graph.eager_ops} eager SVD, "
+        f"{graph.reused_graphs} shared physics graph replays per host cycle, "
+        f"{cycles} cycles per policy step)",
         flush=True,
     )
     return {
-        "segments_per_substep": graph.graphs,
-        "eager_per_substep": len(graph.steps) - graph.graphs,
+        "segments_per_host_cycle": graph.graphs,
+        "eager_per_host_cycle": graph.eager_ops,
+        "physics_replays_per_host_cycle": graph.reused_graphs,
+        "cycles_per_step": cycles,
     }
-
-
-def _check_capturable(env):
-    if type(env).step is not ManagerBasedRlEnv.step:
-        raise ValueError("Substep graphs mirror ManagerBasedRlEnv.step; this env overrides it")
-    source = inspect.getsource(ManagerBasedRlEnv.step)
-    if hashlib.sha256(source.encode()).hexdigest() != _MJLAB_STEP_SHA256:
-        raise ValueError("mjlab's ManagerBasedRlEnv.step changed; update _step_with_substep_graph")
-    if env.sim.nan_guard.enabled:
-        raise ValueError("The NaN guard copies state on the host every physics step")
-    if getattr(env.metrics_manager, "_substep_term_indices", None):
-        raise ValueError("Per-substep metrics keep host-side counters")
-    for name, entity in env.scene.entities.items():
-        for actuator in entity._actuators:
-            if getattr(actuator, "_delay_buffer", None) is not None:
-                raise ValueError(f"{name}: delayed actuators are not supported in substep graphs")
-
-
-def _tensor_addresses(env) -> dict:
-    """Device addresses of the tensors the decimation loop's objects hold.
-
-    A captured graph reads and writes fixed addresses; an attribute rebound to a
-    new tensor inside the loop would silently fall out of the replay.
-    """
-    addresses = {}
-
-    def visit(path, value, depth):
-        if torch.is_tensor(value):
-            addresses[path] = value.data_ptr()
-        elif depth < 3 and isinstance(value, dict):
-            for key, item in value.items():
-                visit(f"{path}[{key!r}]", item, depth + 1)
-        elif depth < 3 and isinstance(value, (list, tuple)):
-            for index, item in enumerate(value):
-                visit(f"{path}[{index}]", item, depth + 1)
-        elif depth < 3 and dataclasses.is_dataclass(value) and not isinstance(value, type):
-            for field in dataclasses.fields(value):
-                visit(f"{path}.{field.name}", getattr(value, field.name), depth + 1)
-
-    def members(path, owner):
-        for name, value in vars(owner).items():
-            visit(f"{path}.{name}", value, 1)
-
-    for name, term in env.action_manager._terms.items():
-        members(f"action:{name}", term)
-    for name, entity in env.scene.entities.items():
-        members(f"entity:{name}.data", entity.data)
-        for index, actuator in enumerate(entity._actuators):
-            members(f"entity:{name}.actuator[{index}]", actuator)
-    for name, sensor in env.scene.sensors.items():
-        members(f"sensor:{name}", sensor)
-    return addresses
 
 
 def _wrap_arrays(bridge):
@@ -221,8 +167,8 @@ def _check_arrays(bridge, warp_stream):
 
 
 @contextmanager
-def _capturable_writes(sim):
-    """During capture: eager physics kernels, and TorchArray writes on the capture stream.
+def _capturable_writes():
+    """Issue TorchArray writes on the same capture stream as action kernels.
 
     TorchArray writes on Warp's stream; captured, they must be issued on the
     capture stream, in the same order relative to the kernels that read them.
@@ -233,20 +179,20 @@ def _capturable_writes(sim):
         self._tensor[idx] = value
 
     TorchArray.__setitem__ = direct
-    sim.use_cuda_graph = False
     try:
         yield
     finally:
-        sim.use_cuda_graph = True
         TorchArray.__setitem__ = setitem
 
 
 def _replay_substeps(env):
-    stream = torch.cuda.current_stream(env.device)
-    stream.wait_stream(env._clab_warp_stream)
-    for _ in range(env.cfg.decimation):
-        env._clab_substep_graph.replay()
-    env._clab_warp_stream.wait_stream(stream)
+    graph = env._clab_substep_graph
+    caller = torch.cuda.current_stream(env.device)
+    graph.stream.wait_stream(caller)
+    with torch.cuda.stream(graph.stream):
+        for _ in range(env._clab_host_cycles):
+            graph.replay()
+    caller.wait_stream(graph.stream)
     env._sim_step_counter += env.cfg.decimation
     for sensor in env.scene.sensors.values():
         sensor._invalidate_cache()

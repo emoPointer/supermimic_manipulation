@@ -7,7 +7,6 @@ __pycache__/
 .DS_Store
 *.egg-info/
 MUJOCO_LOG.TXT
-tests/
 datasets/
 banks/
 logs/

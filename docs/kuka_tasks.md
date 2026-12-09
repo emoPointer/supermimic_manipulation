@@ -1,10 +1,22 @@
 # KUKA easy-suite task geometry
 
-`proto/task_geometry.py` supplies the expert targets, exact state-based conditions and contact approximations for imagination. Poses are in `iiwa_link_0`, positions in metres, hinge and wrist angles in radians, quaternions in wxyz order, and rotations are local-to-base matrices. Each input batch has one row per world. For example, `position, rotation = box_grasp_pose(box_pos, box_quat)`. A position-only object goal returns `(position, None)`.
+`clab.rl.task_geometry` and each `clab.rl.tasks.<name>.geometry` module supply the expert targets, exact state-based conditions and contact approximations for imagination. Poses are in `iiwa_link_0`, positions in metres, hinge and wrist angles in radians, quaternions in wxyz order, and rotations are local-to-base matrices. Each input batch has one row per world. For example, `position, rotation = box_grasp_pose(box_pos, box_quat)`. A position-only object goal returns `(position, None)`.
 
-The prototype reads task thresholds and landmarks from the installed CLab-kuka package. `part_boxes` compiles the manifest's colliders with MuJoCo and returns centres, half extents and orientation matrices in the part frame. Each primitive box is exact. Meshes and round primitives use an enclosing oriented box per collider. `part_boxes_on` caches them on the caller's device. Four pad boxes come from gripper FK, in left-1, left-2, right-1, right-2 order. The validation supplies their measured MuJoCo poses and compiled half extents. The pad tuple is `(world_centres[N,4,3], world_rotations[N,4,3,3], half_extents[4,3])`.
+The geometry modules read task thresholds and landmarks from the vendored KUKA tasks. `part_boxes` compiles the manifest's colliders with MuJoCo and returns centres, half extents and orientation matrices in the part frame. Each primitive box is exact. Meshes and round primitives use an enclosing oriented box per collider. `part_boxes_on` caches them on the caller's device. Four pad boxes come from gripper FK, in left-1, left-2, right-1, right-2 order. The validation supplies their measured MuJoCo poses and compiled half extents. The pad tuple is `(world_centres[N,4,3], world_rotations[N,4,3,3], half_extents[4,3])`.
 
 `pad_gaps_at_pose` checks the six face normals and nine edge cross products of an oriented-box pair. Its signed gap gives a lower bound on Euclidean clearance for separated boxes. The release proxy uses the smallest gap to all relevant pieces and requires **more than 1 mm**. Native release senses the entire robot subtree. None of the five easy tasks has a support-force or penetration threshold. The three free-object tasks use contact detection for support. The hinge tasks use a release contact test.
+
+## Binding a training task
+
+`clab.rl.tasks.TASK_BINDINGS` maps a native task name to its MDP, context field
+widths, simulator capture class and native measurement class. The
+`box_in_bin` row is used by both `make_train_env_cfg` and `KukaAdapter`.
+The measurement class supplies task sensors, actor frame noise bounds and
+measured reward terms. The capture reads the task's compiled indices and
+the native success counter into replay. The MDP reconstructs the clean
+actor frame from the captured state and advances the five-frame history in
+imagination. Its success hold produces an absorbing terminal. The episode
+time limit truncates real collection and retains the value bootstrap.
 
 ## Shared use in imagination
 
@@ -139,24 +151,15 @@ Each confusion entry counts world-steps. “Both true” and “both false” gi
 
 The combined surrogate added zero candidate steps across these expert traces. It missed 110 native-positive candidate steps across the five tasks. For the knob, each world had one native-released sample immediately after contact ended before the 1 mm proxy passed. On the shelf, the held bowl's tilt and the wall hull enclosures distinguish the release region used for shaping from the stricter final candidate. These counts characterize expert trajectories. Other policies can also put the wrist or another unmodelled robot link in contact with the object.
 
-From the worktree root, the following commands reproduce the capture and print the full pose, hinge, geometry and confusion reports. The sibling interpreter supplies the KUKA package. The capture command writes one tensor file per task under the ignored `runs/` directory. The standalone comparison can be repeated on the same files.
+Run from the branch root. Capture writes post-action tensors under `runs/wpd/`.
 
 ```bash
-cd proto
-KUKA_PYTHON=../../CLab-kuka/.venv/bin/python
-export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-mkdir -p ../runs/wpd
-tasks=(box_in_bin banana shelf_place knob_turn door_open)
-for task in "${tasks[@]}"; do
-  "$KUKA_PYTHON" test_task_geometry.py capture "$task" --worlds 32 --first-seed 0 \
-    --out "../runs/wpd/$task.pt" || exit 1
+mkdir -p runs/wpd
+for task in box_in_bin banana shelf_place knob_turn door_open; do
+  uv run python tests/test_task_geometry.py capture "$task" --worlds 32 --first-seed 0 --out "runs/wpd/$task.pt" || exit 1
 done
-records=(../runs/wpd/{box_in_bin,banana,shelf_place,knob_turn,door_open}.pt)
-"$KUKA_PYTHON" test_task_geometry.py compare "${records[@]}"
-"$KUKA_PYTHON" test_task_geometry.py compare --device cuda "${records[@]}"
-export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
-"$KUKA_PYTHON" -m pytest -q -p no:cacheprovider test_task_geometry.py
-"$KUKA_PYTHON" -c 'import torch, pytest; torch.set_default_device("cuda"); raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", "test_task_geometry.py"]))'
+uv run python tests/test_task_geometry.py compare runs/wpd/{box_in_bin,banana,shelf_place,knob_turn,door_open}.pt
+uv run pytest -q tests/test_task_geometry.py
 ```
 
-Eight tests passed on CPU and eight on CUDA, covering float32 gradients for random and degenerate inputs, jaw symmetry, exact hinge boundaries, separating axes and reuse of cached collider tensors after inference. `ruff check src proto` passed.
+In the prototype, eight tests passed on CPU and eight on CUDA, covering float32 gradients for random and degenerate inputs, jaw symmetry, exact hinge boundaries, separating axes and reuse of cached collider tensors after inference.
