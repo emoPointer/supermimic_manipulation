@@ -89,7 +89,8 @@ def door_contact_margins(fixture_pos, fixture_quat, hinge_q, pads, mesh_bounds=N
     body = door_body_pose(fixture_pos, fixture_quat, hinge_q)
     cabinet = fixture_pos, quat_matrix(fixture_quat)
     fixed = pad_gaps_at_pose(
-        pads, cabinet, _door_boxes(("carcass", "display"), fixture_pos.device, fixture_pos.dtype)
+        pads, cabinet, _door_boxes(("carcass", "display"), fixture_pos.device, fixture_pos.dtype),
+        aligned=True,
     )
     dial = _cylinder_gaps(pads, cabinet, part_boxes_on("door_open", "dial", fixture_pos))
     moving = _door_boxes(("door", "handle"), fixture_pos.device, fixture_pos.dtype)
@@ -102,7 +103,7 @@ def door_contact_margins(fixture_pos, fixture_quat, hinge_q, pads, mesh_bounds=N
         hull_gaps = (
             torch.maximum(lower.unsqueeze(-2) - centre, centre - upper.unsqueeze(-2)) - half
         ).amax(-1)
-    swung = pad_gaps_at_pose(pads, body, moving, hull_gaps)
+    swung = pad_gaps_at_pose(pads, body, moving, hull_gaps, aligned=True)
     return {"released": torch.stack((fixed, dial, swung)).amin(dim=(0, -1)) - 0.001}
 
 

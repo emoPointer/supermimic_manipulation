@@ -1481,3 +1481,29 @@ sets `TRITON_DEFAULT_FP_FUSION=0` before compilation, as required for the
 controller replica. Masked normalizer updates convert the articulated
 double-precision training targets to FP32 before accumulating moments, as
 the row-wise normalizer did.
+
+## 2026-12-10 JST — shared articulated geometry for policy gradients
+
+The articulated reward and candidate now use the same POST hand FK, hinge
+geometry and signed release margin. The collision calculation retains every
+pad, box, separating axis and original tie derivative. On the door, six
+fixed boxes share one set of assembly axes and seven swinging boxes share
+the other, so the calculation can reuse the pad-axis projections across
+each assembly. The detached PRE grasp condition needs no derivative.
+
+Both sides of the comparison used the new 6D observations. In a CPU replay
+of 753 recorded transitions per hinge against `61fe296`, the features,
+plant and controller endpoints, success streaks, release margin, rewards,
+terminals and actor frames all matched exactly. There were 14 positive knob
+candidates and 25 positive door candidates. In 16-step differentiation from
+32 recorded starts per hinge, every step reward, termination, final state,
+actor history and discounted return matched. Relative policy-gradient L2
+differences were 1.34e-7 for knob and 8.25e-8 for door. All five tasks' 8-step
+supervised losses also matched exactly on 32 recorded windows each, with a
+maximum parameter-gradient difference of 9.32e-10. Outputs are in
+`runs/wpp1/articulated/6d/{before,after,bptt-before,bptt-after,fit-before,fit-after}.log`.
+
+Across four CPU environments per task (seeds 47, 53, 59 and 61), eight
+actions drawn with seed 713 gave maximum raw native reconstruction errors
+3.58e-7 (box, banana and shelf), 2.38e-7 (knob) and 2.98e-7 (door).
+The actor was 51 values per frame and 255 per history in every case.

@@ -84,7 +84,9 @@ class ArticulatedMDP(KukaMDP):
         return margins
 
     def _candidate(self, s, c):
-        margins = self._candidate_margins(s, c)
+        return self._candidate_from_margins(self._candidate_margins(s, c))
+
+    def _candidate_from_margins(self, margins):
         clear = margins["released"]
         return (
             self._gate(margins[self.angle_condition], 0.02)
@@ -93,14 +95,24 @@ class ArticulatedMDP(KukaMDP):
         )
 
     def _task_reward(self, s, a, s1, c):
+        frames = IiwaKinematics.frames(self.state.get(s1, "arm_q"))
+        tcp = IiwaKinematics.tcp_from_frames(frames)
+        return self._imagined_terms(s, a, s1, c, frames, tcp)[1]
+
+    def _imagined_terms(self, s, a, s1, c, frames, tcp):
+        # The reward, one-step candidate and success streak use the same released endpoint.
         fixture = self._fixture(s1, c)
-        hand = self._hand(s1)
+        hand = self.gripper.from_flange(
+            *IiwaKinematics.flange_from_frames(frames), self.state.get(s1, "gripper_q")
+        )
         holding, opening = self._grasp_from_hand(fixture, hand)
         margins = self.hinge_margins(fixture, self.state.get(s1, "hinge_dq").squeeze(-1))
+        clear = self.release_margin(fixture, hand)
+        candidate = self._candidate_from_margins({**margins, "released": clear})
         placed = (margins[self.angle_condition] >= 0).to(s.dtype)
-        tcp, tcp_rot = IiwaKinematics.tcp_pose(self.state.get(s1, "arm_q"))
+        tcp_pos, tcp_rot = tcp
         grasp, grasp_rot = self.grasp_pose(*fixture)
-        distance = (tcp - grasp).norm(dim=-1) + 0.05 * self.wrist_angle(tcp_rot, grasp_rot)
+        distance = (tcp_pos - grasp).norm(dim=-1) + 0.05 * self.wrist_angle(tcp_rot, grasp_rot)
         kernel = distance_reward(distance)
         open_hand = self._gate(opening - self.grip_width - self.grip_tolerance, self.grip_tolerance)
         reaching = kernel * torch.maximum(open_hand, holding) * (1 - placed)
@@ -109,12 +121,14 @@ class ArticulatedMDP(KukaMDP):
         # Opening by 2 mm clears a centred pinch by 1 mm per jaw. Once open,
         # a further 20 mm of withdrawal rewards moving clear of the entire fixture.
         opened = ((opening - self.grip_width) / (2 * self.contact_band)).clamp(0, 1)
-        clear = self.release_margin(fixture, hand)
         retreat = (clear / 0.02).clamp(0, 1) * self._gate(margins["still"], 0.02)
-        pre_fixture = self._fixture(s, c)
-        pre_held, _ = self._grasp_from_hand(pre_fixture, self._hand(s))
-        pre_margins = self.hinge_margins(pre_fixture, self.state.get(s, "hinge_dq").squeeze(-1))
-        early = (pre_held * (pre_margins[self.angle_condition] < 0)).detach() * self._commands_open(
-            a
+        with torch.no_grad():
+            pre_fixture = self._fixture(s, c)
+            pre_held, _ = self._grasp_from_hand(pre_fixture, self._hand(s))
+            pre_margins = self.hinge_margins(pre_fixture, self.state.get(s, "hinge_dq").squeeze(-1))
+            held_before_goal = pre_held * (pre_margins[self.angle_condition] < 0)
+        early = held_before_goal * self._commands_open(a)
+        reward = (
+            0.2 * (reaching + transport + placed * opened) + 0.05 * placed * retreat - 2 * early
         )
-        return 0.2 * (reaching + transport + placed * opened) + 0.05 * placed * retreat - 2 * early
+        return candidate, reward

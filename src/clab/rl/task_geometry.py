@@ -113,7 +113,7 @@ def pad_gaps(pads, obj_pos, obj_quat, boxes):
     return pad_gaps_at_pose(pads, (obj_pos, quat_matrix(obj_quat)), boxes)
 
 
-def pad_gaps_at_pose(pads, pose, boxes, mesh_face_gaps=None):
+def pad_gaps_at_pose(pads, pose, boxes, mesh_face_gaps=None, *, aligned=False):
     """Smallest signed separating-axis gap per probe box against a union of part boxes, metres.
 
     Probe boxes have world centres (N,P,3), rotations (N,P,3,3), half extents (P,3).
@@ -125,7 +125,8 @@ def pad_gaps_at_pose(pads, pose, boxes, mesh_face_gaps=None):
     obj_pos, rot = pose
     centre, half, local_rot = boxes
     centres = obj_pos[:, None] + centre @ rot.transpose(-1, -2)
-    part_rot = rot[:, None] @ local_rot
+    # With identity local rotations, all pieces share the same 15 SAT axes.
+    part_rot = rot[:, None] if aligned else rot[:, None] @ local_rot
     # Work in each probe frame: its three face normals are the coordinate axes.
     inverse = pad_rot.transpose(-1, -2)[:, :, None]
     delta = (inverse @ (centres[:, None] - pad_pos[:, :, None]).unsqueeze(-1)).squeeze(-1)
