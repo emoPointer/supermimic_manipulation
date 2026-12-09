@@ -1507,3 +1507,32 @@ Across four CPU environments per task (seeds 47, 53, 59 and 61), eight
 actions drawn with seed 713 gave maximum raw native reconstruction errors
 3.58e-7 (box, banana and shelf), 2.38e-7 (knob) and 2.98e-7 (door).
 The actor was 51 values per frame and 255 per history in every case.
+
+Five independent GPU `clab train supermimic --task TASK --smoke --seed 0
+--reset-bank BANK --output runs/wpp1/merged-smoke-TASK` runs used the three
+full free-object training banks and the validated small knob and door banks
+from WP4a. Their SHA-256 prefixes were `52fba1cc`, `879f3bb5`, `c89f9123`,
+`4879dac6` and `b2ca6dca`, respectively. All reached iteration 3, saved,
+reloaded and updated, with zero divergent transitions and physics overflows.
+
+| Task | Maximum raw actor rebuild error | Native/imagined candidate agreement |
+| --- | ---: | ---: |
+| box_in_bin | 4.17233e-7 | 1.000000 |
+| banana | 4.17233e-7 | 1.000000 |
+| shelf_place | 4.17233e-7 | 0.998641 |
+| knob_turn | 6.85454e-7 | 1.000000 |
+| door_open | 5.96046e-7 | 0.986413 |
+
+The coordinator's 89.9° to 90.1° yaw witness (and its negative mirror) gave a
+maximum raw 51-coordinate frame change of 0.003490565. The focused GPU graph
+optimizer tests passed twice (Muon and Adam). `uv sync --extra dev` audited
+138 packages, `uv run ruff check src tests` passed, and
+`CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 uv run pytest -m 'not gpu' -q`
+gave 136 passed, 12 deselected and 11 warnings.
+
+For completeness, the four completed 195-input trials had eager/eager and
+compiled/compiled RMS log-curve distances of 0.079855 and 0.085300. The four
+cross-mode distances were 0.073733, 0.086664, 0.089754 and 0.108440. The
+distance between group means was 0.069118 against an estimated noise scale
+of 0.058423. Small-sample estimates for this superseded representation are
+in `runs/wpp1/previous-format/summary.md`.
