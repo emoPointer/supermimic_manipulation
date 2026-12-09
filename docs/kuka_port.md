@@ -201,11 +201,15 @@ expected payoff:
    as substep CUDA graphs (`--cuda-graph-mode substeps`), no `.item()`/`bool(tensor)`/CPU copies inside a step, the
    reset path off the CPU where it costs (the cabinet damping's `mj_fullM` loop), each step's FK computed once and
    shared by observations, rewards and capture.
-2. **The float64 controller on a GPU with 1/64-rate FP64**: profile FK, Jacobian, the batched 6x7 SVD, guard and
-   cabinet per host cycle. Evaluation keeps the upstream code. If the SVD dominates, training may use the exact
-   algebraic equivalent `J^T (J J^T + lambda^2 I)^-1` (only the smallest singular value sets `lambda`, from the 6x6
-   Gram matrix) solved by Cholesky, provided per-step parity with upstream is <= 1e-9 rad in `q_des` and 1,000-step
-   trajectories show no drift beyond 1e-6.
+2. **Training runs the impedance controller in float32** (maintainer decision: lower precision is allowed for
+   training; the 4090 runs FP64 at 1/64 rate). `TrainImpAction` takes a `dtype`, float32 for training; evaluation
+   keeps the upstream float64 code, so reported success stays comparable with CLab. Report, not gate: float32 vs
+   float64 joint-trajectory divergence over 1,000 policy steps, and the `would_stop` rates of both on identical
+   runs (the upstream 1e-9/1e-10 tolerances are below float32 resolution; a spurious flag only affects logging in
+   `"log"` mode). Then profile FK, Jacobian, the batched 6x7 SVD (an eager graph break 10 times per policy step),
+   guard and cabinet per host cycle; if the SVD dominates, replace it in training by the algebraically identical
+   `J^T (J J^T + lambda^2 I)^-1` with `lambda` from the smallest eigenvalue of the 6x6 Gram matrix, computed by
+   capturable tensor ops (e.g. a fixed-sweep batched Jacobi), so the whole decimation loop is one graph.
 3. **Imagination and updates compiled**: `torch.compile` the imagined transition (kinematics, analytic fields,
    world model, reward, observation advance) and the world-model loss, static shapes, no recompiles after warm-up
    (log recompilations); BF16 autocast for MLPs, TF32 matmuls, fused Adam; logging reductions every N iterations,
@@ -255,7 +259,10 @@ Only these edits to vendored files are allowed; each keeps the upstream default 
 
 1. `control/impedance.py`: `ImpedanceController.step` wraps the SVD in `clab.cuda_graphs.graph_break` (identity
    outside a capture). Nothing else in the vendored core imports the RL layer.
-2. Deletions: camera sensors become optional and default off in `make_env`; Gaussian, visual-randomization and
+2. `control/impedance.py` and the impedance action term: a `dtype` (default `torch.float64`, i.e. upstream) used
+   wherever upstream hard-codes float64 (`.double()`, `dtype=torch.float64`), so training can run float32. With the
+   default the code path and results are bitwise upstream's.
+3. Deletions: camera sensors become optional and default off in `make_env`; Gaussian, visual-randomization and
    eval-jitter branches of `make_env` are removed; `cell/scene.py` keeps the D455 stand geometry (it is a physical
    obstacle) and drops camera sensors unless `cameras=True`.
 
