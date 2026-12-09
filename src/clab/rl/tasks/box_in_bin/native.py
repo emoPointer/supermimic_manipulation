@@ -10,11 +10,15 @@ from mjlab.utils.lab_api.math import matrix_from_quat
 from clab.cell import names
 from clab.control.actions import arm_term
 from clab.env.task import contact_sensor
-from clab.rl.kinematics import pad_opening
-from clab.rl.kuka_mdp import actor_frame
+from clab.rl.kinematics import IiwaKinematics, pad_opening
+from clab.rl.kuka_mdp import actor_frame, matrix_to_six, six_to_matrix
 from clab.rl.task_geometry import distance_reward, grasp_angle, part_boxes
 from clab.rl.tasks.box_in_bin.geometry import box_goal, box_grasp_pose, box_success_margins
 from clab.rl.tasks.box_in_bin.mdp import BoxInBinMDP
+
+
+def _actor_rotation(quat):
+    return six_to_matrix(matrix_to_six(matrix_from_quat(quat)))
 
 
 class BoxMeasurements:
@@ -59,15 +63,20 @@ class BoxMeasurements:
     def observation(self, env):
         box, fixture = env.scene["box"].data, env.scene["bin"].data
         arm = arm_term(env)
+        q = arm.joint_state()[0]
+        # At a half turn tiny roundoff changes the sign of the principal rotation vector.
+        # Use measured-joint FK and the same two measured object/fixture axes stored in replay.
+        box_quat = env.sim.data.qpos[:, box.indexing.free_joint_q_adr[3:7]]
         return actor_frame(
             box.root_link_pos_w,
-            matrix_from_quat(box.root_link_quat_w),
+            _actor_rotation(box_quat),
             fixture.root_link_pos_w,
-            matrix_from_quat(fixture.root_link_quat_w),
+            _actor_rotation(fixture.root_link_quat_w),
             arm.raw_action,
-            arm.joint_state()[0],
+            q,
             env.sim.data.ten_length[:, self.tendon, None],
-            *self.measured_tcp(env),
+            env.sim.data.site_xpos[:, self.site],
+            IiwaKinematics.tcp_pose(q)[1],
         )
 
     def manipulation(self, env):

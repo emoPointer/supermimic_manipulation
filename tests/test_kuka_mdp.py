@@ -85,6 +85,53 @@ def _direct_actor_frame(env):
     )
 
 
+@torch.inference_mode()
+def test_raw_actor_frame_at_half_turns():
+    """Check a banked half-turn wrist and a box half turn in the TCP frame."""
+    from mjlab.utils.lab_api.math import quat_from_matrix
+
+    from clab.rl.adapter import KukaAdapter
+    from clab.rl.env_cfg import make_train_env_cfg
+    from clab.rl.kinematics import IiwaKinematics
+
+    env = ManagerBasedRlEnv(make_train_env_cfg("box_in_bin", 2, play=True), device="cpu")
+    try:
+        env.reset()
+        arm = arm_term(env)
+        q, dq = arm.joint_state()
+        # First posture is the banked wrist. The second was measured at step 110 of seed 0.
+        q[0] = q.new_tensor((
+            -0.2353740185, 0.7208640575, -0.0576215275, -1.5765463114,
+            0.0509428307, 0.8456726074, -0.2013231963,
+        ))
+        q[1] = q.new_tensor((
+            -0.0291453023, 0.5557700992, -0.3088943660, -1.4802322388,
+            0.1840726584, 1.0435347557, 1.0262949467,
+        ))
+        env.scene["robot"].write_joint_state_to_sim(q, dq, arm.arm_ids)
+        _, rotations = IiwaKinematics.tcp_pose(q)
+        half_turn = torch.diag(q.new_tensor((1, -1, -1)))
+        box = env.scene["box"]
+        env.sim.data.qpos[:, box.indexing.free_joint_q_adr[3:7]] = quat_from_matrix(
+            rotations @ half_turn
+        )
+        env.sim.forward()
+        adapter = KukaAdapter(env)
+        state, context = adapter.read()
+        actual = env.observation_manager.compute(update_history=True)["actor"]
+        assert adapter.validate_observation(state, context, actual) <= 1e-5
+
+        # Independently verify the actual rotations using MuJoCo site and body frames.
+        site = env.sim.mj_model.site("robot/" + names.TCP_SITE).id
+        site_R = env.sim.data.site_xmat[:, site].reshape(-1, 3, 3)
+        box_R = env.sim.data.xmat[:, box.indexing.root_body_id].reshape(-1, 3, 3)
+        frame = actual[:, -39:]
+        for vector, reference in ((frame[:, 24:27], site_R), (frame[:, 30:33], site_R.mT @ box_R)):
+            torch.testing.assert_close(rotation_from_vector(vector), reference, atol=2e-6, rtol=0)
+    finally:
+        env.close()
+
+
 def _mixed_trace(env, task, adapter):
     rng = torch.Generator(device=env.device).manual_seed(219)
     reset_episodes(env, list(range(17, 17 + env.num_envs)))
@@ -385,6 +432,7 @@ def test_box_grasp_release_and_success():
 def test_observation_history_and_terminal_snapshot(corruption):
     from clab.rl.adapter import KukaAdapter
     from clab.rl.env_cfg import make_train_env_cfg
+    from clab.rl.terms import actor_observation
 
     cfg = make_train_env_cfg("box_in_bin", num_envs=2, play=not corruption, seed=47)
     cfg.episode_length_s = 2 * cfg.decimation * cfg.sim.mujoco.timestep
@@ -407,10 +455,11 @@ def test_observation_history_and_terminal_snapshot(corruption):
             atol=1e-5,
             rtol=0,
         )
-        direct = _direct_actor_frame(env)
+        clean = actor_observation(env, "box_in_bin")
+        torch.testing.assert_close(clean, _direct_actor_frame(env), atol=1e-5, rtol=0)
         history = obs["actor"]
         torch.testing.assert_close(history[:, :-39], initial_history[:, 39:], atol=0, rtol=0)
-        assert bool((history[:, -39:] != direct).any()) == corruption
+        assert bool((history[:, -39:] != clean).any()) == corruption
         error = adapter.validate_observation(live, context, history)
         assert error <= 1e-5
         torch.testing.assert_close(obs["critic"], mdp.critic_features(live, context, history),
