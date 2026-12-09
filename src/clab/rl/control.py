@@ -166,8 +166,8 @@ class TrainImpAction(ImpCartesianAction):
         return data.qpos.index_select(1, self._arm_qadr), data.qvel.index_select(1, self._dofs)
 
     def _measured_geometry(self, q):
-        # The learner and cabinet group their matrix products differently. TF32
-        # can take the two principal rotation vectors to opposite sides of pi.
+        # The FP32 workspace reward and hinge capture share the learner's link
+        # frames. Evaluation uses the native controller's double-precision FK.
         if self.controller.dtype == torch.float32:
             frames = IiwaKinematics.frames(q)
             p, rot = IiwaKinematics.tcp_from_frames(frames)

@@ -11,6 +11,7 @@ import torch
 
 from clab.env.task import rotation_z
 from clab.expert import fold_yaw, top_down
+from clab.rl.kinematics import _mm3
 from clab.rl.task_geometry import (
     _boxes_on,
     _cylinder_gaps,
@@ -36,7 +37,9 @@ def door_key_frame(fixture_pos, fixture_quat, hinge_q):
     bar = door_task.PARTS["handle"]["colliders"][0]
     return (
         position + rotation @ position.new_tensor(bar["pos"]),
-        rotation @ quat_matrix(position.new_tensor(bar["quat"])),
+        # A single local bar matrix broadcasts across worlds. cuBLAS otherwise
+        # rounds this pose to TF32 at training width when TF32 is enabled for the MLP.
+        _mm3(rotation, quat_matrix(position.new_tensor(bar["quat"]))),
     )
 
 

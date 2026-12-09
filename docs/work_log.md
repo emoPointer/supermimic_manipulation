@@ -1924,3 +1924,19 @@ checkpoint checks and had zero divergence, physics overflows and contact-match
 overflows. The repaired tree passed Ruff and the full non-GPU test selection
 (144 passed, 17 deselected and 11 warnings). The original failed
 `combined/smoke-banana` output is retained independently of this repeat.
+
+## 2026-12-10 JST — full-width door actor precision
+
+The 1,024-world joint door control first failed in warm-up with raw actor
+error 6.49154e-4, above 1e-5. The checkpoint smoke (32 worlds, TF32 off)
+had passed. With the production TF32 setting, the GPU probe localized the
+mismatch to pose coordinate 3 and the product of each door rotation with
+the shared pull-bar rotation from the asset. Other batched hinge products,
+site positions and TCP readings retained full precision. Using the
+existing FP32 three-column product for this one rotation gave errors of
+4.17e-7 at step 0 and 5.36e-7 at step 50, equal to disabling TF32.
+The matrices of the native site and pull bar still come directly from MuJoCo.
+On 12,800 recorded door rows the old TF32 path reached 5.47e-4; the
+full-precision reference reached 8.94e-7. On the 12,800 knob rows the
+maximum was 9.02e-7 in both modes. The new regression exercises native
+key and goal frames at 1,024 rows for both tasks.

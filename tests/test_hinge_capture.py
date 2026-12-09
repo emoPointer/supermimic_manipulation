@@ -16,8 +16,35 @@ from clab.rl.adapter import KukaAdapter
 from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.kinematics import IiwaKinematics
 from clab.rl.tasks.knob_turn.geometry import knob_goal
+from clab.rl.terms import actor_observation
 from clab.simulation import configure_cuda_graph
 from clab.tasks.door_open.task import EXPERT_ANGLE
+
+
+@pytest.mark.parametrize("task", ["door_open", "knob_turn"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
+@torch.no_grad()
+def test_training_width_hinge_frames_match_mujoco(task, device, monkeypatch):
+    """Check all four actor poses against native measurements at full collection width."""
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    seeds = [17, 29, 43, 57]
+    env = ManagerBasedRlEnv(make_train_env_cfg(task, len(seeds), seed=17), device="cpu")
+    try:
+        reset_episodes(env, seeds)
+        adapter = KukaAdapter(env)
+        hinge = adapter.binding.fixture
+        q = torch.tensor([[0.05], [0.23], [0.58], [0.77]])
+        hinge.write_joint_state_to_sim(q, torch.zeros_like(q))
+        env.sim.forward()
+        env.sim.sense()
+        state, context = adapter.read()
+        native = actor_observation(env, task)
+        # A 1024-row batch exercises the same TF32 dispatch as training, using
+        # four independent measured worlds and no extra simulated worlds.
+        state, context, native = (t.to(device).repeat(256, 1) for t in (state, context, native))
+        torch.testing.assert_close(adapter.mdp.observe(state, context), native, atol=1e-5, rtol=0)
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize("task", ["door_open", "knob_turn"])
