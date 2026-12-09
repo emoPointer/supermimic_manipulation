@@ -30,3 +30,5 @@ reset_datasets/**/*.diagnostics.json
 .env
 .env.*
 !.env.example
+runs/
+banks/
