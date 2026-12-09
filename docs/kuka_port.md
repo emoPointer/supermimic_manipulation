@@ -232,7 +232,11 @@ expected payoff:
 5. **Resets** (18-30 % of a policy step in WP-B's profile): category-0 layouts drawn from a GPU pool pre-sampled in
    large batches by the task's own `randomize` machinery (refilled when exhausted) instead of rejection sampling
    per reset; bank restores as pure tensor writes; no host sync in the reset path beyond the cabinet-damping loop.
-6. **Memory for 2,048 worlds**: `nconmax`/`njmax` per task at about 2-3x the peak measured in rollouts (as `main`
+6. **Imagined transition per task**: compiled forward at 4,096 rows (contended) measured 25 ms (box_in_bin), 69 ms
+   (knob_turn), 105 ms (door_open); the articulated release tests project finger hulls against every moving
+   fixture box. Re-measure uncontended with the backward pass; cheapen the geometry (fewer, tighter boxes; skip
+   the release test where the hand is far from the fixture) until imagination costs no more than collection.
+7. **Memory for 2,048 worlds**: `nconmax`/`njmax` per task at about 2-3x the peak measured in rollouts (as `main`
    did for PPO), replay capacity in transitions rather than steps per world.
 
 Acceptance: a before/after table of seconds per iteration by phase; compile warm-up time; peak memory; and the
