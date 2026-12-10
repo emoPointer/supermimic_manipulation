@@ -266,7 +266,7 @@ class SuperMimicAgent:
         ).to(self.device)
 
         def optimizer(model, betas=(0.9, 0.999)):
-            if cfg.optimizer == "adam":
+            if cfg.optimizer == "adam" or (cfg.optimizer == "hybrid" and model is not self.wm):
                 return torch.optim.Adam(
                     model.parameters(), lr=cfg.learning_rate, betas=betas,
                     fused=True if self.device.type == "cuda" else None,

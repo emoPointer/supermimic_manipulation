@@ -2266,3 +2266,13 @@ penetrations or category failures. These are single-seed integration checks.
 Ruff passed. The full CPU suite passed 233 tests in 156.12 s, with 19 GPU
 tests deselected. Of the 16 warnings, 15 came from MuJoCo attaching the
 gripper model and one from Torch probing the CUDA driver stub.
+
+## 2026-12-11 — hybrid learner optimizer
+
+Added the hybrid CLI and config option to use the existing Muon/AdamW world-model
+optimizer with Adam for the policy and critic. The CPU integration test enables
+both compile paths, changes the learning rate, updates all three networks, and
+compares their checkpointed parameters and optimizer states after restore.
+With CUDA hidden and one OpenMP/OpenBLAS thread, `uv run ruff check src tests`
+passed and `uv run pytest -q -m "not gpu" tests/test_cli.py tests/test_opt_learner.py`
+reported 33 passed, 2 deselected, 5 warnings in 102.78 s.

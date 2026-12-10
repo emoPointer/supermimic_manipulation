@@ -92,6 +92,7 @@ def test_smoke_builds_box_training_profile(monkeypatch):
 
 
 @pytest.mark.parametrize(("options", "optimizer", "noise", "after"), [
+    (["--optimizer", "hybrid"], "hybrid", 0.1, None),
     ([], "muon", 0.1, None),
     (["--optimizer", "muon", "--action-noise", "0.25"], "muon", 0.25, None),
     (["--optimizer", "adam", "--action-noise", "0.2", "--action-noise-after-model-phase", "0"],

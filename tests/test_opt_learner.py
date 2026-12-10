@@ -29,10 +29,13 @@ def cpu_only():
 
 
 def _assert_optimizer_state(actual, expected):
+    if "param_groups" in expected:
+        assert actual["param_groups"] == expected["param_groups"]
+        torch.testing.assert_close(actual["state"], expected["state"], rtol=0, atol=0)
+        return
     assert actual.keys() == expected.keys() == {"muon", "adamw"}
     for key in actual:
-        assert actual[key]["param_groups"] == expected[key]["param_groups"]
-        torch.testing.assert_close(actual[key]["state"], expected[key]["state"], rtol=0, atol=0)
+        _assert_optimizer_state(actual[key], expected[key])
 
 
 @pytest.mark.parametrize("network", ["world_model", "ensemble", "policy"])
@@ -201,14 +204,32 @@ def test_masked_critic_matches_sliced_minibatches(early_done, monkeypatch, cpu_o
 
 @pytest.mark.parametrize("hidden", [(1024,) * 5, (1024,) * 4, (512,) * 4], ids=["1024x5", "1024x4", "512x4"])
 def test_box_learner_large_batches(hidden, tmp_path, cpu_only):
+    _check_box_learner(hidden, "muon", 4096, tmp_path)
+
+
+def test_hybrid_updates_and_checkpoint(tmp_path, cpu_only):
+    _check_box_learner((16,), "hybrid", 8, tmp_path)
+
+
+def _check_box_learner(hidden, optimizer, batch_size, tmp_path):
     torch.manual_seed(311)
     worlds = 8
     mdp, state, context = _rollout_inputs(worlds, "cpu", torch.float32)
     cfg = SuperMimicConfig(
-        wm_hidden=hidden, policy_hidden=(1024, 512, 256), wm_batch_size=4096, wm_window=1,
+        optimizer=optimizer, wm_hidden=hidden, policy_hidden=(1024, 512, 256), wm_batch_size=batch_size, wm_window=1,
         policy_batch_size=worlds, amp="none",
     )
     agent = SuperMimicAgent(mdp, cfg, "cpu")
+    if optimizer == "hybrid":
+        assert isinstance(agent.wm_optimizer, _MuonAndAdamW)
+        for opt, beta2 in ((agent.policy_optimizer, 0.95), (agent.critic_optimizer, 0.999)):
+            assert isinstance(opt, torch.optim.Adam)
+            assert opt.param_groups[0]["betas"] == (0.9, beta2)
+        agent.enable_world_model_compile(True)
+        agent.enable_policy_update_compile(True)
+        agent.set_learning_rate(cfg.learning_rate / 2)
+        for opt in (agent.wm_optimizer, agent.policy_optimizer, agent.critic_optimizer):
+            assert all(group["lr"] == cfg.learning_rate / 2 for group in opt.param_groups)
     buffer = ReplayBuffer(1, worlds, mdp.state_dim, mdp.action_dim, mdp.context_dim, mdp.obs_dim, "cpu")
     obs = mdp.observe(state, context).repeat(1, 5)
     action = torch.randn(worlds, mdp.action_dim)

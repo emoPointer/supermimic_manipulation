@@ -49,8 +49,8 @@ class SuperMimicConfig:
         self.validate()
 
     def validate(self) -> None:
-        if self.optimizer not in ("muon", "adam"):
-            raise ValueError("optimizer must be 'muon' or 'adam'")
+        if self.optimizer not in ("muon", "adam", "hybrid"):
+            raise ValueError("optimizer must be 'muon', 'adam', or 'hybrid'")
         if self.amp not in ("none", "bf16"):
             raise ValueError("amp must be 'none' or 'bf16'")
         if type(self.tf32) is not bool:

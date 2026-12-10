@@ -63,7 +63,7 @@ def add_arguments(parser):
                         help="release idle simulator and learning workspaces between phases")
     parser.add_argument("--no-compile", action="store_true", help="run model and policy updates eagerly")
     parser.add_argument("--resume", type=Path, help="restore a checkpoint and refill replay")
-    parser.add_argument("--optimizer", choices=("muon", "adam"), help="learning optimizer (default: muon)")
+    parser.add_argument("--optimizer", choices=("muon", "adam", "hybrid"), help="learning optimizer (default: muon)")
     parser.add_argument("--action-noise", type=float, help="collection noise standard deviation (default: 0.1)")
     parser.add_argument("--action-noise-after-model-phase", type=float,
                         help="collection noise after world-model warmup (default: inherit --action-noise)")
