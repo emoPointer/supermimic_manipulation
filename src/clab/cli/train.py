@@ -20,6 +20,13 @@ from pathlib import Path
 from clab.cli import add_control_latency
 
 
+def _parse_widths(text: str) -> tuple[int, ...]:
+    widths = tuple(int(part) for part in text.split(",") if part)
+    if not widths:
+        raise ValueError("Hidden layer widths must be a comma-separated list of positive integers")
+    return widths
+
+
 def add_arguments(parser):
     add_control_latency(parser, default=None)
     parser.add_argument("--task", help="training task (defaults to the saved task on resume)")
@@ -37,8 +44,21 @@ def add_arguments(parser):
     parser.add_argument("--log-interval", type=int)
     parser.add_argument("--buffer-transitions", type=int,
                         help="replay capacity in transitions, rounded down to complete world batches")
+    parser.add_argument("--wm-hidden", type=_parse_widths,
+                        help="comma-separated world-model hidden widths (default: 2048,2048,2048,2048,2048)")
+    parser.add_argument("--policy-hidden", type=_parse_widths,
+                        help="comma-separated actor hidden widths (default: 2048,1024,512,256)")
+    parser.add_argument("--wm-batch-size", type=int, help="windows per world-model update")
     parser.add_argument("--policy-batch-size", type=int, help="imagined trajectories per actor update")
     parser.add_argument("--world-model-only-iterations", type=int)
+    parser.add_argument("--world-model-epochs", type=float,
+                        help="world-model passes per newly collected training transition (default: 4.0)")
+    parser.add_argument("--transitions-per-iter", type=int,
+                        help="real transitions collected per iteration (default: 10240)")
+    parser.add_argument("--policy-updates-per-iter", type=int,
+                        help="policy+critic updates per joint iteration (default: 1)")
+    parser.add_argument("--async-overlap", choices=("none", "wm", "full"),
+                        help="single-GPU CUDA stream overlap between collection and learning (default: none)")
     parser.add_argument("--trim-phase-memory", action="store_true",
                         help="release idle simulator and learning workspaces between phases")
     parser.add_argument("--no-compile", action="store_true", help="run model and policy updates eagerly")
@@ -82,21 +102,31 @@ def run(args):
         if task is None:
             raise SystemExit("--task is required for a new training run")
         algorithm = SuperMimicConfig()
-        run_cfg = RunConfig(updates_per_sim_step=worlds / 10_240)
+        transitions = 10_240 if args.transitions_per_iter is None else args.transitions_per_iter
+        run_cfg = RunConfig(updates_per_sim_step=worlds / transitions)
         replay_worlds = 1024
         if args.smoke:
             algorithm, run_cfg = smoke_profile(algorithm, run_cfg)
             replay_worlds = worlds
-    if args.policy_batch_size is not None:
-        algorithm = replace(algorithm, policy_batch_size=args.policy_batch_size)
-    if args.optimizer is not None:
-        algorithm = replace(algorithm, optimizer=args.optimizer)
-    overrides = {
+    algo_overrides = {
         key: getattr(args, key)
-        for key in ("iterations", "learning_rate_decay_iterations", "log_interval",
-                    "world_model_only_iterations", "action_noise", "action_noise_after_model_phase")
+        for key in ("wm_hidden", "policy_hidden", "wm_batch_size", "policy_batch_size", "optimizer")
         if getattr(args, key) is not None
     }
+    if algo_overrides:
+        algorithm = replace(algorithm, **algo_overrides)
+    overrides = {
+        key: getattr(args, key)
+        for key in (
+            "iterations", "learning_rate_decay_iterations", "log_interval",
+            "world_model_only_iterations", "world_model_epochs",
+            "policy_updates_per_iter", "async_overlap",
+            "action_noise", "action_noise_after_model_phase",
+        )
+        if getattr(args, key) is not None
+    }
+    if args.resume and args.transitions_per_iter is not None:
+        overrides["updates_per_sim_step"] = worlds / args.transitions_per_iter
     if worlds < 1:
         raise ValueError("--num-envs must be positive")
     run_cfg = with_replay_budget(

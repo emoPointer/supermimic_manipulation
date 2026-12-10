@@ -123,6 +123,28 @@ def test_train_learning_rate_decay_iterations_option(monkeypatch):
     assert settings["run"].learning_rate_decay_iterations == 6000
 
 
+def test_train_architecture_and_speed_options(monkeypatch):
+    from clab.algorithms.supermimic import train as training
+
+    calls = []
+    monkeypatch.setattr(training, "train", lambda task, **settings: calls.append(settings))
+    main([
+        "train", "supermimic", "--task", "box_in_bin", "--num-envs", "2048",
+        "--wm-hidden", "1024,1024,1024,1024", "--policy-hidden", "1024,512,256",
+        "--wm-batch-size", "4096", "--world-model-epochs", "2.0",
+        "--transitions-per-iter", "5120", "--policy-updates-per-iter", "2",
+        "--async-overlap", "wm",
+    ])
+    settings, = calls
+    assert settings["algorithm"].wm_hidden == (1024, 1024, 1024, 1024)
+    assert settings["algorithm"].policy_hidden == (1024, 512, 256)
+    assert settings["algorithm"].wm_batch_size == 4096
+    assert settings["run"].world_model_epochs == 2.0
+    assert settings["run"].updates_per_sim_step == pytest.approx(2048 / 5120)
+    assert settings["run"].policy_updates_per_iter == 2
+    assert settings["run"].async_overlap == "wm"
+
+
 @pytest.mark.parametrize("flags, expected", [([], (0,)), (["--control-latency", "0,1"], (0, 1))])
 def test_train_and_eval_control_latency(monkeypatch, flags, expected):
     from clab.algorithms.supermimic import train as training
