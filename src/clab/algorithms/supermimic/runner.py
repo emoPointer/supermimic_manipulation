@@ -747,6 +747,7 @@ class SuperMimicRunner:
                     {
                         "Train/learning_rate": learning_rate,
                         "Train/real_transitions": self.real_transitions,
+                        "Train/diverged_transitions": self.diverged_transitions,
                         "Train/contact_match_overflow_world_steps": (
                             self.contact_match_overflow_world_steps
                         ),

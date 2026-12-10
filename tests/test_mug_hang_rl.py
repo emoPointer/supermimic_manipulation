@@ -297,7 +297,7 @@ def test_carry_gradient_when_handle_faces_away(mdp, monkeypatch):
     monkeypatch.setattr(mdp, "carry_weight", 0.0)
     bonus = with_bonus - mdp._task_reward(s, a, s, c)
     vector = geo.handle_to_hang_target(*mdp._pose(s, c))
-    expected = weight * torch.exp(-vector.norm(dim=-1))
+    expected = 0.05 * weight * torch.exp(-vector.norm(dim=-1))
     torch.testing.assert_close(bonus, expected)
     (grad,) = torch.autograd.grad(bonus.sum(), c, retain_graph=True)
     (reference,) = torch.autograd.grad(expected.sum(), c)
@@ -315,7 +315,7 @@ def test_release_and_contact_success_hold(mdp):
     held = mdp._task_reward(s, a, s, c)
     opened = s.clone()
     g(opened, "gripper_q").zero_()
-    assert (mdp._task_reward(s, a, opened, c) >= held + mdp.release_weight - 1e-5).all()
+    assert (mdp._task_reward(s, a, opened, c) >= held + 0.05 * mdp.release_weight - 1e-5).all()
     assert mdp._candidate(s, c).eq(0).all()
     # Retreat the hand, leaving the mug on the branch and all other fields unchanged.
     g(opened, "arm_q")[:, 0] += 0.7

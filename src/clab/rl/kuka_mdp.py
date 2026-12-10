@@ -419,14 +419,13 @@ class KukaMDP:
         reached = self._gate(count - self.required_steps, 0.5)
         success = reached.detach() + 0.02 * (reached - reached.detach())
         event = success * (previous < self.required_steps)
-        reward = (
-            task_reward
-            + 10 * event
-            - 1e-4 * a.square().sum(-1)
-            - 1e-3 * (a - g(s, "previous_action")).square().sum(-1)
-            - 1e-2 * g(s1, "arm_dq").square().sum(-1)
-            - 0.5 * (workspace + spring)
-        )
+        costs = (
+            1e-4 * a.square().sum(-1)
+            + 1e-3 * (a - g(s, "previous_action")).square().sum(-1)
+            + 1e-2 * g(s1, "arm_dq").square().sum(-1)
+            + 0.5 * (workspace + spring)
+        ) * POLICY_DT
+        reward = task_reward + 10 * event - costs
         # An episode time limit truncates real collection; its value is bootstrapped.
         return reward, success
 

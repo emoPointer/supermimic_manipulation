@@ -410,7 +410,7 @@ def test_held_carry_and_centring_gradients(mdp):
     assert grad[0, 0] > 0 and grad[0, 1] < 0 and grad[1, 0] > 0
     no_centring = SquareMDP(mdp.gripper, mdp.context, centring_weight=0)
     difference = reward - no_centring._task_reward(s, raw, s, c)
-    torch.testing.assert_close(difference[1], s.new_tensor(0.1 * math.exp(-0.25)))
+    torch.testing.assert_close(difference[1], s.new_tensor(0.05 * 0.1 * math.exp(-0.25)))
     before = mdp._task_reward(s, raw, s, c)
     after = mdp._task_reward(s, raw, opened, c)
     assert before[0] > after[0]  # releasing away from the peg loses carry credit

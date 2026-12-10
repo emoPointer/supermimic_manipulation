@@ -8,6 +8,7 @@ Real success belongs to the task's contact sensors and its native rest test.
 import torch
 from mjlab.utils.lab_api.math import quat_from_matrix
 
+from clab.cell.control import POLICY_DT
 from clab.rl.kinematics import IiwaKinematics
 from clab.rl.kuka_mdp import KukaMDP, six_to_matrix
 from clab.rl.task_geometry import distance_reward, grasp_angle, part_boxes, straight_through_gate
@@ -143,8 +144,7 @@ class BoxInBinMDP(KukaMDP):
             early_gate = held_before * (1 - self._placed(s, c))
         early = early_gate * self._commands_open(a)
         return (
-            0.2 * reaching
-            + 0.2 * transport
-            + self.release_weight * placed * progress
+            POLICY_DT
+            * (0.2 * reaching + 0.2 * transport + self.release_weight * placed * progress)
             - self.early_release_penalty * early
         )

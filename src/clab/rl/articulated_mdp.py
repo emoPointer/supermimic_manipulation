@@ -9,6 +9,7 @@ Live sensor success and the ten-step hold belong to capture and the shared MDP.
 import torch
 from mjlab.utils.lab_api.math import quat_from_matrix
 
+from clab.cell.control import POLICY_DT
 from clab.rl.kinematics import IiwaKinematics
 from clab.rl.kuka_mdp import HINGE_DELTA, HINGE_STATE, KukaMDP, six_to_matrix
 from clab.rl.task_geometry import distance_reward, straight_through_gate
@@ -130,6 +131,8 @@ class ArticulatedMDP(KukaMDP):
             held_before_goal = pre_held * (pre_margins[self.angle_condition] < 0)
         early = held_before_goal * self._commands_open(a)
         reward = (
-            0.2 * (reaching + transport + placed * opened) + 0.05 * placed * retreat - 2 * early
+            POLICY_DT
+            * (0.2 * (reaching + transport + placed * opened) + 0.05 * placed * retreat)
+            - 2 * early
         )
         return candidate, reward

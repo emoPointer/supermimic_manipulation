@@ -3,7 +3,8 @@
 Build `ManagerBasedRlEnv(make_train_env_cfg("box_in_bin", 8), device="cpu")`.
 Set play=True for nominal dynamics, clean observations and per-world hard stops.
 Arm commands are relative TCP deltas in iiwa_link_0 (metres and radians after
-scaling). The environment and SuperMimic use rewards per 50 ms policy step.
+scaling). The environment and SuperMimic scale continuous reward weights by the
+50 ms policy step; native success pays a one-time +10 event.
 """
 
 from dataclasses import replace
@@ -20,7 +21,7 @@ from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.utils.noise.noise_cfg import UniformNoiseCfg
 
 from clab.cell import names
-from clab.cell.control import DECIMATION, imp_action_cfg, imp_robot_cfg, sim_cfg
+from clab.cell.control import DECIMATION, POLICY_DT, imp_action_cfg, imp_robot_cfg, sim_cfg
 from clab.cell.scene import make_scene_cfg
 from clab.cell.workspace import TABLE_Z
 from clab.env.make import _root_body
@@ -182,7 +183,7 @@ def make_train_env_cfg(
             "transport": RewardTermCfg(
                 func=terms.transport, params={"task_name": task.name}, weight=0.2
             ),
-            "success": RewardTermCfg(func=terms.success_reward, weight=10.0),
+            "success": RewardTermCfg(func=terms.success_reward, weight=10.0 / POLICY_DT),
             "workspace": RewardTermCfg(
                 func=terms.workspace_cost if play else _workspace_cost, weight=-0.5
             ),
@@ -200,7 +201,7 @@ def make_train_env_cfg(
         sim=collection_sim_cfg(task),
         decimation=DECIMATION,
         episode_length_s=task.horizon_s,
-        scale_rewards_by_dt=False,
+        scale_rewards_by_dt=True,
         is_finite_horizon=False,
         auto_reset=True,
     )

@@ -163,7 +163,7 @@ therefore includes the controller state, split by whether it depends on the plan
 
 ### Rewards (native; imagination recomputes the same terms analytically from imagined states)
 
-Shared terms, weights per step (20 Hz):
+Shared terms, weights per second (scaled by `policy_dt = 0.05 s`, matching `main`; `success` pays a one-time +10 event):
 
 | Term | Definition | Weight |
 | --- | --- | --- |

@@ -8,6 +8,7 @@ the live expert targets, grasp material, landing region and sensor proxies.
 import torch
 from mjlab.utils.lab_api.math import quat_from_matrix
 
+from clab.cell.control import POLICY_DT
 from clab.rl.kinematics import IiwaKinematics
 from clab.rl.kuka_mdp import KukaMDP, six_to_matrix
 from clab.rl.task_geometry import distance_reward, grasp_angle, straight_through_gate
@@ -87,4 +88,4 @@ class FreeObjectMDP(KukaMDP):
         before = self._pose(s, c)
         before_goal, _ = self._goal(before)
         early = (self._grasp(s, before)[0] * (1 - self._landing(before, before_goal))).detach()
-        return 0.2 * (reach + carry + release) - 2 * early * self._commands_open(a)
+        return POLICY_DT * (0.2 * (reach + carry + release)) - 2 * early * self._commands_open(a)

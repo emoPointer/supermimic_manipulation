@@ -123,9 +123,12 @@ class MugHangMDP(FreeObjectMDP):
             before = self._pose(s, c)
             early = self._grasp(s, before)[0] * (~mug_landed(*before))
         return (
-            0.2 * (reaching + transport)
-            + self.carry_weight * carry
-            + self.release_weight * release
+            POLICY_DT
+            * (
+                0.2 * (reaching + transport)
+                + self.carry_weight * carry
+                + self.release_weight * release
+            )
             - self.early_release_penalty * early * self._commands_open(a)
         )
 

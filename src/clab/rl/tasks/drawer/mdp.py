@@ -312,7 +312,7 @@ class DrawerMDP(KukaMDP):
             inside = was_alive * (previous == 1) * seated
 
         return (
-            0.2 * (reach + progress) * alive
+            POLICY_DT * (0.2 * (reach + progress) * alive)
             - self.outside_release_penalty * outside * self._commands_open(a)
             - self.inside_hold_cost * POLICY_DT * inside * self._commands_closed(a)
         )

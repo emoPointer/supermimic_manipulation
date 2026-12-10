@@ -463,7 +463,7 @@ def test_box_grasp_release_and_success():
     assert mdp._candidate(opened, c).eq(1).all()
     released = mdp._task_reward(s, action, opened, c)
     held = mdp._task_reward(s, action, s, c)
-    torch.testing.assert_close(released - held, s.new_full((4,), 0.2))
+    torch.testing.assert_close(released - held, s.new_full((4,), 0.2 * 0.05))
 
     # The tenth consecutive candidate earns the event exactly once.
     get(s, "success_count").copy_(s.new_tensor((8, 9, 10, 11)).unsqueeze(-1))
@@ -475,6 +475,8 @@ def test_box_grasp_release_and_success():
     get(opened, "clock")[:] = mdp.max_steps
     _, at_limit = mdp.reward(s, noop, opened, c)
     torch.testing.assert_close(at_limit, done)
+    # Continuous rewards are scaled by policy_dt so infinite-horizon hovering stays below +10.
+    assert (released.max() / (1 - 0.99)).item() < 10.0
 
 
 

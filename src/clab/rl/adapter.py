@@ -253,7 +253,9 @@ class KukaAdapter:
             low = newest.new_tensor(noise.n_min)
             high = newest.new_tensor(noise.n_max)
             noise_error = torch.maximum(low - residual, residual - high).amax().clamp_min(0)
-        return (predicted - reference).abs().amax(), noise_error
+        # Absolute within 1 m (workspace and unit rotations), relative for fallen objects.
+        scale = reference.abs().clamp_min(1.0)
+        return ((predicted - reference).abs() / scale).amax(), noise_error
 
     def validate_observation(self, state, context, observations, *, atol=1e-5):
         """Synchronously validate one observation for adapter tests or interactive use."""

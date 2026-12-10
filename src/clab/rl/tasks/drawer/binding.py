@@ -232,11 +232,13 @@ class DrawerAdapter(KukaAdapter):
         latest = observations[..., -self.mdp.frame_dim :]
         actor = self.env.cfg.observations.get("actor")
         if actor is None or not actor.enable_corruption:
-            return (predicted - latest).abs().amax(), latest.new_zeros(())
+            scale = latest.abs().clamp_min(1.0)
+            return ((predicted - latest).abs() / scale).amax(), latest.new_zeros(())
         clean = terms._measurements(self.env, "drawer").observation(self.env)
         residual = latest - clean
         noise = actor.terms["frame"].noise
         lower = latest.new_tensor((*noise.n_min, *(0.0,) * PROCESS_OBS_DIM))
         upper = latest.new_tensor((*noise.n_max, *(0.0,) * PROCESS_OBS_DIM))
         excess = torch.maximum(lower - residual, residual - upper).amax().clamp_min(0)
-        return (predicted - clean).abs().amax(), excess
+        scale = clean.abs().clamp_min(1.0)
+        return ((predicted - clean).abs() / scale).amax(), excess

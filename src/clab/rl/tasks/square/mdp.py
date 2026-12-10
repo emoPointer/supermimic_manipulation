@@ -214,9 +214,12 @@ class SquareMDP(FreeObjectMDP):
         carried = kept + threaded
         goal, _ = self._goal(pose)
         return (
-            0.2 * (reach + carried * distance_reward((obj - goal).norm(dim=-1)))
-            + self.shaping.carry_weight * carry * carried
-            + kept * (0.1 + 0.1 * alignment + self.shaping.centring_weight * centring)
-            + 0.2 * (threaded * insertion + self._release_progress(opening, threaded))
+            POLICY_DT
+            * (
+                0.2 * (reach + carried * distance_reward((obj - goal).norm(dim=-1)))
+                + self.shaping.carry_weight * carry * carried
+                + kept * (0.1 + 0.1 * alignment + self.shaping.centring_weight * centring)
+                + 0.2 * (threaded * insertion + self._release_progress(opening, threaded))
+            )
             + self._release_command_reward(s, a, c)
         )

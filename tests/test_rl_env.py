@@ -681,7 +681,9 @@ def test_captured_endpoint_matches_eager_signals(monkeypatch, tmp_path):
             for name in env.reward_manager.active_terms:
                 cfg = env.reward_manager.get_term_cfg(name)
                 value = cfg.func(env, **cfg.params)
-                total += torch.nan_to_num(value * cfg.weight, nan=0.0, posinf=0.0, neginf=0.0)
+                total += torch.nan_to_num(
+                    value * cfg.weight * env.step_dt, nan=0.0, posinf=0.0, neginf=0.0
+                )
             torch.testing.assert_close(reward, total, rtol=0, atol=1e-6)
             expected.update(
                 counter=counter,
