@@ -3,11 +3,16 @@
 `make_train_env_cfg("box_in_bin").actions["arm"]` builds this action. TCP deltas
 use iiwa_link_0 axes (metres and radians after scaling). CLab owns the IK, guard,
 spring and gripper dynamics. This term owns per-world episode stops, optional
-one-step command latency and the home null-space posture. Reset events restore
-the gripper from saved states.
+one-step command latency and the home null-space posture. FP32 logging mode runs
+the same tensor stages eagerly on CPU and compiled in the CUDA substep graph.
+Reset events restore the gripper from saved states.
 """
 
+import getpass
+import os
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from types import MethodType
 
 import mujoco
@@ -31,7 +36,7 @@ def _packet_frames(arm, q):
     return Arm64.frames(arm, q)
 
 
-def _log_guard_update(self, q, qd):
+def _log_guard_update(self, q, qd, frames=None):
     """The upstream guard geometry and wall law with advisory freeze detection.
 
     WorkspaceGuard.update masks the force inside the same method that computes
@@ -39,11 +44,9 @@ def _log_guard_update(self, q, qd):
     """
     c = self.c
     qd = qd.to(c.dtype)
-    f = c.arm.frames(q)
+    f = c.arm.frames(q) if frames is None else frames
     p, _ = c.arm.tip_pose(f)
-    rows = self._constant(
-        "frames", lambda: torch.tensor(self.frames, device=q.device)
-    )  # = the list's rows
+    rows = self._guard_frames
     R, origins = f.rotation[:, rows], f.origin[:, rows]
     z = torch.einsum("bkc,kpc->bkp", R[:, :, 2, :], self.vertices)
     index = z.masked_fill(~self.valid, float("inf")).argmin(-1)
@@ -58,9 +61,7 @@ def _log_guard_update(self, q, qd):
     Jtcp = c.arm.point_jacobian(f, p)
     radial = torch.cat((p[:, :2], torch.zeros_like(p[:, :1])), -1)
     r = radial.norm(dim=-1)
-    normals = self._constant(
-        "normals", lambda: c.tensor(((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1)))
-    ).expand(len(q), -1, -1)
+    normals = self._guard_normals.expand(len(q), -1, -1)
     normals = torch.cat((normals, -radial[:, None] / r[:, None, None].clamp_min(1e-9)), 1)
     signed = normals @ Jtcp
     signed = torch.cat((signed, J[:, :, 2, :]), 1)
@@ -76,17 +77,8 @@ def _log_guard_update(self, q, qd):
         ),
         -1,
     )
-    floors = self._constant("floors", lambda: c.tensor([cfg.floor_z] * 8 + [cfg.finger_floor_z]))
-    margins = torch.cat((margins, low[:, :, 2] - floors), -1)
-    band = self._constant(
-        "band",
-        lambda: c.tensor(
-            [cfg.band_xy] * 4
-            + [cfg.finger_band, cfg.band_xy]
-            + [cfg.band_floor] * 8
-            + [cfg.finger_band]
-        ),
-    )
+    margins = torch.cat((margins, low[:, :, 2] - self._guard_floors), -1)
+    band = self._guard_band
     speed = (-(signed @ qd[..., None])[..., 0]).clamp_min(0)
     stop = speed * cfg.guard_react_s + speed**2 / (2 * cfg.guard_stop_accel)
     c.graph_flags[0] |= ((margins < -band) | (margins + band < stop)).any(-1)
@@ -158,7 +150,20 @@ class TrainImpAction(ImpCartesianAction):
         c.arm.packet_q = c.arm.packet_frames = None
         c.arm.frames = MethodType(_packet_frames, c.arm)
         if cfg.stop_mode == "log":
-            self.guard.update = MethodType(_log_guard_update, self.guard)
+            g = self.guard
+            g._guard_frames = torch.tensor(g.frames, device=env.device)
+            g._guard_normals = c.tensor(((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1)))
+            g._guard_floors = c.tensor([cfg.floor_z] * 8 + [cfg.finger_floor_z])
+            g._guard_band = c.tensor(
+                [cfg.band_xy] * 4
+                + [cfg.finger_band, cfg.band_xy]
+                + [cfg.band_floor] * 8
+                + [cfg.finger_band]
+            )
+            g.update = MethodType(_log_guard_update, g)
+            if cfg.dtype == torch.float32:
+                self.apply_actions = self._apply_training_actions
+                self._physics_tick = self._torque_and_gripper
         c.integrate = MethodType(_integrate, c)
         self.guard_margins = c.q_des.new_zeros((env.num_envs, len(self.guard.labels)))
         # Reset graphs write these persistent TCP buffers for new episodes.
@@ -256,6 +261,70 @@ class TrainImpAction(ImpCartesianAction):
         self._gripper_goal[:] = torch.where(
             actions[:, 6:7] < 0, self.cfg.gripper_closed, self.cfg.gripper_open
         )
+
+    def compile_training_kernels(self):
+        """Fuse the FP32 tensor work before warming the substep graph on its own stream."""
+        if self.controller.q_des.is_cuda:
+            # Use the learner's no-FMA Triton kernels and a separate Inductor cache.
+            os.environ["TRITON_DEFAULT_FP_FUSION"] = "0"
+            default = Path(tempfile.gettempdir()) / f"torchinductor_{getpass.getuser()}"
+            cache = Path(os.environ.get("TORCHINDUCTOR_CACHE_DIR", default))
+            if cache.name != "clab-no-fma":
+                os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache / "clab-no-fma")
+        self._host_pre = torch.compile(self._host_pre, fullgraph=True, dynamic=False)
+        self._host_post = torch.compile(self._host_post, fullgraph=True, dynamic=False)
+        self._physics_tick = torch.compile(self._torque_and_gripper, fullgraph=True, dynamic=False)
+
+    def _host_pre(self, q, qd):
+        c = self.controller
+        measured = Arm64.frames(c.arm, q)
+        wall, margins = self.guard.update(q, qd, measured)
+        self.guard_margins.copy_(margins)
+        return measured, wall, c.step_pre(q, self.cfg.host_dt)
+
+    def _host_post(self, q, qd, wall, pre, U, singular, Vh):
+        c = self.controller
+        c.step_post(q, self.cfg.host_dt, pre, U, singular, Vh)
+        c.overlay.copy_((c.overlay + wall).clamp(-c.torque_limit, c.torque_limit))
+        self.would_stop_contact.logical_or_(c.contact_s >= self.cfg.imp.contact_timeout_s)
+        self.would_stop_infeasible.logical_or_(c.infeasible)
+        self.would_stop.copy_(
+            self.would_stop_guard | self.would_stop_contact | self.would_stop_infeasible
+        )
+        self.stopped.copy_(self.nonfinite)
+        self.cabinet.push()
+        return self._torque_and_gripper(q, qd, 0)
+
+    def _torque_and_gripper(self, q, qd, phase):
+        torque = self.cabinet.torque(q, qd, phase)
+        self._gripper_target.add_(
+            (self._gripper_goal - self._gripper_target).clamp(
+                -self._gripper_step, self._gripper_step
+            )
+        )
+        return torque
+
+    def _apply_training_actions(self):
+        q, qd = self.joint_state()
+        if self._phase == 0:
+            measured, wall, pre = self._host_pre(q, qd)
+            J = pre[-1]
+            factors = (
+                torch.linalg.svd(J, full_matrices=False)
+                if self.capture_solver is None
+                else self.capture_solver(J)
+            )
+            # Native step_post reads these same measured frames for payload gravity.
+            arm = self.controller.arm
+            arm.packet_q, arm.packet_frames = q, measured
+            torque = self._host_post(q, qd, wall, pre, *factors)
+            arm.packet_q = arm.packet_frames = None
+        else:
+            torque = self._physics_tick(q, qd, self._phase)
+        # The training arm uses only applied force. Entity reset clears the effort target.
+        self._env.sim.data.qfrc_applied[:, self._dofs] = torque.to(q.dtype)
+        self._entity.set_tendon_len_target(self._gripper_target, tendon_ids=self.tendon_ids)
+        self._phase = (self._phase + 1) % self._host_substeps
 
     def apply_actions(self):
         q, qd = self.joint_state()

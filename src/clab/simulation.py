@@ -1,8 +1,9 @@
 """Capture the training cell's impedance cycles and physics substeps in CUDA graphs.
 
 Use ``configure_cuda_graph(env, "substeps")`` before the first training reset.
-The FP32 training path captures the substeps, endpoint signals and masked reset.
-The environment packs observations after the reset. The cell uses metres, radians, seconds and the iiwa base frame.
+FP32 training also captures action processing, native endpoints, masked reset and
+the clean post-reset actor frame. mjlab advances observation noise and history.
+The cell uses metres, radians, seconds and the iiwa base frame.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from unittest.mock import patch
 import torch
 import warp as wp
 from mjlab.managers.recorder_manager import RecorderTerm
-from mjlab.sim.sim_data import TorchArray, WarpBridge, _contains_warp_arrays
+from mjlab.sim.sim_data import TorchArray, WarpBridge
 from torch.overrides import TorchFunctionMode
 
 from clab.cuda_graphs import CapturedJacobianSVD, SegmentedGraph
@@ -85,6 +86,7 @@ def capture_substeps(env) -> dict:
 
     graph = SegmentedGraph(env.device)
     if getattr(arm.cfg, "stop_mode", None) == "log" and arm.cfg.dtype == torch.float32:
+        arm.compile_training_kernels()
         graph.svd = CapturedJacobianSVD(env.num_envs, graph.stream)
         arm.capture_solver = graph.svd
 
@@ -137,6 +139,7 @@ def capture_substeps(env) -> dict:
         reset = env.event_manager.get_term_cfg("reset_from_bank")
         reset.func.prepare_masked_pool(reset.params["task"], reset.params["seed"])
         env._clab_endpoint = _EndpointSignals(env)
+        env._clab_policy_io = _PolicyStepIO(env, graph.stream, env._clab_endpoint.constants)
         # The transition metric creates the hinge hold during endpoint warmup.
         # Capture its reset only after those world-local counters exist.
         env._clab_masked_reset = _MaskedReset(env)
@@ -172,11 +175,9 @@ def _wrap_arrays(bridge):
         else list(vars(struct))
     )
     for name in names:
-        value = getattr(struct, name)
-        if isinstance(value, wp.array) or _contains_warp_arrays(value):
-            child = getattr(bridge, name)
-            if isinstance(child, WarpBridge):
-                _wrap_arrays(child)
+        child = getattr(bridge, name)
+        if isinstance(child, WarpBridge):
+            _wrap_arrays(child)
 
 
 def _check_arrays(bridge, warp_stream):
@@ -256,6 +257,77 @@ class _EndpointConstants(TorchFunctionMode):
         return func(*args, **(kwargs or {}))
 
 
+def _capture_graph(stream, fn):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+        result = fn()
+    return graph, result
+
+
+class _PolicyStepIO:
+    """Capture the native action manager and the post-reset physical measurement."""
+
+    def __init__(self, env, stream, constants):
+        self.input = torch.zeros_like(env.action_manager.action)
+        self.manager = env.observation_manager
+        self.native_process = env.action_manager.process_action
+        self.reset_event = env.event_manager.get_term_cfg("reset_from_bank").func
+
+        def process():
+            self.native_process(self.input)
+
+        process()
+        self.action_graph, _ = _capture_graph(stream, process)
+        self.frame_graph = None
+        if "frame" in self.manager.active_terms.get("actor", ()):
+            # Collection-only benchmarks can omit observations altogether.
+            self.frame_term = self.manager.get_term_cfg("actor", "frame")
+
+            def measure():
+                return self.frame_term.func(env, **self.frame_term.params)
+
+            with constants:
+                measure()  # Cache immutable mug-hang offsets outside capture.
+                self.frame_graph, self.frame = _capture_graph(stream, measure)
+        # Keep the action manager as the single dispatch and profiling entry point.
+        env.action_manager.process_action = self.process_action
+
+    def process_action(self, action):
+        if not self.reset_event.uses_training_distribution:
+            return self.native_process(action)
+        # Keep ActionManager's width check before copy_, which could broadcast a single axis.
+        if action.shape[1] != self.input.shape[1]:
+            raise ValueError(
+                f"Invalid action shape, expected: {self.input.shape[1]}, "
+                f"received: {action.shape[1]}."
+            )
+        self.input.copy_(action)
+        self.action_graph.replay()
+
+    def compute_observations(self):
+        if self.frame_graph is None:
+            return self.manager.compute(update_history=True)
+
+        def measure(*args, **kwargs):
+            self.frame_graph.replay()
+            return self.frame
+
+        # mjlab clones this measurement before adding noise, appends at the live Python
+        # CircularBuffer pointer and reads that same history for the critic. Explicit
+        # resets and seeded evaluation also retain the original measurement function.
+        with patch.object(self.frame_term, "func", measure):
+            return self.manager.compute(update_history=True)
+
+
+def _publish_transition(env, outputs):
+    # Consumers may retain an endpoint through a reset or the following policy step.
+    transition = env._kuka_transition
+    transition.state, transition.native_candidate, transition.overflow = (
+        value.clone() for value in outputs
+    )
+    transition.step = env.common_step_counter
+
+
 class _EndpointSignals:
     """Evaluate the native termination predicates and reward terms from the forwarded plant."""
 
@@ -267,46 +339,44 @@ class _EndpointSignals:
         # capture distinct, unreachable stamps (-1 means uninitialized).
         with torch.cuda.stream(stream), patch.object(env, "common_step_counter", -2):
             self.constants = _EndpointConstants()
-            env.termination_manager.compute()
             with self.constants:
+                env.termination_manager.compute()
                 env.reward_manager.compute(dt=env.step_dt)
                 # The hinge binding installs its independent replay hold lazily.
                 env.metrics_manager.compute()
+            # All eight training bindings implement this metric on fixed-size buffers.
+            # Free-object and drawer bindings read the completed state; the two hinge
+            # bindings also advance their independent clearance hold once here.
+            capture_metrics = env.metrics_manager.active_terms == ["transition_capture"]
+            hinge = capture_metrics and env._kuka_transition.hinge_hold is not None
             self.hinge_capture = None
-            task = env.event_manager.get_term_cfg("reset_from_bank").params["task"]
-            if (
-                task.name in ("knob_turn", "door_open")
-                and "transition_capture" in env.metrics_manager.active_terms
-            ):
-                self.hinge_capture = torch.cuda.CUDAGraph()
+            self.transition_outputs = None
             for sensor in env.scene.sensors.values():
                 sensor._invalidate_cache()
             env.common_step_counter = -3
             arm = env.action_manager.get_term("arm")
             arm.invalidate_policy_frames()
-            self.terminations = torch.cuda.CUDAGraph()
-            self.rewards = torch.cuda.CUDAGraph()
             # TrainingSuccess requests a Warp graph launch before reading sensors.
             # It executes immediately before the Torch graph on every real step.
-            with patch.object(env.sim, "forward", lambda: None):
-                self.terminations.capture_begin(capture_error_mode="thread_local")
-                self.done = env.termination_manager.compute()
-                self.terminations.capture_end()
-            with (
-                self.constants,
-                torch.cuda.graph(self.rewards, stream=stream, capture_error_mode="thread_local"),
-            ):
-                self.reward = env.reward_manager.compute(dt=env.step_dt)
-            if self.hinge_capture is not None:
-                with (
-                    self.constants,
-                    torch.cuda.graph(
-                        self.hinge_capture, stream=stream, capture_error_mode="thread_local"
-                    ),
-                ):
+            with self.constants, patch.object(env.sim, "forward", lambda: None):
+                self.terminations, self.done = _capture_graph(
+                    stream, env.termination_manager.compute
+                )
+
+            def reward_and_metrics():
+                reward = env.reward_manager.compute(dt=env.step_dt)
+                if capture_metrics and not hinge:
                     env.metrics_manager.compute()
+                return reward
+
+            with self.constants:
+                self.rewards, self.reward = _capture_graph(stream, reward_and_metrics)
+                if hinge:
+                    # Articulated clearance is timed separately in the collection benchmark.
+                    self.hinge_capture, _ = _capture_graph(stream, env.metrics_manager.compute)
+            if capture_metrics:
                 transition = env._kuka_transition
-                self.hinge_outputs = (
+                self.transition_outputs = (
                     transition.state,
                     transition.native_candidate,
                     transition.overflow,
@@ -325,13 +395,8 @@ class _EndpointSignals:
             self.rewards.replay()
             if self.hinge_capture is not None:
                 self.hinge_capture.replay()
-                # The adapter exposes independent pre-reset snapshots. Its eager
-                # path can also replace these references during seeded evaluation.
-                transition = env._kuka_transition
-                transition.state, transition.native_candidate, transition.overflow = (
-                    value.clone() for value in self.hinge_outputs
-                )
-                transition.step = env.common_step_counter
+            if self.transition_outputs is not None:
+                _publish_transition(env, self.transition_outputs)
         caller.wait_stream(stream)
         # The captured reward FK populated these buffers at this integrated q.
         arm = env.action_manager.get_term("arm")
@@ -492,6 +557,10 @@ def _step_with_substep_graph(self, action):
         )
 
     self.extras["log"] = dict()
+    training = (
+        self._clab_masked_reset is not None
+        and self._clab_masked_reset.event.uses_training_distribution
+    )
     self.action_manager.process_action(action.to(self.device))
 
     _replay_substeps(self)
@@ -499,10 +568,6 @@ def _step_with_substep_graph(self, action):
     self.episode_length_buf += 1
     self.common_step_counter += 1
 
-    training = (
-        self._clab_masked_reset is not None
-        and self._clab_masked_reset.event.uses_training_distribution
-    )
     if training:
         self.reset_buf, self.reward_buf = self._clab_endpoint.replay()
     else:
@@ -510,7 +575,7 @@ def _step_with_substep_graph(self, action):
         self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
     self.reset_terminated = self.termination_manager.terminated
     self.reset_time_outs = self.termination_manager.time_outs
-    if not training or self._clab_endpoint.hinge_capture is None:
+    if not training or self._clab_endpoint.transition_outputs is None:
         self.metrics_manager.compute()
 
     if training:
@@ -525,6 +590,8 @@ def _step_with_substep_graph(self, action):
 
     self.sim.forward()
 
+    # The eight KUKA tasks have no commands or post-step recorder work to capture.
+    # Keep extension hooks in mjlab order on either side of events, sensing and observations.
     self.command_manager.compute(dt=self.step_dt)
 
     if "step" in self.event_manager.available_modes:
@@ -533,7 +600,11 @@ def _step_with_substep_graph(self, action):
         self.event_manager.apply(mode="interval", dt=self.step_dt)
 
     self.sim.sense()
-    self.obs_buf = self.observation_manager.compute(update_history=True)
+    self.obs_buf = (
+        self._clab_policy_io.compute_observations()
+        if training
+        else self.observation_manager.compute(update_history=True)
+    )
 
     if training:
         if self._clab_masked_reset.recorder_graph is not None:
