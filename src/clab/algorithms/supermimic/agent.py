@@ -7,9 +7,11 @@ history and analytic reward/termination. No learned reward head is introduced.
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -18,7 +20,12 @@ from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
 
 from .config import SuperMimicConfig
 from .networks import Critic, Policy, WorldModel, WorldModelEnsemble
-from .wm_graph import WorldModelUpdateGraph
+from .wm_graph import PolicyUpdateGraph, WorldModelUpdateGraph
+
+
+@lru_cache(maxsize=1)
+def _samples_into_windows(sample_windows):
+    return "out" in inspect.signature(sample_windows).parameters
 
 
 def _finite(name: str, value: torch.Tensor) -> None:
@@ -52,6 +59,37 @@ def _captured_adam_step(optimizer, learning_rate):
         group["lr"], group["capturable"] = old_lr, old_capturable
 
 
+def _batched_newton_schulz(x, coefficients, steps):
+    """Orthogonalize normalized BF16 matrices, one per layer or ensemble member."""
+    a, b, c = coefficients
+    for _ in range(steps):
+        gram = torch.bmm(x, x.mT)
+        update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        x = torch.baddbmm(x, update, x, beta=a)
+    return x
+
+
+def _muon_directions(grads, buffers, group, batched_ns):
+    """Update per-weight moments in place and orthogonalize equal-shaped matrices."""
+    momentum = group["momentum"]
+    torch._foreach_lerp_(buffers, grads, 1 - momentum)
+    updates = torch._foreach_lerp(grads, buffers, momentum) if group["nesterov"] else buffers
+    coefficients, steps, eps = group["ns_coefficients"], group["ns_steps"], group["eps"]
+    if len(updates) == 1:
+        return (_zeropower_via_newtonschulz(updates[0], coefficients, steps, eps),)
+
+    # Cast directly into the stack. Normalize eagerly to preserve Muon's BF16
+    # rounding at the norm and division before the compiled polynomial.
+    x = updates[0].new_empty((len(updates), *updates[0].shape), dtype=torch.bfloat16)
+    torch.stack(updates, out=x)
+    transpose = x.size(-2) > x.size(-1)
+    if transpose:
+        x = x.mT
+    x.div_(torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True).clamp_min(eps))
+    x = batched_ns(x, coefficients, steps)
+    return (x.mT if transpose else x).unbind()
+
+
 class _MuonAndAdamW:
     """Step and checkpoint the two optimizers for one network or ensemble."""
 
@@ -61,6 +99,11 @@ class _MuonAndAdamW:
             layer.weight for mlp in mlps for layer in mlp[:-1] if isinstance(layer, nn.Linear)
         ]
         hidden_set = set(hidden_weights)
+        by_shape = {}
+        for param in hidden_weights:
+            by_shape.setdefault(param.shape, []).append(param)
+        self._shape_groups = tuple(by_shape.values())
+        self._batched_ns = _batched_newton_schulz
         self.muon = torch.optim.Muon(
             hidden_weights,
             lr=learning_rate,
@@ -86,28 +129,37 @@ class _MuonAndAdamW:
         self.muon.zero_grad(set_to_none=set_to_none)
         self.adamw.zero_grad(set_to_none=set_to_none)
 
+    def enable_compile(self, enabled):
+        self._batched_ns = (
+            torch.compile(_batched_newton_schulz, fullgraph=True, dynamic=False)
+            if enabled and self._shape_groups[0][0].is_cuda else _batched_newton_schulz
+        )
+
     def step(self):
-        self.muon.step()
+        self._muon_step(self.muon.param_groups[0]["lr"])
         self.adamw.step()
 
     @torch.no_grad()
-    def captured_step(self, learning_rate):
-        # torch.optim.Muon uses a Python alpha for its final add_, which would
-        # freeze the schedule at capture. Retain its BF16 iteration and momentum
-        # arithmetic and use a device scalar for that last scaled addition.
+    def _muon_step(self, learning_rate):
         (group,) = self.muon.param_groups
-        for param in group["params"]:
-            grad = param.grad
-            momentum = self.muon.state[param]["momentum_buffer"]
-            momentum.lerp_(grad, 1 - group["momentum"])
-            direction = grad.lerp(momentum, group["momentum"]) if group["nesterov"] else momentum
-            direction = _zeropower_via_newtonschulz(
-                direction, group["ns_coefficients"], group["ns_steps"], group["eps"]
-            )
-            rate = _adjust_lr(learning_rate, group["adjust_lr_fn"], param.shape)
+        for weights in self._shape_groups:
+            params, grads, buffers = [], [], []
+            # PyTorch owns lazy initialization, including moments restored from checkpoints.
+            self.muon._init_group({"params": weights}, params, grads, buffers)
+            if not params:
+                continue
+            directions = _muon_directions(grads, buffers, group, self._batched_ns)
+            rate = _adjust_lr(learning_rate, group["adjust_lr_fn"], weights[0].shape)
             if group["weight_decay"]:
-                param.mul_(1 - learning_rate * group["weight_decay"])
-            param.addcmul_(direction, -rate)
+                torch._foreach_mul_(params, 1 - learning_rate * group["weight_decay"])
+            if isinstance(rate, torch.Tensor):
+                # A captured Python alpha would freeze the cosine schedule at capture.
+                torch._foreach_addcmul_(params, directions, [-rate] * len(params))
+            else:
+                torch._foreach_add_(params, directions, alpha=-rate)
+
+    def captured_step(self, learning_rate):
+        self._muon_step(learning_rate)
         _captured_adam_step(self.adamw, learning_rate)
 
     def state_dict(self):
@@ -116,6 +168,15 @@ class _MuonAndAdamW:
     def load_state_dict(self, state):
         self.muon.load_state_dict(state["muon"])
         _load_optimizer(self.adamw, state["adamw"])
+
+
+def _step_optimizer(optimizer, learning_rate):
+    if learning_rate is None:
+        optimizer.step()
+    elif isinstance(optimizer, _MuonAndAdamW):
+        optimizer.captured_step(learning_rate)
+    else:
+        _captured_adam_step(optimizer, learning_rate)
 
 
 @contextmanager
@@ -131,6 +192,15 @@ def _fixed_parameters(*modules):
     finally:
         for parameter, flag in parameters:
             parameter.requires_grad_(flag)
+
+
+def _survival_weights(dones):
+    # cumprod's backward inspects zeros on the host. Hard terminals with
+    # straight-through gradients need the product rule even at exactly zero.
+    survival = [torch.ones_like(dones[0])]
+    for done in dones:
+        survival.append(survival[-1] * (1 - done))
+    return torch.stack(survival[:-1]), survival[-1]
 
 
 def lambda_returns(rewards, dones, values, gamma: float, lam: float):
@@ -207,6 +277,7 @@ class SuperMimicAgent:
         self._world_model_ok = torch.ones((), dtype=torch.bool, device=self.device)
         self._world_model_fit_call = self._world_model_fit_step
         self._world_model_graph = None
+        self._policy_graph = None
         self._compiled_imagine_step = None
 
     def _compile_step(self, step):
@@ -232,6 +303,8 @@ class SuperMimicAgent:
         """
         if type(enabled) is not bool:
             raise ValueError("World-model compilation must be explicitly enabled or disabled")
+        if isinstance(self.wm_optimizer, _MuonAndAdamW):
+            self.wm_optimizer.enable_compile(enabled)
         # A single update uses the same step eight times. Compile its forward and
         # backward once per input gradient layout without unrolling the whole window.
         self._world_model_fit_call = (
@@ -246,16 +319,20 @@ class SuperMimicAgent:
         )
 
     def enable_policy_update_compile(self, enabled: bool = True) -> None:
-        """Compile one imagined transition (policy, WM step, reward, observation).
-
-        Lazy and fail-closed like the WM path: an unsupported full graph raises
-        on first use instead of silently running eager. Not a checkpoint field.
-        """
+        """Compile one imagined transition and capture the actor and critic CUDA updates."""
         if type(enabled) is not bool:
             raise ValueError("Policy-update compilation must be explicitly enabled or disabled")
+        for optimizer in (self.policy_optimizer, self.critic_optimizer):
+            if isinstance(optimizer, _MuonAndAdamW):
+                optimizer.enable_compile(enabled)
         self._compiled_imagine_step = (
             self._compile_step(self._imagine_step)
             if enabled
+            else None
+        )
+        self._policy_graph = (
+            PolicyUpdateGraph(self.device, self.policy_optimizer.param_groups[0]["lr"])
+            if enabled and self.device.type == "cuda"
             else None
         )
 
@@ -358,19 +435,24 @@ class SuperMimicAgent:
         check_world_model_updates once per iteration, before any checkpoint.
         """
         kwargs = {} if env_range is None else {"env_range": env_range}
-        batches = [
-            buffer.sample_windows(
-                self.cfg.wm_batch_size,
-                self.cfg.wm_window,
-                keys=("s", "s1", "a", "context"),
-                **kwargs,
-            )
-            for _ in range(self.cfg.wm_ensemble_size)
-        ]
-        if self._world_model_graph is None:
-            metrics = self._fit_world_model(batches)
+        sample = buffer.sample_windows
+        args = (self.cfg.wm_batch_size, self.cfg.wm_window)
+        kwargs["keys"] = ("s", "s1", "a", "context")
+        graph = self._world_model_graph
+        if graph is not None and graph.graph is not None and _samples_into_windows(
+            getattr(sample, "__func__", sample)
+        ):
+            def sample_into(batches):
+                for batch in batches:
+                    sample(*args, **kwargs, out=batch)
+
+            metrics = graph.run_sampled(self._fit_world_model, sample_into)
         else:
-            metrics = self._world_model_graph.run(self._fit_world_model, batches)
+            batches = [sample(*args, **kwargs) for _ in range(self.cfg.wm_ensemble_size)]
+            metrics = (
+                self._fit_world_model(batches) if graph is None
+                else graph.run(self._fit_world_model, batches)
+            )
         self.world_model_updates += 1
         names = (
             "wm_loss", "wm_step_loss", "wm_last_error",
@@ -393,12 +475,7 @@ class SuperMimicAgent:
             [nn.utils.clip_grad_norm_(group, self.cfg.max_grad_norm) for group in groups]
         ).mean()
         self._world_model_ok &= valid & torch.isfinite(grad)
-        if learning_rate is None:
-            self.wm_optimizer.step()
-        elif isinstance(self.wm_optimizer, _MuonAndAdamW):
-            self.wm_optimizer.captured_step(learning_rate)
-        else:
-            _captured_adam_step(self.wm_optimizer, learning_rate)
+        _step_optimizer(self.wm_optimizer, learning_rate)
         loss = torch.stack([loss.detach() for loss, _, _ in results]).mean()
         stats = torch.stack([stats for _, stats, _ in results]).mean(0)
         return torch.cat((loss[None], stats, grad.detach()[None]))
@@ -438,8 +515,8 @@ class SuperMimicAgent:
         """One imagined transition as a pure tensor function (optionally compiled).
 
         Validity is returned as device flags rather than checked here, so the
-        rollout queues without host synchronization; update_policy checks all
-        flags once, before any backward pass or optimizer step.
+        rollout queues without host synchronization. The caller checks them with
+        the loss, targets and gradient norms after the update.
         """
         features = self.mdp.critic_features(state, context, obs)
         action = self.policy(obs)
@@ -481,10 +558,31 @@ class SuperMimicAgent:
         )
 
     def update_policy(self, buffer) -> dict[str, torch.Tensor]:
-        cfg = self.cfg
         start = buffer.sample_starts(
-            cfg.policy_batch_size, cfg.reset_start_fraction, keys=("s", "obs", "context")
+            self.cfg.policy_batch_size, self.cfg.reset_start_fraction, keys=("s", "obs", "context")
         )
+        if self._policy_graph is None:
+            metrics, flags = self._fit_imagined_critic(self._update_actor(start))
+        else:
+            # Runner timing is registered on the last actor optimizer. Python hooks
+            # fire on warmup, but replay launches no Python optimizer step.
+            opt = getattr(self.policy_optimizer, "adamw", self.policy_optimizer)
+            hooks = opt._optimizer_step_post_hooks
+
+            def actor_finished():
+                for hook in hooks.values():
+                    hook(opt, (opt,), {})
+
+            metrics, flags = self._policy_graph.run(
+                self._update_actor, self._fit_imagined_critic, start,
+                actor_finished if hooks else None,
+            )
+        self._check_policy_update(flags)
+        self.policy_updates += 1
+        return metrics
+
+    def _update_actor(self, start, learning_rate=None):
+        cfg = self.cfg
         state, obs, context = start["s"], start["obs"], start["context"]
         imagine_step = self._compiled_imagine_step
         if imagine_step is None:
@@ -521,80 +619,94 @@ class SuperMimicAgent:
             valid = valid & torch.cat((final_ok, valid.new_ones(len(valid) - 1)))
             features.append(final)
             reward_tensor, done_tensor = torch.stack(rewards), torch.stack(dones)
-            alive = torch.cumprod(1 - done_tensor, dim=0)
-            before = torch.cat((torch.ones_like(alive[:1]), alive[:-1]), dim=0)
+            before, final_survival = _survival_weights(dones)
             discount = cfg.gamma ** torch.arange(cfg.horizon, device=self.device)[:, None]
             objective = (discount * before * reward_tensor).sum(0)
-            objective = objective + cfg.gamma**cfg.horizon * alive[-1] * self.critic(features[-1])
+            objective = objective + cfg.gamma**cfg.horizon * final_survival * self.critic(features[-1])
             policy_loss = -objective.mean()
-            # One host synchronization for every imagined-step and loss check.
-            if not bool(valid.all() & in_range & torch.isfinite(policy_loss)):
-                if bool(valid.all()) and not bool(in_range):
-                    raise ValueError("MDP imagined termination must be in [0, 1]")
-                failed = [
-                    name
-                    for name, ok in zip(self._IMAGINATION_CHECKS, valid.tolist(), strict=True)
-                    if not ok
-                ]
-                raise FloatingPointError(
-                    "SuperMimic non-finite " + (", ".join(failed) if failed else "policy loss")
-                )
             self.policy_optimizer.zero_grad(set_to_none=True)
             policy_loss.backward()
-            grad = nn.utils.clip_grad_norm_(
-                self.policy.parameters(), cfg.max_grad_norm, error_if_nonfinite=True
-            )
+            grad = nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.max_grad_norm)
             nn.utils.clip_grad_value_(self.policy.parameters(), cfg.policy_grad_value_clip)
-            self.policy_optimizer.step()
-        self.policy_updates += 1
-
-        # Targets and survival weights are fixed throughout critic optimization.
-        with torch.no_grad():
-            x = torch.stack([feature.detach() for feature in features])
-            weights = before.detach().reshape(-1)
-            valid_rows = weights > 0
-            self.critic.norm.update(x[:-1].flatten(0, 1)[valid_rows])
-            values = self.critic(x)
-            targets = lambda_returns(
-                reward_tensor.detach(), done_tensor.detach(), values, cfg.gamma, cfg.lambda_return
-            )
-            _finite("critic targets", targets)
-            xf = x[:-1].flatten(0, 1)[valid_rows]
-            yf = targets.flatten()[valid_rows]
-            weights = weights[valid_rows]
-        # Native hard terminals create unreachable imagined tails. Exclude them
-        # rather than fitting critic values on states the task cannot visit.
-        critic_loss_sum = torch.zeros((), device=self.device)
-        critic_updates = 0
-        for _ in range(cfg.critic_epochs):
-            permutation = torch.randperm(xf.shape[0], device=self.device)
-            chunks = permutation.tensor_split(min(cfg.critic_minibatches, xf.shape[0]))
-            for indices in chunks:
-                error = (self.critic(xf[indices]) - yf[indices]).square()
-                critic_loss = (error * weights[indices]).sum() / weights[indices].sum()
-                self.critic_optimizer.zero_grad(set_to_none=True)
-                critic_loss.backward()
-                # Non-finite loss or gradients raise here, before the optimizer step.
-                nn.utils.clip_grad_norm_(
-                    self.critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True
-                )
-                self.critic_optimizer.step()
-                critic_loss_sum = critic_loss_sum + critic_loss.detach()
-                critic_updates += 1
+            _step_optimizer(self.policy_optimizer, learning_rate)
+        reward_tensor = reward_tensor.detach()
+        done_tensor = done_tensor.detach()
+        before = before.detach()
         metrics = {
             "policy_loss": policy_loss.detach(),
-            "critic_loss": critic_loss_sum / critic_updates,
-            "imagined_reward": (before.detach() * reward_tensor.detach()).sum(0).mean(),
-            "imagined_survival": alive[-1].detach().mean(),
+            "imagined_reward": (before * reward_tensor).sum(0).mean(),
+            "imagined_survival": final_survival.detach().mean(),
             "policy_grad_norm": grad.detach(),
         }
         if cfg.wm_ensemble_size > 1:
             # Survival-weighted mean over reachable imagined steps (as the reward).
-            disagreement = (torch.stack(disagreements) * before.detach()).sum()
-            disagreement = disagreement / before.detach().sum().clamp_min(1)
+            disagreement = (torch.stack(disagreements) * before).sum() / before.sum().clamp_min(1)
             metrics["imagined_disagreement"] = disagreement
             metrics["imagined_uncertainty_penalty"] = cfg.uncertainty_penalty * disagreement
-        return metrics
+        actor_checks = torch.stack((in_range, torch.isfinite(policy_loss), torch.isfinite(grad)))
+        flags = torch.cat((valid, actor_checks))
+        x = torch.stack([feature.detach() for feature in features])
+        return (x, reward_tensor, done_tensor, before), metrics, flags
+
+    def _fit_imagined_critic(self, rollout, learning_rate=None):
+        inputs, metrics, flags = rollout
+        loss, critic_flags = self._update_critic(*inputs, learning_rate=learning_rate)
+        return {**metrics, "critic_loss": loss}, torch.cat((flags, critic_flags))
+
+    def _update_critic(self, x, reward_tensor, done_tensor, before, learning_rate=None):
+        cfg = self.cfg
+        with torch.no_grad():
+            xf = x[:-1].flatten(0, 1)
+            weights = before.reshape(-1)
+            # The sliced update counted the whole rollout when it crossed max_count.
+            # Give update_masked one block to preserve that cutoff.
+            norm_ok = self.critic.norm.update_masked(xf[None], (weights > 0)[None])
+            targets = lambda_returns(
+                reward_tensor, done_tensor, self.critic(x), cfg.gamma, cfg.lambda_return
+            ).flatten()
+        loss_sum = torch.zeros((), device=self.device)
+        grads_finite = torch.ones((), dtype=torch.bool, device=self.device)
+        for _ in range(cfg.critic_epochs):
+            permutation = torch.randperm(xf.shape[0], device=self.device)
+            for indices in permutation.tensor_split(cfg.critic_minibatches):
+                wi = weights[indices]
+                error = (self.critic(xf[indices]) - targets[indices]).square()
+                loss = (error * wi).sum() / wi.sum().clamp_min(1.0)
+                self.critic_optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                norm = nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
+                grads_finite = grads_finite & torch.isfinite(norm)
+                _step_optimizer(self.critic_optimizer, learning_rate)
+                loss_sum += loss.detach()
+        return loss_sum / (cfg.critic_epochs * cfg.critic_minibatches), torch.stack(
+            (norm_ok, torch.isfinite(targets).all(), grads_finite)
+        )
+
+    def _check_policy_update(self, flags):
+        # Transfer the small vector once, including all critic minibatches.
+        checks = flags.tolist()
+        valid = checks[:len(self._IMAGINATION_CHECKS)]
+        in_range, policy_ok, actor_ok, norm_ok, targets_ok, critic_ok = checks[len(valid):]
+        if not all(valid):
+            failed = [
+                name for name, ok in zip(self._IMAGINATION_CHECKS, valid, strict=True) if not ok
+            ]
+            raise FloatingPointError("SuperMimic non-finite " + ", ".join(failed))
+        if not in_range:
+            raise ValueError("MDP imagined termination must be in [0, 1]")
+        if not policy_ok:
+            raise FloatingPointError("SuperMimic non-finite policy loss")
+        if actor_ok:
+            if not norm_ok:
+                raise FloatingPointError("Normalizer moments overflowed; previous statistics preserved")
+            if not targets_ok:
+                raise FloatingPointError("SuperMimic non-finite critic targets")
+        if not actor_ok or not critic_ok:
+            raise RuntimeError(
+                "The total norm of order 2.0 for gradients from `parameters` is non-finite, "
+                "so it cannot be clipped. To disable this error and scale the gradients by "
+                "the non-finite norm anyway, set `error_if_nonfinite=False`"
+            )
 
     def set_learning_rate(self, learning_rate: float) -> None:
         if (
@@ -608,6 +720,8 @@ class SuperMimicAgent:
                 group["lr"] = learning_rate
         if self._world_model_graph is not None:
             self._world_model_graph.learning_rate.fill_(learning_rate)
+        if self._policy_graph is not None:
+            self._policy_graph.learning_rate.fill_(learning_rate)
 
     def state_dict(self) -> dict:
         """Optimizer/model state only; this does not snapshot simulator or replay."""
@@ -650,6 +764,10 @@ class SuperMimicAgent:
             # must reference those new allocations and the restored learning rate.
             self._world_model_graph = WorldModelUpdateGraph(
                 self.device, self.wm_optimizer.param_groups[0]["lr"]
+            )
+        if self._policy_graph is not None:
+            self._policy_graph = PolicyUpdateGraph(
+                self.device, self.policy_optimizer.param_groups[0]["lr"]
             )
         self.world_model_updates = state["world_model_updates"]
         self.policy_updates = state["policy_updates"]
