@@ -10,7 +10,7 @@ from mjlab.utils.lab_api.math import quat_apply_inverse
 from clab.cell.workspace import TABLE_Z
 from clab.rl.capture import PlantCapture, collider_names, context_layout
 from clab.rl.reset_categories import Category
-from clab.rl.tasks import TaskBinding
+from clab.rl.task_binding import TaskBinding
 from clab.rl.tasks.square.mdp import SquareMDP
 from clab.rl.tasks.square.measurements import SquareMeasurements
 from clab.tasks.square.geometry import NUT_HALF_HEIGHT, PEG_HALF_HEIGHT

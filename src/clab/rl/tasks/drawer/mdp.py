@@ -128,7 +128,7 @@ class DrawerMDP(KukaMDP):
             required_steps=required_steps,
             action_cfg=action_cfg,
         )
-        self.input = Fields((*_MODEL, *COMMAND_FIELDS, *context_fields.widths.items()))
+        self.input = Fields((*_MODEL, *COMMAND_FIELDS, *self.context.widths.items()))
         self.input_dim = self.input.size
         self.critic_dim = self.critic_state_dim + self.context_dim + self.obs_dim
         self.error_floor[self.delta.slices["slide_q"]] = 1e-3
@@ -255,12 +255,12 @@ class DrawerMDP(KukaMDP):
         return self._count_success(updated, self._final(updated, end)), end, frames, tcp
 
     def integrate(self, s, delta, a, c):
-        _, new, tendon = self._command(s, a)
+        _, new, tendon = self._command(s, self._applied_action(s, a, c))
         return self._transition(s, delta, a, c, new, tendon)[0]
 
     def imagine_endpoint(self, s, a, c, obs, delta, new, tendon):
         post, end, frames, tcp = self._transition(s, delta, a, c, new, tendon)
-        shaped = self._shaping(s, a, post, tcp, end)
+        shaped = self._shaping(s, self._applied_action(s, a, c), post, tcp, end)
         count = self.state.get(post, "success_count").squeeze(-1)
         reward, done = self._reward_from_count(s, a, post, shaped, count, frames)
         history = self._append_frame(obs, self._observe_at_tcp(post, c, tcp))

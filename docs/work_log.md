@@ -2177,3 +2177,92 @@ unequal sample sizes. The PNG decoded successfully.
 passed. `CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 uv run pytest -q -m "not gpu"`
 passed 150 tests in 26.67 s with 19 GPU tests deselected. The 12 warnings comprised
 11 MuJoCo attachment warnings and one Torch probe of the CUDA driver stub.
+
+## 2026-12-10 JST — WP5 CPU integration
+
+Integrated square, mug_hang and drawer on base `18cbd7b`. Collection and
+training use the task bindings directly. Drawer snapshots include the eight
+native process fields. Restoring a snapshot into the expert environment now
+advances the native process once per completed validation step. The regression
+observed zero updates before the fix and one on each of steps 1 through 10
+afterwards.
+
+With one step of control latency, drawer's critic declared 557 inputs and
+produced 558. The model declared 292 inputs and received 293. Both declarations
+now include the latency flag. The imagined controller and manipulation reward
+use the command from the queue, and the issued action enters the next observation.
+The exported drawer actor rolls five physical frames and appends the current
+13 process features just before normalization.
+
+At the native startup pose, `mujoco.mj_forward` on the model produced by
+`make_train_env_cfg` gave the following counts for one CPU world. Each
+configuration completed a reset and one zero-action step with overflow mask 0.
+Square and drawer use the original startup poses and the default 64 sensor
+matches. Mug hang uses its native contact capacity for sensor matches.
+
+| Task | Startup contacts / capacity | Constraint rows / capacity | Peak sensor matches / capacity |
+| --- | ---: | ---: | ---: |
+| square | 40 / 256 | 134 / 1024 | 20 / 64 |
+| mug_hang | 269 / 512 | 821 / 2048 | 77 / 512 |
+| drawer | 30 / 256 | 105 / 1024 | 10 / 64 |
+
+The checks ran with the CUDA and NVML driver stubs ahead of system libraries,
+Warp reporting only CPU, and the following environment settings.
+
+```bash
+export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+uv sync --extra dev
+uv run clab resets collect --help
+uv run pytest -qs tests/test_wp5_integration.py
+uv run ruff check src tests
+uv run pytest -q -m "not gpu"
+```
+
+The 36 integration cases exercised two-world train and play rollouts, the CLI,
+and six FP32 decisions per task with tiny untrained actors. The table gives the
+maximum absolute reconstruction error across the tested latency settings and
+the maximum action error relative to `load_policy`. In training the reference
+is the clean measured frame and the test checks the configured noise bounds.
+In play it also rebuilds the full observation history.
+
+| Task | Actor inputs | Rebuild error | Export action error |
+| --- | ---: | ---: | ---: |
+| box_in_bin | 255 | 1.87429e-7 | 0 |
+| banana | 255 | 1.86730e-7 | 0 |
+| shelf_place | 255 | 1.85566e-7 | 0 |
+| knob_turn | 255 | 1.80444e-7 | 0 |
+| door_open | 255 | 1.78814e-7 | 0 |
+| square | 255 | 1.68802e-7 | 0 |
+| mug_hang | 270 | 1.85566e-7 | 0 |
+| drawer | 278 | 1.87661e-7 | 0 |
+
+Across 19 delayed-imagination cases, reward gradients were finite. For delayed
+worlds the derivative of the TCP setpoint with respect to the issued command
+was zero on the first tick. On the second tick the maximum absolute position
+derivative per case ranged from 0.0142179 to 0.0200000 m per unit raw action.
+The drawer export check also changed all 13 process channels and ran inference
+in a fresh process with simulator imports blocked.
+
+A separate CPU check ran `SuperMimicRunner.collect(3)` and
+`SuperMimicAgent.update_policy(runner.buffer)` for each task. Each collected
+six transitions from two worlds with layout seeds 3 and 11. Four of eight
+sampled starts had one-step latency. All eight FP32 Muon updates (two imagined
+ticks, eight-unit networks) changed the actor weights, and actor gradient norms
+before clipping ranged from 0.0246867 to 0.0563244. In a held-pod drawer
+regression, opening outside the tray cost 2.0 on the tick the command took effect.
+
+One in-memory expert collection per task checked the reset categories.
+
+```bash
+for task in square mug_hang drawer; do
+  uv run python -c 'import sys; from clab.rl.collect import collect; from clab.rl.reset_categories import categories_for; t=sys.argv[1]; collect(t, categories_for(t), [0], 1, "cpu")' "$task"
+done
+```
+
+Seed 0 succeeded in all three tasks. All 14 expert snapshots passed their
+0.5 s holds (square 4/4, mug_hang 4/4, drawer 6/6), with zero stops,
+penetrations or category failures. These are single-seed integration checks.
+
+Ruff passed. The full CPU suite passed 233 tests in 156.12 s, with 19 GPU
+tests deselected. Of the 16 warnings, 15 came from MuJoCo attaching the
+gripper model and one from Torch probing the CUDA driver stub.

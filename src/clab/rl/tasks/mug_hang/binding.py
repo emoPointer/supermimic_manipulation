@@ -7,7 +7,7 @@ The shared collector owns the ten-step restore hold and bank persistence.
 
 from clab.rl.capture import PlantCapture, collider_names, context_layout
 from clab.rl.reset_categories import Category
-from clab.rl.tasks import TaskBinding
+from clab.rl.task_binding import TaskBinding
 from clab.rl.tasks.mug_hang.geometry import mug_landed
 from clab.rl.tasks.mug_hang.mdp import MugHangMDP
 from clab.rl.tasks.mug_hang.measurements import MugHangMeasurements

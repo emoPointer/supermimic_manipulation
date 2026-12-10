@@ -1,4 +1,4 @@
-"""Map the five easy tasks' reset-bank categories to measured expert states.
+"""Map KUKA reset-bank categories to measured expert states.
 
 Use categories_for("knob_turn") for the ordered categories and create the
 hinge_midpoint_trigger immediately after a seeded reset. Angles are radians;
@@ -26,6 +26,18 @@ class Category:
 
 def categories_for(task_name: str) -> dict[str, Category]:
     """Bank names in training order. Category zero comes from a live reset."""
+    if task_name == "square":
+        from clab.rl.tasks.square.binding import RESET_CATEGORIES
+
+        return RESET_CATEGORIES
+    if task_name == "mug_hang":
+        from clab.rl.tasks.mug_hang.binding import RESET_CATEGORIES
+
+        return RESET_CATEGORIES
+    if task_name == "drawer":
+        from clab.rl.tasks.drawer.binding import RESET_CATEGORIES
+
+        return RESET_CATEGORIES
     pre = {"pre_grasp": Category("pick_descend", "pregrasp")}
     if task_name in ("box_in_bin", "banana", "shelf_place"):
         over = {"box_in_bin": "over_bin", "banana": "over_plate", "shelf_place": "over_shelf"}
@@ -58,7 +70,7 @@ def categories_for(task_name: str) -> dict[str, Category]:
 
 
 def hinge_midpoint_trigger(env, task_name: str):
-    """Return a first-crossing predicate for the measured hinge, or None for free objects."""
+    """Return a first-crossing predicate for an articulated task's measured joint."""
     if task_name == "knob_turn":
         joint = env.scene["knob"].data
         initial = env.extras["knob_start_q"]
@@ -72,4 +84,8 @@ def hinge_midpoint_trigger(env, task_name: str):
         return halfway
     if task_name == "door_open":
         return lambda: door_angle(env) >= DOOR_MID_ANGLE
+    if task_name == "drawer":
+        from clab.rl.tasks.drawer.binding import midpoint_trigger
+
+        return midpoint_trigger(env)
     return None

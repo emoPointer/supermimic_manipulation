@@ -31,15 +31,21 @@ from clab.rl.control import TrainImpActionCfg
 from clab.rl.randomization import randomize_dynamics
 from clab.rl.resets import ResetFromBank, maintain_layout_pool, prepare_layout_pool
 from clab.rl.tasks import TASK_BINDINGS
+from clab.rl.tasks.drawer import binding as drawer_binding
+from clab.rl.tasks.mug_hang import binding as mug_hang_binding
+from clab.rl.tasks.square import binding as square_binding
 from clab.tasks import load_task
 
-# (contact records per world, constraint rows per world) from the rollout peaks.
+# Per-world contact records and constraint rows. The three WP5 tasks use native capacities.
 _CONTACT_CAPACITY = {
     "box_in_bin": (48, 168),
     "banana": (40, 160),
     "door_open": (48, 176),
     "shelf_place": (112, 360),
     "knob_turn": (28, 120),
+    "square": square_binding.CONTACT_CAPACITY,
+    "mug_hang": mug_hang_binding.CONTACT_CAPACITY,
+    "drawer": drawer_binding.CONTACT_CAPACITY,
 }
 
 
@@ -47,9 +53,8 @@ def collection_sim_cfg(task):
     """Size the training contact/constraint workspaces, keeping the native physics preset."""
     contacts, constraints = _CONTACT_CAPACITY[task.name]
     cfg = sim_cfg(nconmax=contacts, njmax=constraints)
-    if task.name == "shelf_place":
-        # The bowl's many hulls need the full sensor-match budget independent of
-        # the measured rollout contact/constraint workspaces.
+    if task.name in ("shelf_place", "mug_hang"):
+        # Contacts with the bowl and mug hulls need the full sensor-match budget.
         cfg.contact_sensor_maxmatch = task.nconmax
     return cfg
 
@@ -200,4 +205,6 @@ def make_train_env_cfg(
         auto_reset=True,
     )
     install_capture(cfg)
+    if task.name == "drawer":
+        drawer_binding.configure_drawer(cfg)
     return cfg

@@ -20,11 +20,10 @@ from clab.control.actions import arm_term
 from clab.control.arm import rotation_from_vector, rotation_vector
 from clab.env.task import REST_ANGULAR, REST_LINEAR, at_rest, rotation_z
 from clab.expert import object_goal_tcp, top_down
-from clab.rl.env_cfg import _CONTACT_CAPACITY, make_train_env_cfg
+from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.task_geometry import distance_reward, grasp_angle
-from clab.rl.tasks import TASK_BINDINGS
 from clab.rl.tasks.mug_hang import geometry as geo
 from clab.rl.tasks.mug_hang.binding import (
     CONTACT_CAPACITY,
@@ -38,15 +37,12 @@ from clab.tasks.mug_hang import task as native
 
 
 @torch.inference_mode()
-def test_expert_geometry_actor_and_reset_phases(monkeypatch):
+def test_expert_geometry_actor_and_reset_phases():
     from test_kuka_mdp import _expert_action
 
     from clab.rl.adapter import KukaAdapter
 
-    monkeypatch.setitem(TASK_BINDINGS, "mug_hang", TASK_BINDING)
-    monkeypatch.setitem(_CONTACT_CAPACITY, "mug_hang", CONTACT_CAPACITY)
     cfg = make_train_env_cfg("mug_hang", 2, play=True, episode_seeds=[3, 23])
-    cfg.sim.contact_sensor_maxmatch = CONTACT_SENSOR_MAXMATCH
     env = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         # The default compiled scene overlays the mug hulls with the tree before randomization.

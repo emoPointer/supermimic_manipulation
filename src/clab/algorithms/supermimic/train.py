@@ -22,6 +22,7 @@ from mjlab.utils.os import dump_yaml
 
 from clab.rl.adapter import KukaAdapter
 from clab.rl.env_cfg import make_train_env_cfg
+from clab.rl.tasks.drawer.binding import DrawerAdapter
 from clab.simulation import configure_cuda_graph
 
 from .agent import SuperMimicAgent
@@ -189,7 +190,8 @@ def train(
     handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         env = ManagerBasedRlEnv(cfg, device=device)
-        adapter = KukaAdapter(env, **adapter_options)
+        adapter_cls = DrawerAdapter if task == "drawer" else KukaAdapter
+        adapter = adapter_cls(env, **adapter_options)
         mdp_contract = adapter.mdp.contract()
         metadata["reward_mode"] = mdp_contract["reward_mode"]
         metadata["reward_matches_native"] = adapter.mdp.reward_matches_native

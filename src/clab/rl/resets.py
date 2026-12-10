@@ -51,7 +51,12 @@ def snapshot(env, ids: torch.Tensor) -> dict[str, torch.Tensor]:
     fields.update(gripper_goal=arm._gripper_goal, gripper_target=arm._gripper_target)
     if "knob" in env.scene.entities:
         fields["knob_start_q"] = env.extras["knob_start_q"]
-    return {key: value.index_select(0, ids) for key, value in fields.items()}
+    rows = {key: value.index_select(0, ids) for key, value in fields.items()}
+    if "drawer" in env.scene.entities:
+        from clab.rl.tasks.drawer.binding import capture_process
+
+        rows["drawer_process"] = capture_process(env, ids)
+    return rows
 
 
 def _write_poses(env, ids, rows):
@@ -84,6 +89,10 @@ def restore(env, ids: torch.Tensor, rows: dict[str, torch.Tensor]) -> None:
     env.sim.reset(ids)
     env.scene.reset(ids)
     _write_poses(env, ids, rows)
+    if "drawer_process" in rows:
+        from clab.rl.tasks.drawer.binding import restore_process
+
+        restore_process(env, ids, rows["drawer_process"])
     env.action_manager.reset(ids)
     arm = arm_term(env)
     posture = arm.controller.posture

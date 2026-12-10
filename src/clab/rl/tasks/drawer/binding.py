@@ -196,6 +196,7 @@ def _process_frame(env):
 def _critic_observation(env, task_name):
     if not hasattr(env, "termination_manager"):
         width = DrawerMDP.critic_state_dim + sum(w for _, w in TASK_BINDING.context_fields)
+        width += int(1 in env.cfg.actions["arm"].latency_steps)
         return torch.zeros(env.num_envs, width + DrawerMDP.obs_dim, device=env.device)
     state, context = capture_state(env)
     history = env.observation_manager._group_obs_term_history_buffer["actor"]["frame"].buffer

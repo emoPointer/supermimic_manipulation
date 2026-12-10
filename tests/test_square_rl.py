@@ -26,14 +26,12 @@ from clab.env.make import reset_episodes
 from clab.env.task import rotation_z, write_state, yaw_quaternion
 from clab.expert import top_down
 from clab.rl.adapter import KukaAdapter
-from clab.rl.env_cfg import _CONTACT_CAPACITY, make_train_env_cfg
+from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.task_geometry import distance_reward, grasp_angle, grasp_symmetries
-from clab.rl.tasks import TASK_BINDINGS
 from clab.rl.tasks.square import geometry
 from clab.rl.tasks.square.binding import (
-    CONTACT_CAPACITY,
     RESET_CATEGORIES,
     TASK_BINDING,
     reset_region_ok,
@@ -46,15 +44,12 @@ from clab.tasks.square import task
 
 @pytest.fixture(scope="module")
 def square_env():
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setitem(TASK_BINDINGS, "square", TASK_BINDING)
-        patch.setitem(_CONTACT_CAPACITY, "square", CONTACT_CAPACITY)
-        env = ManagerBasedRlEnv(make_train_env_cfg("square", 2, play=True), device="cpu")
-        try:
-            reset_episodes(env, [47, 53])
-            yield env
-        finally:
-            env.close()
+    env = ManagerBasedRlEnv(make_train_env_cfg("square", 2, play=True), device="cpu")
+    try:
+        reset_episodes(env, [47, 53])
+        yield env
+    finally:
+        env.close()
 
 
 def test_bank_phases(square_env):

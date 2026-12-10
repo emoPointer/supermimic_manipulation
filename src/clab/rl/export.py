@@ -9,7 +9,9 @@ Supply one clean actor frame at 20 Hz. For the easy tasks its order is the
 object or key in the goal frame (9), previous raw action (7), arm angles (7),
 gripper driver angle (1), TCP in the base (9), object or key in the TCP (9),
 and goal in the TCP (9). Pack each pose as xyz followed by rotation matrix
-columns 0 and 1. TCP measurements and targets are in iiwa_link_0, metres and wxyz.
+columns 0 and 1. For drawer, the physical frame ends with slide position (m) and
+velocity (m/s). Pass its 13 current process features as `extra` on every call.
+TCP measurements and targets are in iiwa_link_0, metres and wxyz.
 This module computes the command sent to the impedance controller. The
 controller owns workspace limits, setpoint tracking and tendon slew.
 """
@@ -30,15 +32,18 @@ def export_policy(checkpoint: str | Path, output: str | Path) -> None:
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     actor = state["agent"]["policy"]
     obs_dim = actor["obs_norm._mean"].shape[-1]
+    extra_dim = 13 if state["task"] == "drawer" else 0
     hidden = list(state["config"]["policy_hidden"])
     config = {
         "policy_hidden": hidden,
         "obs_dim": obs_dim,
-        "frame_dim": obs_dim // _HISTORY_LENGTH,
+        "frame_dim": (obs_dim - extra_dim) // _HISTORY_LENGTH,
         "history_length": _HISTORY_LENGTH,
         "action_dim": actor[f"net.{2 * len(hidden)}.bias"].numel(),
         "amp": "none",
     }
+    if extra_dim:
+        config["extra_dim"] = extra_dim
     metadata = {
         "task": state["task"],
         "controller": "imp",
@@ -116,17 +121,25 @@ class DeployedKukaPolicy:
         self.history = None
 
     @torch.inference_mode()
-    def act(self, frame, tcp_pos, tcp_quat_wxyz) -> tuple[torch.Tensor, AbsoluteTarget]:
-        """Push one frame and return the raw seven-vector and its absolute TCP command."""
+    def act(self, frame, tcp_pos, tcp_quat_wxyz, extra=None) -> tuple[torch.Tensor, AbsoluteTarget]:
+        """Return the raw action and absolute TCP command for this frame and current process."""
         frame = torch.as_tensor(frame, dtype=torch.float32, device="cpu").reshape(
             1, self.config["frame_dim"]
         )
         if self.history is None:
-            self.history = frame.repeat(self.config["history_length"], 1)
+            history = frame.repeat(self.config["history_length"], 1)
         else:
-            self.history = torch.cat((self.history[1:], frame))
+            history = torch.cat((self.history[1:], frame))
+        observation = history.reshape(1, -1)
+        extra_dim = self.config.get("extra_dim", 0)
+        if extra_dim:
+            if extra is None:
+                raise ValueError("Drawer policy requires the current process features in extra")
+            process = torch.as_tensor(extra, dtype=torch.float32, device="cpu")
+            observation = torch.cat((observation, process.reshape(1, extra_dim)), -1)
+        self.history = history
         with torch.autocast("cpu", enabled=False):
-            x = (self.history.reshape(1, -1) - self.mean) / self.denominator
+            x = (observation - self.mean) / self.denominator
             for weight, bias in self.layers[:-1]:
                 x = F.elu(F.linear(x, weight, bias))
             raw = F.linear(x, *self.layers[-1])[0]

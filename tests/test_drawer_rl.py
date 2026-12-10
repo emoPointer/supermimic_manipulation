@@ -15,6 +15,8 @@ from clab.cell.control import imp_action_cfg
 from clab.cell.robot import robot_spec
 from clab.env.make import reset_episodes
 from clab.expert import top_down
+from clab.rl.control import TrainImpActionCfg
+from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.tasks.drawer import geometry
@@ -30,23 +32,6 @@ def mdp():
         Fields((("fixture_position", 3), ("fixture_rotation", 6))),
         action_cfg=imp_action_cfg(input_mode="relative", dtype=torch.float32),
     )
-
-
-@pytest.fixture
-def drawer_cfg(monkeypatch):
-    from clab.rl import env_cfg
-    from clab.rl.tasks import TASK_BINDINGS
-    from clab.rl.tasks.drawer.binding import CONTACT_CAPACITY, TASK_BINDING, configure_drawer
-
-    monkeypatch.setitem(TASK_BINDINGS, "drawer", TASK_BINDING)
-    monkeypatch.setitem(env_cfg._CONTACT_CAPACITY, "drawer", CONTACT_CAPACITY)
-
-    def build(n, *, play=True, **kwargs):
-        cfg = env_cfg.make_train_env_cfg("drawer", n, play=play, **kwargs)
-        configure_drawer(cfg)
-        return cfg
-
-    return build
 
 
 def _states(mdp, n):
@@ -262,10 +247,37 @@ def test_stage_reward_gradient_signs(mdp, record_property):
     record_property("lift_carry_release_action_gradients", draw[1:4, 6].tolist())
 
 
-def test_native_frame_and_exactly_one_predicate_call(drawer_cfg, record_property):
+def test_delayed_release_penalizes_the_applied_command(mdp):
+    cfg = TrainImpActionCfg(**vars(mdp.cfg), latency_steps=(1,))
+    delayed = DrawerMDP(mdp.gripper, mdp.context, action_cfg=cfg)
+    state, context = _states(delayed, 2)
+    g = delayed.state.get
+    delayed.context.get(context, "latency").fill_(1)
+    hinges = g(state, "gripper_q")
+    hinges[:] = state.new_tensor((0.37, 0.0, 0.37, -0.37) * 2)
+    hand = delayed.gripper(g(state, "arm_q"), hinges)
+    g(state, "object_position").copy_(hand.geom_position[:, list(delayed.gripper.pad_box_indices)].mean(1))
+    g(state, "stage").fill_(1)
+    # Both rows hold the pod outside the tray. Only row zero's queued command opens.
+    pending = g(state, "previous_action")
+    pending[:, 6] = state.new_tensor((1.0, -1.0))
+    issued = -pending
+    _, command, tendon = delayed.command_inputs(state, issued, context)
+    post, reward, _, history = delayed.imagine_endpoint(
+        state, issued, context, state.new_zeros(2, delayed.obs_dim),
+        state.new_zeros(2, delayed.delta_dim), command, tendon,
+    )
+    reference, _ = delayed.reward(state, issued, post, context)
+    torch.testing.assert_close(reward, reference, atol=1e-6, rtol=0)
+    assert (reward[1] - reward[0]).item() == pytest.approx(delayed.outside_release_penalty)
+    latest_frame = history[:, -delayed.frame_dim:]
+    torch.testing.assert_close(latest_frame[:, 9:16], issued, atol=0, rtol=0)
+
+
+def test_native_frame_and_exactly_one_predicate_call(record_property):
     from clab.rl.tasks.drawer.binding import RESET_CATEGORIES, DrawerAdapter
 
-    cfg = drawer_cfg(2, episode_seeds=[17, 53])
+    cfg = make_train_env_cfg("drawer", 2, play=True, episode_seeds=[17, 53])
     real = cfg.terminations["success"].params["predicate"]
     calls = []
 
@@ -330,11 +342,11 @@ def test_native_frame_and_exactly_one_predicate_call(drawer_cfg, record_property
         env.close()
 
 
-def test_post_release_reset_has_identical_actor_and_critic_inputs(drawer_cfg):
+def test_post_release_reset_has_identical_actor_and_critic_inputs():
     from clab.env.task import write_state
     from clab.rl.tasks.drawer.binding import DrawerAdapter, capture_process, restore_process
 
-    cfg = drawer_cfg(2, episode_seeds=[53, 53])
+    cfg = make_train_env_cfg("drawer", 2, play=True, episode_seeds=[53, 53])
     env = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         ids = torch.arange(2)
@@ -451,14 +463,14 @@ def test_success_gradient_and_action_bounds(mdp):
     assert grad[0, 1] < 0 and grad[0, 6] > 0 and grad[0, 0] == 0
 
 
-def test_bank_restores_recorded_process_by_row_and_live_pose(drawer_cfg, tmp_path):
+def test_bank_restores_recorded_process_by_row_and_live_pose(tmp_path):
     from clab.rl.resets import snapshot
     from clab.rl.tasks.drawer.binding import capture_process
 
     ids = torch.arange(2)
     # The native sampler must also initialize the real Process when it uses
     # the unseeded layout pool, since it randomizes a separate scratch scene.
-    source = ManagerBasedRlEnv(drawer_cfg(2), device="cpu")
+    source = ManagerBasedRlEnv(make_train_env_cfg("drawer", 2, play=True), device="cpu")
     try:
         source.reset()
         proc = native.process(source)
@@ -469,7 +481,7 @@ def test_bank_restores_recorded_process_by_row_and_live_pose(drawer_cfg, tmp_pat
         proc.confirmed.fill_(True)
         proc.close_q[:] = torch.tensor([0.127, 0.124])
         rows = snapshot(source, ids)
-        rows["drawer_process"] = capture_process(source, ids)
+        torch.testing.assert_close(rows["drawer_process"], capture_process(source, ids))
         category = "released_in_open_drawer"
         path = tmp_path / "bank.pt"
         torch.save(
@@ -484,7 +496,9 @@ def test_bank_restores_recorded_process_by_row_and_live_pose(drawer_cfg, tmp_pat
     finally:
         source.close()
 
-    cfg = drawer_cfg(2, bank=path, forced_category=[0, 1], episode_seeds=[14, 15])
+    cfg = make_train_env_cfg(
+        "drawer", 2, play=True, bank=path, forced_category=[0, 1], episode_seeds=[14, 15]
+    )
     restored = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         restored.reset()
@@ -504,10 +518,10 @@ def test_bank_restores_recorded_process_by_row_and_live_pose(drawer_cfg, tmp_pat
         restored.close()
 
 
-def test_training_noise_and_critic_rebuild(drawer_cfg, record_property):
+def test_training_noise_and_critic_rebuild(record_property):
     from clab.rl.tasks.drawer.binding import DrawerAdapter
 
-    cfg = drawer_cfg(3, play=False, seed=31, episode_seeds=[17, 31, 53])
+    cfg = make_train_env_cfg("drawer", 3, play=False, seed=31, episode_seeds=[17, 31, 53])
     env = ManagerBasedRlEnv(cfg, device="cpu")
     try:
         env.reset()
@@ -574,3 +588,30 @@ def test_push_contact_matches_native_mujoco_at_four_standoffs():
                 tcp, housing, torch.eye(3)[None], tcp.new_tensor([0.02]), hand.collision_boxes()
             )
             assert touched == want and proxy.item() == touched
+
+
+def test_reset_hold_advances_native_process_once_per_step(monkeypatch):
+    from clab.env.make import make_env
+    from clab.rl.reset_validation import validate_detailed
+    from clab.rl.resets import snapshot
+
+    env = make_env(native.TASK, num_envs=1, device="cpu")
+    try:
+        reset_episodes(env, [47])
+        proc = native.process(env)
+        # A saved release witness with the pod outside the tray must fail on the first step.
+        proc.stage.fill_(2)
+        rows = snapshot(env, torch.arange(1))
+        update = proc.update
+        steps = []
+
+        def observe(**measurements):
+            steps.append(env.episode_length_buf.item())
+            return update(**measurements)
+
+        monkeypatch.setattr(proc, "update", observe)
+        result = validate_detailed(env, rows, "released_in_open_drawer")
+        assert steps == list(range(1, 11))
+        assert proc.failed.item() and result["condition_failed"].item()
+    finally:
+        env.close()

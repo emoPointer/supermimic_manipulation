@@ -1,10 +1,10 @@
 """Validate restored expert states with ten zero-relative impedance commands.
 
 For example, validate(env, rows, "grasped_in_air") returns a Boolean per row.
-Expert collection uses absolute commands. The validator selects the native relative
-input mode for the hold and then restores the expert input mode. It samples object contacts at the 1 ms physics rate and the
-category conditions at 20 Hz. Lengths are metres in iiwa_link_0; object poses
-use wxyz quaternions. This module does not evaluate native episode success.
+Expert collection uses absolute commands. The validator selects relative input
+for the hold and then restores the expert input mode. It samples object contacts
+every 1 ms and category conditions at 20 Hz. Each completed drawer step advances
+the native process witnesses. Positions use metres in iiwa_link_0 and rotations use wxyz.
 """
 
 import math
@@ -23,7 +23,9 @@ from clab.tasks.banana.task import GRASP_POINT
 from clab.tasks.box_in_bin.task import GRASP_HEIGHT
 from clab.tasks.door_open import task as door
 from clab.tasks.knob_turn import task as knob
+from clab.tasks.mug_hang.task import GRASP as MUG_GRASP
 from clab.tasks.shelf_place import task as shelf
+from clab.tasks.square.task import HANDLE_X
 
 PENETRATION_LIMIT = 0.002
 DRIFT_LIMIT = 0.005
@@ -127,7 +129,12 @@ def _between_pads(env, obj, pad_ids):
                 dim=-1,
             )
         else:
-            anchor = {"box": (0, 0, GRASP_HEIGHT), "banana": GRASP_POINT}[obj]
+            anchor = {
+                "box": (0, 0, GRASP_HEIGHT),
+                "banana": GRASP_POINT,
+                "nut": (HANDLE_X, 0, 0),
+                "mug": MUG_GRASP,
+            }[obj]
             local = position.new_tensor(anchor).expand_as(position)
     point = position + quat_apply(quat, local)
     span = pads[:, 1] - pads[:, 0]
@@ -170,6 +177,10 @@ def _hinge_ok(env, obj, category, initial):
 
 
 def _category_ok(env, obj, category, contacts, start):
+    if obj == "pod":
+        from clab.rl.tasks.drawer.binding import category_ok
+
+        return category_ok(env, category, contacts, start)
     entity = env.scene[obj].data
     between = _between_pads(env, obj, contacts.pad_ids)
     if obj in ("knob", "cabinet"):
@@ -181,6 +192,14 @@ def _category_ok(env, obj, category, contacts, start):
             if category.condition == "pregrasp"
             else delta[:, 2] > -DRIFT_LIMIT
         )
+    if obj == "nut":
+        from clab.rl.tasks.square.binding import reset_region_ok
+
+        stationary &= reset_region_ok(env, category, DRIFT_LIMIT)
+    if obj == "mug" and category.phase == "thread":
+        from clab.rl.tasks.mug_hang.binding import handle_threaded
+
+        stationary &= handle_threaded(env)
     if category.condition == "pregrasp":
         return between & stationary & (arm_term(env)._gripper_goal[:, 0] == 0)
     return between & stationary & (contacts.touches == 3) & robot_touches(env, obj)
@@ -217,6 +236,9 @@ def _hold(env, contacts, obj, category):
         for t in range(11):
             if t:
                 env.step(action)
+                if obj == "pod":
+                    # The collector's native environment has no success termination.
+                    env.cfg.events["reset"].params["task"].success(env)
             contacts.touches.zero_()
             contacts.observe()
             condition &= _category_ok(env, obj, category, contacts, start)
@@ -234,7 +256,12 @@ def _validate_rows(env, rows, category):
     if not isinstance(category, Category):
         category = categories_for(task.name)[category]
     obj = task.objects[0]
-    contacts = HoldContacts(env, obj)
+    if obj == "pod":
+        from clab.rl.tasks.drawer.binding import DrawerHoldContacts
+
+        contacts = DrawerHoldContacts(env, obj)
+    else:
+        contacts = HoldContacts(env, obj)
     count = len(rows["qpos"])
     stopped = torch.zeros(count, dtype=torch.bool, device=env.device)
     penetrated = torch.zeros_like(stopped)

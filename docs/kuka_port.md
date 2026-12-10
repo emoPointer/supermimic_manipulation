@@ -145,9 +145,13 @@ therefore includes the controller state, split by whether it depends on the plan
 
 ### Observations
 
-- **Actor** uses five frames of 51 values (255 total) for the easy suite. Tasks with additional
-  observations retain their task-specific extras. Each frame contains the object pose in the target
-  frame (9), previous action (7), arm joint positions (7), gripper driver angle (1), TCP pose
+- **Actor** uses five frames of 51 values (255 total) for the easy suite and square.
+  Mug hang adds the handle-to-target displacement in tree axes to each frame (5 × 54 = 270).
+  Drawer adds slide position and velocity to each physical frame and appends the 13 current
+  process features once (5 × 53 + 13 = 278). Pass those 13 values as `extra` to
+  `DeployedKukaPolicy.act(frame, tcp_pos, tcp_quat_wxyz, extra)` on every drawer step.
+  The 51 shared values are the object pose in the target frame (9), previous action (7),
+  arm joint positions (7), gripper driver angle (1), TCP pose
   in the base frame (9), object pose in the TCP frame (9), and target pose in the TCP frame (9).
   Articulated tasks use the corresponding moving key and goal frames. Each pose stores its
   position in metres followed by the first and second columns of its rotation matrix, in

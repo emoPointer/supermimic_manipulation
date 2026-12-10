@@ -5,7 +5,7 @@ process at one policy boundary. The measured success term owns the hold.
 """
 
 from clab.rl.capture import PlantCapture, collider_names, context_layout
-from clab.rl.tasks import TaskBinding
+from clab.rl.task_binding import TaskBinding
 from clab.rl.tasks.drawer.geometry import PROCESS_FIELDS
 from clab.rl.tasks.drawer.mdp import DrawerMDP
 from clab.rl.tasks.drawer.measurements import DrawerMeasurements

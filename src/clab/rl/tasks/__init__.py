@@ -1,11 +1,10 @@
 """Task bindings for the state-based KUKA training environment and world model.
 
 `TASK_BINDINGS[task_name]` groups native measurements, replay fields and
-imagined equations for each easy task. Poses are in iiwa_link_0, SI, wxyz.
+imagined equations for each supported task. Poses are in iiwa_link_0, SI, wxyz.
 """
 
-from typing import NamedTuple
-
+from clab.rl.task_binding import TaskBinding
 from clab.rl.tasks.banana.capture import BANANA_CONTEXT_FIELDS, BananaCapture
 from clab.rl.tasks.banana.mdp import BananaMDP
 from clab.rl.tasks.banana.native import BananaMeasurements
@@ -15,20 +14,15 @@ from clab.rl.tasks.box_in_bin.native import BoxMeasurements
 from clab.rl.tasks.door_open.capture import DOOR_CONTEXT_FIELDS, DoorOpenCapture
 from clab.rl.tasks.door_open.mdp import DoorOpenMDP
 from clab.rl.tasks.door_open.native import DoorOpenMeasurements
+from clab.rl.tasks.drawer import TASK_BINDING as DRAWER
 from clab.rl.tasks.knob_turn.capture import KNOB_CONTEXT_FIELDS, KnobTurnCapture
 from clab.rl.tasks.knob_turn.mdp import KnobTurnMDP
 from clab.rl.tasks.knob_turn.native import KnobTurnMeasurements
+from clab.rl.tasks.mug_hang.binding import TASK_BINDING as MUG_HANG
 from clab.rl.tasks.shelf_place.capture import SHELF_CONTEXT_FIELDS, ShelfPlaceCapture
 from clab.rl.tasks.shelf_place.mdp import ShelfPlaceMDP
 from clab.rl.tasks.shelf_place.native import ShelfPlaceMeasurements
-
-
-class TaskBinding(NamedTuple):
-    mdp: type
-    context_fields: tuple[tuple[str, int], ...]
-    capture: type
-    measurements: type
-
+from clab.rl.tasks.square.binding import TASK_BINDING as SQUARE
 
 TASK_BINDINGS = {
     "box_in_bin": TaskBinding(BoxInBinMDP, BOX_CONTEXT_FIELDS, BoxCapture, BoxMeasurements),
@@ -38,4 +32,7 @@ TASK_BINDINGS = {
     ),
     "knob_turn": TaskBinding(KnobTurnMDP, KNOB_CONTEXT_FIELDS, KnobTurnCapture, KnobTurnMeasurements),
     "door_open": TaskBinding(DoorOpenMDP, DOOR_CONTEXT_FIELDS, DoorOpenCapture, DoorOpenMeasurements),
+    "square": SQUARE,
+    "mug_hang": MUG_HANG,
+    "drawer": DRAWER,
 }

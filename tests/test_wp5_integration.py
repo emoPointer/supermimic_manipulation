@@ -1,0 +1,187 @@
+"""Exercise the registered KUKA environments, latency and exported actors on CPU.
+
+    CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 uv run pytest -qs tests/test_wp5_integration.py
+
+Two-world rollouts use native category-zero layouts, SI units and iiwa_link_0.
+The FP32 deployment checks write small untrained actors to pytest's temp directory.
+"""
+
+import argparse
+import subprocess
+import sys
+from contextlib import closing
+
+import pytest
+import torch
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.utils.lab_api.math import quat_from_matrix
+
+from clab.algorithms.supermimic.inference import load_policy
+from clab.algorithms.supermimic.networks import ACTOR_INPUT_NORMALIZATION, Policy, WorldModel
+from clab.cli import evaluate, main, resets, train
+from clab.control.actions import arm_term
+from clab.rl.adapter import KukaAdapter
+from clab.rl.env_cfg import make_train_env_cfg
+from clab.rl.export import DeployedKukaPolicy
+from clab.rl.reset_categories import categories_for
+from clab.rl.tasks.drawer.binding import DrawerAdapter
+from clab.rl.terms import actor_observation
+
+EASY = ("box_in_bin", "banana", "shelf_place", "knob_turn", "door_open")
+NEW = ("square", "mug_hang", "drawer")
+TASKS = EASY + NEW
+
+
+def test_reset_cli_and_bank_categories(capsys):
+    with pytest.raises(SystemExit) as result:
+        main(["resets", "collect", "--help"])
+    assert result.value.code == 0
+    help_text = capsys.readouterr().out
+    parser = argparse.ArgumentParser()
+    resets.add_arguments(parser)
+    for task in TASKS:
+        assert task in help_text
+        args = parser.parse_args(["--task", task, "--per-category", "1", "--out", "bank.pt"])
+        assert args.task == task
+        categories = categories_for(task)
+        assert len(categories) == (6 if task == "drawer" else 4)
+        assert all(category.phase for category in categories.values())
+
+
+@pytest.mark.parametrize(("flag", "expected"), [("0,1", (0, 1)), ("1", (1,))])
+def test_control_latency_cli(flag, expected):
+    for module, required in ((train, []), (evaluate, ["--checkpoint", "model.pt", "--bank", "bank.pt"])):
+        parser = argparse.ArgumentParser()
+        module.add_arguments(parser)
+        args = parser.parse_args(["--task", "drawer", "--control-latency", flag, *required])
+        assert args.control_latency == expected
+
+
+def _check_imagination(mdp, state, context, history, latency):
+    """An issued action reaches the TCP setpoint exactly one tick later on delayed rows."""
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(7)
+        model = WorldModel(mdp, hidden=(8,)).requires_grad_(False)
+        # A small nonzero head exercises gradients through the predicted plant increments.
+        torch.nn.init.normal_(model.net[-1].weight, std=1e-4)
+    first = torch.full((len(state), 7), 0.01, requires_grad=True)
+    for step, issued in enumerate((first, -torch.ones_like(first))):
+        features, setpoint, tendon = mdp.command_inputs(state, issued, context)
+        delta = model.predict_delta(features)
+        endpoint, reward, _, history = mdp.imagine_endpoint(
+            state, issued, context, history, delta, setpoint, tendon
+        )
+        torch.testing.assert_close(model.step(state, issued, context), endpoint, atol=1e-6, rtol=0)
+        assert history.shape == (len(state), mdp.obs_dim)
+        assert torch.isfinite(history).all() and torch.isfinite(reward).all()
+        gradient, = torch.autograd.grad(reward.sum(), first, retain_graph=True)
+        assert torch.isfinite(gradient).all()
+        position = mdp.state.get(endpoint, "setpoint_position")
+        gradient, = torch.autograd.grad(position.sum(), first, retain_graph=True)
+        assert torch.isfinite(gradient).all()
+        if step == 0:
+            assert torch.count_nonzero(gradient[latency]) == 0
+            assert (gradient[~latency, :3].abs() > 0).all()
+        else:
+            assert (gradient[latency, :3].abs() > 0).all()
+        state = endpoint
+    return gradient[latency, :3].abs().max().item()
+
+
+@pytest.mark.parametrize(("task", "play", "latency_steps"), [
+    *((task, False, (0, 1)) for task in TASKS),
+    *((task, True, (1,)) for task in TASKS),
+    *((task, True, (0, 1)) for task in NEW),
+    *((task, play, (0,)) for task in NEW for play in (False, True)),
+])
+def test_environment_and_imagination(task, play, latency_steps):
+    cfg = make_train_env_cfg(task, 2, play=play, latency_steps=latency_steps, episode_seeds=[3, 11])
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        obs, _ = env.reset()
+        adapter = DrawerAdapter(env) if task == "drawer" else KukaAdapter(env)
+        mdp = adapter.mdp
+        state, context = adapter.read(obs)
+        assert env.observation_manager.group_obs_dim["critic"] == (mdp.critic_dim,)
+        error = adapter.validate_observation(state, context, obs["actor"])
+        if 1 in latency_steps:
+            latency = mdp.context.get(context, "latency")[:, 0].bool()
+            assert set(latency.tolist()) == set(latency_steps)
+            torch.testing.assert_close(latency, arm_term(env).latency)
+            gradient = _check_imagination(mdp, state, context, obs["actor"], latency)
+            print(f"{task} play={play} latency={latency_steps} delayed_tcp_grad_max={gradient:.9g}")
+
+        action = torch.linspace(-0.25, 0.25, 14).reshape(2, 7)
+        for issued in (action, -action):
+            history = obs["actor"]
+            obs, reward, terminated, truncated, _ = env.step(issued)
+            assert torch.isfinite(reward).all() and not (terminated | truncated).any()
+            assert not adapter.step_overflow.any()
+            state, context = adapter.read(obs)
+            torch.testing.assert_close(mdp.critic_features(state, context, obs["actor"]), obs["critic"])
+            error = max(error, adapter.validate_observation(state, context, obs["actor"]))
+            if play:
+                rebuilt = mdp.advance_obs(history, state, issued, context)
+                error = max(error, (rebuilt - obs["actor"]).abs().max().item())
+        assert error <= 1e-5
+        print(f"{task} play={play} latency={latency_steps} actor_rebuild_max={error:.9g}")
+
+
+@pytest.mark.parametrize("task", TASKS)
+def test_exported_policy_matches_live_actor(task, tmp_path):
+    cfg = make_train_env_cfg(task, 1, play=True, latency_steps=(1,), episode_seeds=[17])
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        obs, _ = env.reset()
+        frame_dim = {"drawer": 53, "mug_hang": 54}.get(task, 51)
+        extra_dim = 13 if task == "drawer" else 0
+        obs_dim = 5 * frame_dim + extra_dim
+        assert obs["actor"].shape == (1, obs_dim)
+        checkpoint, bundle = tmp_path / "model.pt", tmp_path / "actor.pt"
+        actor = Policy(obs_dim, 7, (16,), amp="none")
+        generator = torch.Generator().manual_seed(7)
+        actor.obs_norm.update(torch.randn(8, obs_dim, generator=generator))
+        torch.save({
+            "algorithm": "supermimic", "task": task, "agent": {"policy": actor.state_dict()},
+            "actor_input_normalization": ACTOR_INPUT_NORMALIZATION,
+            "config": {"policy_hidden": (16,), "amp": "none"},
+        }, checkpoint)
+        main(["export", "policy", "--checkpoint", str(checkpoint), "--output", str(bundle)])
+        deployed, native = DeployedKukaPolicy(bundle), load_policy(env, checkpoint, task_name=task)
+        assert (deployed.config["frame_dim"], deployed.config["history_length"]) == (frame_dim, 5)
+        if extra_dim:
+            assert deployed.config["extra_dim"] == extra_dim
+        else:
+            assert "extra_dim" not in deployed.config
+        peak = 0.0
+        for tick in range(6):
+            measured = actor_observation(env, task)[0]
+            frame = measured[:frame_dim]
+            position, rotation = arm_term(env).tcp_pose()
+            args = frame, position[0], quat_from_matrix(rotation)[0]
+            reference_obs = obs
+            if extra_dim:
+                extra = measured[frame_dim:]
+                if tick == 5:
+                    # Make all process channels distinct to detect stale or permuted fields.
+                    extra = torch.linspace(0.0, 1.0, extra_dim)
+                    reference_obs = {"actor": torch.cat((obs["actor"][:, :-extra_dim], extra[None]), -1)}
+                raw, _ = deployed.act(*args, extra)
+            else:
+                raw, _ = deployed.act(*args)
+            torch.testing.assert_close(deployed.history.flatten(), obs["actor"][0, :5 * frame_dim],
+                                       atol=0, rtol=0)
+            reference = native(reference_obs)[0]
+            torch.testing.assert_close(raw, reference, atol=1e-6, rtol=0)
+            peak = max(peak, (raw - reference).abs().max().item())
+            obs, _, terminated, truncated, _ = env.step(raw[None])
+            assert not (terminated | truncated).any()
+        print(f"{task} obs_dim={obs_dim} export_action_max={peak:.9g}")
+    if task == "drawer":
+        code = """
+import sys
+sys.modules.update(dict.fromkeys(("mjlab", "mujoco", "mujoco_warp", "warp", "rsl_rl")))
+from clab.rl.export import DeployedKukaPolicy
+p = DeployedKukaPolicy(sys.argv[1])
+raw, _ = p.act([0.] * 53, [0.5, 0., 0.2], [1., 0., 0., 0.], list(range(13)))
+assert raw.shape == (7,) and raw.isfinite().all()
+"""
+        subprocess.run([sys.executable, "-c", code, str(bundle)], check=True)
