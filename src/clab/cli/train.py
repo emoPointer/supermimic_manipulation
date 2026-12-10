@@ -29,6 +29,8 @@ def add_arguments(parser):
     parser.add_argument("--cuda-graph-mode", choices=("auto", "plain", "substeps"), default="substeps")
     parser.add_argument("--smoke", action="store_true", help="train, save, reload and update a tiny model")
     parser.add_argument("--iterations", type=int, help="number of iterations, additional on resume")
+    parser.add_argument("--learning-rate-decay-iterations", type=int,
+                        help="cosine learning-rate decay horizon in iterations (default: 10000)")
     parser.add_argument("--log-interval", type=int)
     parser.add_argument("--buffer-transitions", type=int,
                         help="replay capacity in transitions, rounded down to complete world batches")
@@ -85,8 +87,8 @@ def run(args):
         algorithm = replace(algorithm, optimizer=args.optimizer)
     overrides = {
         key: getattr(args, key)
-        for key in ("iterations", "log_interval", "world_model_only_iterations",
-                    "action_noise", "action_noise_after_model_phase")
+        for key in ("iterations", "learning_rate_decay_iterations", "log_interval",
+                    "world_model_only_iterations", "action_noise", "action_noise_after_model_phase")
         if getattr(args, key) is not None
     }
     if worlds < 1:

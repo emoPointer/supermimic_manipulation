@@ -98,6 +98,20 @@ def test_train_optimizer_and_noise_options(monkeypatch, options, optimizer, nois
     assert settings["run"].action_noise_after_model_phase == after
 
 
+def test_train_learning_rate_decay_iterations_option(monkeypatch):
+    from clab.algorithms.supermimic import train as training
+
+    calls = []
+    monkeypatch.setattr(training, "train", lambda task, **settings: calls.append(settings))
+    main([
+        "train", "supermimic", "--task", "box_in_bin",
+        "--iterations", "6000", "--learning-rate-decay-iterations", "6000",
+    ])
+    settings, = calls
+    assert settings["run"].iterations == 6000
+    assert settings["run"].learning_rate_decay_iterations == 6000
+
+
 @pytest.mark.parametrize(("metadata", "flags", "expected_bank"), [
     ({}, [], "banks/box_in_bin/train.pt"),
     ({"seed": 7, "reset_bank": "first.pt"}, ["--seed", "0", "--reset-bank", "second.pt"], "second.pt"),
