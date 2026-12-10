@@ -75,8 +75,12 @@ def _muon_directions(grads, buffers, group, batched_ns):
     torch._foreach_lerp_(buffers, grads, 1 - momentum)
     updates = torch._foreach_lerp(grads, buffers, momentum) if group["nesterov"] else buffers
     coefficients, steps, eps = group["ns_coefficients"], group["ns_steps"], group["eps"]
-    if len(updates) == 1:
-        return (_zeropower_via_newtonschulz(updates[0], coefficients, steps, eps),)
+    # On the 4090, the 2048-wide WM is faster with individual GEMMs. The
+    # 1024-wide hidden layers benefit from a batched polynomial instead.
+    if len(updates) == 1 or (updates[0].is_cuda and min(updates[0].shape) >= 2048):
+        return tuple(
+            _zeropower_via_newtonschulz(update, coefficients, steps, eps) for update in updates
+        )
 
     # Cast directly into the stack. Normalize eagerly to preserve Muon's BF16
     # rounding at the norm and division before the compiled polynomial.
