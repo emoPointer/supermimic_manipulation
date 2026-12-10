@@ -5,6 +5,8 @@ stops, FP64 hard stops, per-world dynamics and terminal accounting. Joint units
 are radians, and positions are metres in iiwa_link_0. No bank files are needed.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from mjlab.envs import ManagerBasedRlEnv
@@ -731,3 +733,21 @@ def test_captured_endpoint_matches_eager_signals(monkeypatch, tmp_path):
         )
     finally:
         env.close()
+
+
+@pytest.mark.parametrize(("task", "entity"), [
+    ("box_in_bin", "box"), ("banana", "banana"), ("shelf_place", "bowl"),
+    ("square", "nut"), ("mug_hang", "mug"), ("drawer", "pod"),
+    ("knob_turn", None), ("door_open", None),
+])
+def test_object_fall_timeout(task, entity):
+    assert "object_fell" not in make_train_env_cfg(task, 2, play=True).terminations
+    terms = make_train_env_cfg(task, 2).terminations
+    if entity is None:
+        assert "object_fell" not in terms
+        return
+    term = terms["object_fell"]
+    assert term.time_out
+    pos = torch.tensor([[0, 0, -0.30], [0, 0, 0.05], [0, 0, -0.25]])
+    env = SimpleNamespace(scene={entity: SimpleNamespace(data=SimpleNamespace(root_link_pos_w=pos))})
+    assert term.func(env, **term.params).tolist() == [True, False, False]

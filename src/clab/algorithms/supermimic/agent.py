@@ -266,12 +266,15 @@ class SuperMimicAgent:
         ).to(self.device)
 
         def optimizer(model, betas=(0.9, 0.999)):
+            lr = cfg.learning_rate
+            if model is not self.wm and cfg.policy_learning_rate is not None:
+                lr = cfg.policy_learning_rate
             if cfg.optimizer == "adam" or (cfg.optimizer == "hybrid" and model is not self.wm):
                 return torch.optim.Adam(
-                    model.parameters(), lr=cfg.learning_rate, betas=betas,
+                    model.parameters(), lr=lr, betas=betas,
                     fused=True if self.device.type == "cuda" else None,
                 )
-            return _MuonAndAdamW(model, cfg.learning_rate, betas)
+            return _MuonAndAdamW(model, lr, betas)
 
         self.wm_optimizer = optimizer(self.wm)
         self.policy_optimizer = optimizer(self.policy, betas=(0.9, 0.95))
@@ -561,10 +564,13 @@ class SuperMimicAgent:
             disagreement.detach(),
         )
 
-    def update_policy(self, buffer) -> dict[str, torch.Tensor]:
-        start = buffer.sample_starts(
+    def _sample_starts(self, buffer):
+        return buffer.sample_starts(
             self.cfg.policy_batch_size, self.cfg.reset_start_fraction, keys=("s", "obs", "context")
         )
+
+    def update_policy(self, buffer) -> dict[str, torch.Tensor]:
+        start = self._sample_starts(buffer)
         if self._policy_graph is None:
             metrics, flags = self._fit_imagined_critic(self._update_actor(start))
         else:
@@ -585,7 +591,7 @@ class SuperMimicAgent:
         self.policy_updates += 1
         return metrics
 
-    def _update_actor(self, start, learning_rate=None):
+    def _imagine_rollout(self, start):
         cfg = self.cfg
         state, obs, context = start["s"], start["obs"], start["context"]
         imagine_step = self._compiled_imagine_step
@@ -599,31 +605,46 @@ class SuperMimicAgent:
         rewards, dones, features, disagreements = [], [], [], []
         valid = torch.ones(len(self._IMAGINATION_CHECKS), dtype=torch.bool, device=self.device)
         in_range = torch.ones((), dtype=torch.bool, device=self.device)
+        for step in range(cfg.horizon):
+            feature, next_state, reward, done, next_obs, flags, ok_range, disagreement = (
+                imagine_step(state, obs, context)
+            )
+            disagreements.append(disagreement)
+            if step == 0:  # Static shapes; checking once needs no synchronization.
+                if feature.shape != (state.shape[0], self.mdp.critic_dim):
+                    raise ValueError("MDP critic_features must have shape (batch, critic_dim)")
+                if reward.shape != (cfg.policy_batch_size,) or done.shape != reward.shape:
+                    raise ValueError("MDP reward/done must have shape (batch,)")
+                if next_obs.shape != (cfg.policy_batch_size, self.mdp.obs_dim):
+                    raise ValueError("MDP advance_obs must preserve the observation contract")
+            valid = valid & flags
+            in_range = in_range & ok_range
+            features.append(feature)
+            rewards.append(reward)
+            dones.append(done)
+            state, obs = next_state, next_obs
+        final = self.mdp.critic_features(state, context, obs)
+        final_ok = torch.isfinite(final).all()[None]
+        valid = valid & torch.cat((final_ok, valid.new_ones(len(valid) - 1)))
+        features.append(final)
+        reward_tensor, done_tensor = torch.stack(rewards), torch.stack(dones)
+        before, final_survival = _survival_weights(dones)
+        return features, reward_tensor, done_tensor, before, final_survival, disagreements, valid, in_range
+
+    def update_critic_only(self, buffer):
+        with torch.no_grad():
+            start = self._sample_starts(buffer)
+            features, rewards, dones, before, _, _, valid, in_range = self._imagine_rollout(start)
+        loss, checks = self._update_critic(torch.stack(features), rewards, dones, before)
+        self._check_policy_update(torch.cat((valid, in_range[None], checks)))
+        return {"critic_loss": loss}
+
+    def _update_actor(self, start, learning_rate=None):
+        cfg = self.cfg
         with _fixed_parameters(self.wm, self.critic):
-            for step in range(cfg.horizon):
-                feature, next_state, reward, done, next_obs, flags, ok_range, disagreement = (
-                    imagine_step(state, obs, context)
-                )
-                disagreements.append(disagreement)
-                if step == 0:  # Static shapes; checking once needs no synchronization.
-                    if feature.shape != (state.shape[0], self.mdp.critic_dim):
-                        raise ValueError("MDP critic_features must have shape (batch, critic_dim)")
-                    if reward.shape != (cfg.policy_batch_size,) or done.shape != reward.shape:
-                        raise ValueError("MDP reward/done must have shape (batch,)")
-                    if next_obs.shape != (cfg.policy_batch_size, self.mdp.obs_dim):
-                        raise ValueError("MDP advance_obs must preserve the observation contract")
-                valid = valid & flags
-                in_range = in_range & ok_range
-                features.append(feature)
-                rewards.append(reward)
-                dones.append(done)
-                state, obs = next_state, next_obs
-            final = self.mdp.critic_features(state, context, obs)
-            final_ok = torch.isfinite(final).all()[None]
-            valid = valid & torch.cat((final_ok, valid.new_ones(len(valid) - 1)))
-            features.append(final)
-            reward_tensor, done_tensor = torch.stack(rewards), torch.stack(dones)
-            before, final_survival = _survival_weights(dones)
+            features, reward_tensor, done_tensor, before, final_survival, disagreements, valid, in_range = (
+                self._imagine_rollout(start)
+            )
             discount = cfg.gamma ** torch.arange(cfg.horizon, device=self.device)[:, None]
             objective = (discount * before * reward_tensor).sum(0)
             objective = objective + cfg.gamma**cfg.horizon * final_survival * self.critic(features[-1])
@@ -690,7 +711,7 @@ class SuperMimicAgent:
         # Transfer the small vector once, including all critic minibatches.
         checks = flags.tolist()
         valid = checks[:len(self._IMAGINATION_CHECKS)]
-        in_range, policy_ok, actor_ok, norm_ok, targets_ok, critic_ok = checks[len(valid):]
+        in_range, *actor_checks, norm_ok, targets_ok, critic_ok = checks[len(valid):]
         if not all(valid):
             failed = [
                 name for name, ok in zip(self._IMAGINATION_CHECKS, valid, strict=True) if not ok
@@ -698,6 +719,7 @@ class SuperMimicAgent:
             raise FloatingPointError("SuperMimic non-finite " + ", ".join(failed))
         if not in_range:
             raise ValueError("MDP imagined termination must be in [0, 1]")
+        policy_ok, actor_ok = actor_checks or (True, True)
         if not policy_ok:
             raise FloatingPointError("SuperMimic non-finite policy loss")
         if actor_ok:
@@ -719,13 +741,18 @@ class SuperMimicAgent:
             or learning_rate <= 0
         ):
             raise ValueError("learning_rate must be positive and finite")
-        for optimizer in (self.wm_optimizer, self.policy_optimizer, self.critic_optimizer):
+        policy_lr = learning_rate
+        if self.cfg.policy_learning_rate is not None:
+            policy_lr *= self.cfg.policy_learning_rate / self.cfg.learning_rate
+        for group in self.wm_optimizer.param_groups:
+            group["lr"] = learning_rate
+        for optimizer in (self.policy_optimizer, self.critic_optimizer):
             for group in optimizer.param_groups:
-                group["lr"] = learning_rate
+                group["lr"] = policy_lr
         if self._world_model_graph is not None:
             self._world_model_graph.learning_rate.fill_(learning_rate)
         if self._policy_graph is not None:
-            self._policy_graph.learning_rate.fill_(learning_rate)
+            self._policy_graph.learning_rate.fill_(policy_lr)
 
     def state_dict(self) -> dict:
         """Optimizer/model state only; this does not snapshot simulator or replay."""

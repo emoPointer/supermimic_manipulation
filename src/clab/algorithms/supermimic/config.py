@@ -22,6 +22,7 @@ class SuperMimicConfig:
     wm_batch_size: int = 2048
     policy_batch_size: int = 4096
     learning_rate: float = 2e-4
+    policy_learning_rate: float | None = None
     optimizer: str = "muon"
     gamma: float = 0.99
     lambda_return: float = 0.95
@@ -72,11 +73,14 @@ class SuperMimicConfig:
                 raise ValueError(f"{name} must be a positive integer")
         for name in (
             "learning_rate",
+            "policy_learning_rate",
             "max_grad_norm",
             "policy_grad_value_clip",
             "normalizer_max_count",
         ):
             value = getattr(self, name)
+            if name == "policy_learning_rate" and value is None:
+                continue
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be positive and finite")
         if (

@@ -29,6 +29,7 @@ from clab.env.task import contact_sensor
 from clab.rl import terms
 from clab.rl.adapter import install_capture
 from clab.rl.control import TrainImpActionCfg
+from clab.rl.measurements import FreeObjectMeasurements
 from clab.rl.randomization import randomize_dynamics
 from clab.rl.resets import ResetFromBank, maintain_layout_pool, prepare_layout_pool
 from clab.rl.tasks import TASK_BINDINGS
@@ -205,6 +206,10 @@ def make_train_env_cfg(
         is_finite_horizon=False,
         auto_reset=True,
     )
+    if not play and issubclass(measurements, FreeObjectMeasurements):
+        cfg.terminations["object_fell"] = TerminationTermCfg(
+            func=terms.object_fell, params={"entity_name": measurements.entities[0]}, time_out=True
+        )
     install_capture(cfg)
     if task.name == "drawer":
         drawer_binding.configure_drawer(cfg)

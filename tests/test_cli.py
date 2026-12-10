@@ -134,7 +134,7 @@ def test_train_architecture_and_speed_options(monkeypatch):
         "--wm-hidden", "1024,1024,1024,1024", "--policy-hidden", "1024,512,256",
         "--wm-batch-size", "4096", "--world-model-epochs", "2.0",
         "--transitions-per-iter", "5120", "--policy-updates-per-iter", "2",
-        "--async-overlap", "wm",
+        "--async-overlap", "wm", "--critic-warmup-iterations", "2", "--policy-learning-rate", "3e-5",
     ])
     settings, = calls
     assert settings["algorithm"].wm_hidden == (1024, 1024, 1024, 1024)
@@ -144,6 +144,8 @@ def test_train_architecture_and_speed_options(monkeypatch):
     assert settings["run"].updates_per_sim_step == pytest.approx(2048 / 5120)
     assert settings["run"].policy_updates_per_iter == 2
     assert settings["run"].async_overlap == "wm"
+    assert settings["run"].critic_warmup_iterations == 2
+    assert settings["algorithm"].policy_learning_rate == 3e-5
 
 
 @pytest.mark.parametrize("flags, expected", [([], (0,)), (["--control-latency", "0,1"], (0, 1))])

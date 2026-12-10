@@ -50,6 +50,8 @@ def add_arguments(parser):
                         help="comma-separated actor hidden widths (default: 2048,1024,512,256)")
     parser.add_argument("--wm-batch-size", type=int, help="windows per world-model update")
     parser.add_argument("--policy-batch-size", type=int, help="imagined trajectories per actor update")
+    parser.add_argument("--policy-learning-rate", type=float, help="initial actor and critic learning rate")
+    parser.add_argument("--critic-warmup-iterations", type=int, help="critic-only iterations after model warmup")
     parser.add_argument("--world-model-only-iterations", type=int)
     parser.add_argument("--world-model-epochs", type=float,
                         help="world-model passes per newly collected training transition (default: 4.0)")
@@ -110,7 +112,7 @@ def run(args):
             replay_worlds = worlds
     algo_overrides = {
         key: getattr(args, key)
-        for key in ("wm_hidden", "policy_hidden", "wm_batch_size", "policy_batch_size", "optimizer")
+        for key in ("wm_hidden", "policy_hidden", "wm_batch_size", "policy_batch_size", "optimizer", "policy_learning_rate")
         if getattr(args, key) is not None
     }
     if algo_overrides:
@@ -120,7 +122,7 @@ def run(args):
         for key in (
             "iterations", "learning_rate_decay_iterations", "log_interval",
             "world_model_only_iterations", "world_model_epochs",
-            "policy_updates_per_iter", "async_overlap",
+            "policy_updates_per_iter", "async_overlap", "critic_warmup_iterations",
             "action_noise", "action_noise_after_model_phase",
         )
         if getattr(args, key) is not None

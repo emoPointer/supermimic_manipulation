@@ -284,3 +284,51 @@ def test_benchmark_dry_run(capsys, tmp_path):
     assert "| preset | sec/iter | collection_s | wm_s | actor_s | critic_s | peak_vram_MiB | free_vram_MiB |" in output
     assert all(f"| {preset} |" in output for preset in ("baseline", "async-wm", "utd-2"))
     assert "| async-full |" not in output
+
+
+@pytest.mark.parametrize("mode", ["none", "full"])
+def test_critic_warmup_across_resume(mode, tmp_path):
+    torch.manual_seed(8)
+    config = SuperMimicConfig(
+        wm_hidden=(16,), policy_hidden=(16,), critic_hidden=(8,), wm_batch_size=4,
+        policy_batch_size=4, wm_window=2, horizon=2, critic_epochs=1, critic_minibatches=1,
+        amp="none", policy_learning_rate=1e-4,
+    )
+    run = RunConfig(
+        async_overlap=mode, critic_warmup_iterations=2, world_model_only_iterations=0,
+        world_model_schedule="batches", world_model_batches=1, buffer_steps=8,
+        warmup_steps=4, updates_per_sim_step=0.5, validation_fraction=0,
+        compile_world_model=False, compile_policy_update=False,
+    )
+
+    def weights(module):
+        return torch.cat([p.detach().flatten() for p in module.parameters()])
+
+    checkpoint = policy = critic = None
+    for iterations in (1, 2):
+        env = ManagerBasedRlEnv(make_train_env_cfg("box_in_bin", 2, seed=8), device="cpu")
+        with ExitStack() as stack:
+            stack.callback(env.close)
+            runner = SuperMimicRunner(
+                env=env, adapter=KukaAdapter(env), output=tmp_path, task="box_in_bin",
+                config=config, run_config=replace(run, iterations=iterations), logger="none",
+            )
+            stack.callback(runner.close)
+            if checkpoint:
+                runner.load(checkpoint)
+                assert runner.iteration == 1
+                assert torch.equal(weights(runner.agent.critic), critic)
+                assert torch.equal(weights(runner.agent.policy), policy)
+            policy, critic = weights(runner.agent.policy), weights(runner.agent.critic)
+
+            def check(iteration, _seconds, runner=runner, policy=policy):
+                nonlocal critic
+                current = weights(runner.agent.critic)
+                assert not torch.equal(current, critic)
+                critic = current
+                assert torch.equal(weights(runner.agent.policy), policy) == (iteration <= 2)
+                assert runner.agent.policy_updates == max(0, iteration - 2)
+                if iteration <= 2:
+                    assert all(p.grad is None for p in runner.agent.policy.parameters())
+
+            checkpoint, _ = runner.run(iteration_callback=check)

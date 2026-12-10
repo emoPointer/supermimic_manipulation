@@ -2276,3 +2276,20 @@ compares their checkpointed parameters and optimizer states after restore.
 With CUDA hidden and one OpenMP/OpenBLAS thread, `uv run ruff check src tests`
 passed and `uv run pytest -q -m "not gpu" tests/test_cli.py tests/test_opt_learner.py`
 reported 33 passed, 2 deselected, 5 warnings in 102.78 s.
+
+## 2026-12-11 — bound free fall and stabilize initial value learning
+
+Training truncates free-object episodes when the object's root drops below
+−0.25 m. The free-object measurement binding identifies the body, including the
+pod in the drawer task. The critic starts at zero. Optional actor/critic LR
+scaling follows the existing cosine schedule. Optional critic warmup shares
+the imagined rollout with the actor and fits values with actor gradients disabled.
+
+Under `CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`,
+`uv run ruff check src tests` passed and `uv run pytest -q -m "not gpu"
+tests/test_rl_env.py tests/test_cli.py tests/test_opt_learner.py tests/test_opt_async.py`
+reported 75 passed, 5 deselected, 7 warnings in 141.01 s. Tests covered all
+eight task bindings in training and play, exact initial values, LR scaling,
+and two critic-only iterations followed by a joint update across a checkpoint
+restore in sequential and full-overlap schedules. CUDA stayed uninitialized.
+GPU replay and long-run training stability remain unmeasured.

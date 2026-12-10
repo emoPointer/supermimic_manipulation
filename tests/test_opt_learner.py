@@ -346,3 +346,18 @@ def test_policy_graph_replays_schedule_timing_and_validity(kind):
     for agent in (reference, graphed):
         with pytest.raises(ValueError, match=r"MDP imagined termination must be in \[0, 1\]"):
             agent.update_policy(buffer)
+
+
+@pytest.mark.parametrize("policy_lr", [None, 3e-5])
+def test_initial_value_and_learning_rates(policy_lr, cpu_only):
+    mdp, _, _ = _rollout_inputs(2, "cpu", torch.float32)
+    cfg = SuperMimicConfig(policy_learning_rate=policy_lr)
+    agent = SuperMimicAgent(mdp, cfg, "cpu")
+    assert torch.count_nonzero(agent.critic(torch.randn(4, mdp.critic_dim))) == 0
+    for fraction in (1.0, 0.25):
+        if fraction < 1:
+            agent.set_learning_rate(cfg.learning_rate * fraction)
+        for opt, base in ((agent.wm_optimizer, cfg.learning_rate),
+                          (agent.policy_optimizer, policy_lr or cfg.learning_rate),
+                          (agent.critic_optimizer, policy_lr or cfg.learning_rate)):
+            assert all(group["lr"] == pytest.approx(base * fraction) for group in opt.param_groups)

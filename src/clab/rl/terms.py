@@ -50,6 +50,10 @@ def success_reward(env):
     return env.termination_manager.get_term("success").float()
 
 
+def object_fell(env, entity_name: str, min_z: float = -0.25) -> torch.Tensor:
+    return env.scene[entity_name].data.root_link_pos_w[:, 2] < min_z
+
+
 def expired(env):
     return time_out(env) & ~env.termination_manager.get_term("success") & ~arm_term(env).stopped
 

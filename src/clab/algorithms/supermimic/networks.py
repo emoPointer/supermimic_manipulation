@@ -237,6 +237,8 @@ class Critic(nn.Module):
         super().__init__()
         self.amp = amp
         self.net = mlp(input_dim, hidden, 1)
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
         self.norm = RunningNorm(input_dim, normalizer_max_count)
 
     def forward(self, features):

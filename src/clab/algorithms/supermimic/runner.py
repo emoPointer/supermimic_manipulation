@@ -39,6 +39,7 @@ class RunConfig:
     warmup_steps: int = 64
     world_model_batches: int = 30
     world_model_only_iterations: int = 1_000
+    critic_warmup_iterations: int = 0
     updates_per_sim_step: float = 0.4
     learning_rate_decay_iterations: int = 10_000
     save_interval: int = 1_000
@@ -113,6 +114,8 @@ class RunConfig:
             raise ValueError("Exploration and validation worlds must leave policy training worlds")
         if not 0 < self.exploration_start_probability <= 1:
             raise ValueError("exploration_start_probability must be in (0, 1]")
+        if type(self.critic_warmup_iterations) is not int or self.critic_warmup_iterations < 0:
+            raise ValueError("critic_warmup_iterations must be a nonnegative integer")
         if self.async_overlap not in ("none", "wm", "full"):
             raise ValueError("async_overlap must be 'none', 'wm' or 'full'")
         for name in ("exploration_steps", "policy_update_interval", "policy_updates_per_iter"):
@@ -225,8 +228,6 @@ class SuperMimicRunner:
         )
         if run_config.compile_world_model:
             self.agent.enable_world_model_compile()
-        if run_config.compile_policy_update:
-            self.agent.enable_policy_update_compile()
         self.buffer = ReplayBuffer(
             run_config.buffer_steps,
             env.num_envs,
@@ -599,7 +600,7 @@ class SuperMimicRunner:
             raise ValueError("Resume requires matching PPO actor observation normalization")
         if checkpoint.get("mdp_contract") != self.mdp.contract():
             raise ValueError("Checkpoint world-model state/context contract mismatch")
-        if checkpoint.get("config") != asdict(self.config):
+        if {"policy_learning_rate": None, **checkpoint["config"]} != asdict(self.config):
             raise ValueError("Resume requires the saved algorithm configuration")
         if not finite_tensors(checkpoint):
             raise ValueError("Checkpoint contains non-finite tensors")
@@ -686,11 +687,16 @@ class SuperMimicRunner:
         opt = self.agent.policy_optimizer
         opt = getattr(opt, "adamw", opt)
         hook = opt.register_step_post_hook(actor_finished) if timer.enabled else nullcontext()
-        self.compiler.begin("policy")
+        cfg = self.run_config
+        warmup = self.iteration < cfg.world_model_only_iterations + cfg.critic_warmup_iterations
+        if not warmup and cfg.compile_policy_update and self.agent._compiled_imagine_step is None:
+            self.agent.enable_policy_update_compile()
+        update_fn = self.agent.update_critic_only if warmup else self.agent.update_policy
+        self.compiler.begin("critic_warmup" if warmup else "policy")
         with hook:
             for _ in range(updates):
                 start = timer.mark()
-                update = self.agent.update_policy(self.buffer)
+                update = update_fn(self.buffer)
                 timer.finish("critic", start)
                 if metrics is not None:
                     for key, value in update.items():
@@ -811,12 +817,12 @@ class SuperMimicRunner:
             log_new_transitions += new_transitions
             metrics: dict[str, float | torch.Tensor] = {}
             policy_phase = iteration - cfg.world_model_only_iterations
-            policy_updates = (
-                cfg.policy_updates_per_iter if policy_phase >= 0 and policy_phase % cfg.policy_update_interval == 0
-                else 0
-            )
+            actor_phase = policy_phase - cfg.critic_warmup_iterations
+            warmup = 0 <= policy_phase < cfg.critic_warmup_iterations
+            joint = actor_phase >= 0 and actor_phase % cfg.policy_update_interval == 0
+            policy_updates = cfg.policy_updates_per_iter if warmup or joint else 0
             first_wm = wm_updates > 0 and "world_model" not in self.first_learning_seconds
-            first_policy = policy_updates > 0 and "actor" not in self.first_learning_seconds
+            first_policy = joint and "actor" not in self.first_learning_seconds
             sample = iteration_callback is not None and (
                 timing_iterations is None or iteration + 1 in timing_iterations
             )
