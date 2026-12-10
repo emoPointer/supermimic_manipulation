@@ -15,6 +15,18 @@ from itertools import batched
 from clab.tasks import TASKS, TIERS, load_task
 
 
+def add_control_latency(parser, *, default):
+    """Register per-episode choices in units of one 50 ms policy step."""
+    def parse(value):
+        choices = [part.strip() for part in value.split(",")]
+        if any(part not in ("0", "1") for part in choices):
+            raise argparse.ArgumentTypeError("expected comma-separated steps drawn from 0 and 1")
+        return tuple(map(int, choices))
+
+    parser.add_argument("--control-latency", type=parse, default=default, metavar="STEPS",
+                        help="latency choices per episode in 50 ms steps, e.g. 0,1 (default: off for new runs)")
+
+
 def _report_batch(task, env, clearance, seeds):
     import torch
 

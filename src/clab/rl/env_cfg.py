@@ -77,6 +77,14 @@ def _workspace_cost(env):
     return torch.relu(1 - margins / 0.03).square().sum(-1)
 
 
+def _latency_critic_observation(env, task_name):
+    features = terms.critic_observation(env, task_name)
+    if not hasattr(env, "termination_manager"):
+        # The manager probes the width before episode context can be captured.
+        return torch.nn.functional.pad(features, (0, 1))
+    return features
+
+
 def make_train_env_cfg(
     task_name: str,
     num_envs: int = 1,
@@ -86,8 +94,12 @@ def make_train_env_cfg(
     seed: int = 0,
     forced_category=None,
     episode_seeds=None,
+    latency_steps: tuple[int, ...] = (0,),
 ) -> ManagerBasedRlEnvCfg:
-    """Build a registered KUKA task. With no bank, resets use native category zero."""
+    """Build a KUKA task, using native category zero when no bank is given.
+
+    Each episode draws uniformly from `latency_steps` in units of 50 ms.
+    """
     task = load_task(task_name)
     if task.name not in TASK_BINDINGS:
         raise ValueError(f"No SuperMimic training environment defined for {task.name}")
@@ -110,7 +122,9 @@ def make_train_env_cfg(
 
     mode, dtype = ("terminate", torch.float64) if play else ("log", torch.float32)
     action = TrainImpActionCfg(
-        **vars(imp_action_cfg(input_mode="relative", dtype=dtype)), stop_mode=mode
+        **vars(imp_action_cfg(input_mode="relative", dtype=dtype)),
+        stop_mode=mode,
+        latency_steps=latency_steps,
     )
     reset = EventTermCfg(
         func=ResetFromBank,
@@ -130,6 +144,7 @@ def make_train_env_cfg(
         )
     events["prepare_layout_pool"] = EventTermCfg(func=prepare_layout_pool, mode="startup")
     events["maintain_layout_pool"] = EventTermCfg(func=maintain_layout_pool, mode="step")
+    critic = _latency_critic_observation if 1 in latency_steps else terms.critic_observation
     amplitude = measurements.noise
     frame = ObservationTermCfg(
         func=terms.actor_observation,
@@ -147,7 +162,7 @@ def make_train_env_cfg(
             "critic": ObservationGroupCfg(
                 terms={
                     "features": ObservationTermCfg(
-                        func=terms.critic_observation, params={"task_name": task.name}
+                        func=critic, params={"task_name": task.name}
                     )
                 }
             ),

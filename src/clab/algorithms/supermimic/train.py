@@ -83,6 +83,7 @@ def train(
     num_envs: int = 1024,
     device: str = "cuda:0",
     seed: int = 0,
+    latency_steps: tuple[int, ...] = (0,),
     nconmax: int | None = None,
     njmax: int | None = None,
     resume: Path | None = None,
@@ -106,7 +107,7 @@ def train(
     if not device.startswith("cuda") or not torch.cuda.is_available():
         raise ValueError("SuperMimic training requires an available CUDA device")
     bank = Path(reset_bank).resolve(strict=True)
-    cfg = make_train_env_cfg(task, num_envs, bank, play=False, seed=seed)
+    cfg = make_train_env_cfg(task, num_envs, bank, play=False, seed=seed, latency_steps=latency_steps)
     if nconmax is not None:
         cfg.sim.nconmax = nconmax
     if njmax is not None:

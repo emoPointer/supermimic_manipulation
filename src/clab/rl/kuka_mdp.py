@@ -27,6 +27,7 @@ from clab.rl.kinematics import (
     spring_load,
     workspace_margins,
 )
+from clab.rl.latency import applied_action
 
 
 class Fields:
@@ -174,10 +175,14 @@ class KukaMDP:
         self, gripper, context_fields, *, max_steps=400, required_steps=10, action_cfg=None
     ):
         self.gripper = gripper
-        self.context = context_fields
         self.max_steps = max_steps
         self.required_steps = required_steps
         self.cfg = imp_action_cfg(input_mode="relative") if action_cfg is None else action_cfg
+        self.latency_steps = getattr(self.cfg, "latency_steps", (0,))
+        self.has_latency = 1 in self.latency_steps
+        if self.has_latency:
+            context_fields = Fields((*context_fields.widths.items(), ("latency", 1)))
+        self.context = context_fields
         self.context_dim = context_fields.size
         model_fields = tuple(self.state.widths.items())[: -len(_BOOKKEEPING)]
         self.input = Fields((*model_fields, *COMMAND_FIELDS, *context_fields.widths.items()))
@@ -186,6 +191,15 @@ class KukaMDP:
         self.error_floor = torch.full((self.delta_dim,), 1e-2)
         for name in self.delta.slices.keys() & {"object_position", "object_rotation", "hinge_q"}:
             self.error_floor[self.delta.slices[name]] = 1e-3
+
+    def _applied_action(self, s, a, c):
+        if self.has_latency:
+            # The last issued action is the one-step queue. Reset seeds its gripper
+            # from the restored command, just as it seeds the actor's action history.
+            pending = self.state.get(s, "previous_action")
+            latency = self.context.get(c, "latency").squeeze(-1).bool()
+            return applied_action(a, pending, latency)
+        return a
 
     def _command(self, s, a):
         g = self.state.get
@@ -216,6 +230,7 @@ class KukaMDP:
 
     def command_inputs(self, s, a, c):
         """Build network features and keep the same ten-cycle endpoint for state integration."""
+        a = self._applied_action(s, a, c)
         old, new, tendon = self._command(s, a)
         pose = a[..., :6].clamp(-1, 1)
         raw = a[..., 6:7]
@@ -254,7 +269,7 @@ class KukaMDP:
         return self.targets(target, pred)
 
     def integrate(self, s, delta, a, c):
-        _, new, tendon = self._command(s, a)
+        _, new, tendon = self._command(s, self._applied_action(s, a, c))
         provisional = self.integrate_command(s, delta, a, new, tendon)
         return self._count_success(provisional, self._candidate(provisional, c))
 
@@ -273,7 +288,7 @@ class KukaMDP:
         )
 
     def integrate_command(self, s, delta, a, new, tendon):
-        """Apply the learned delta and analytic command. The caller advances the success streak."""
+        """Integrate the applied endpoint and keep the issued action for history and latency."""
         count = self.state.get(s, "success_count")
         return torch.cat(
             (
@@ -370,7 +385,8 @@ class KukaMDP:
         q = self.state.get(provisional, "arm_q")
         frames = IiwaKinematics.frames(q)
         tcp = IiwaKinematics.tcp_from_frames(frames)
-        candidate, task_reward = self._imagined_terms(s, a, provisional, c, frames, tcp)
+        applied = self._applied_action(s, a, c)
+        candidate, task_reward = self._imagined_terms(s, applied, provisional, c, frames, tcp)
         post = self._count_success(provisional, candidate)
         count = self.state.get(post, "success_count").squeeze(-1)
         reward, done = self._reward_from_count(s, a, post, task_reward, count, frames)
@@ -385,7 +401,8 @@ class KukaMDP:
         # Captured endpoints carry native success. Diagnose the imagined candidate independently.
         frames = IiwaKinematics.frames(self.state.get(s1, "arm_q"))
         tcp = IiwaKinematics.tcp_from_frames(frames)
-        candidate, task_reward = self._imagined_terms(s, a, s1, c, frames, tcp)
+        applied = self._applied_action(s, a, c)
+        candidate, task_reward = self._imagined_terms(s, applied, s1, c, frames, tcp)
         previous = self.state.get(s, "success_count").squeeze(-1)
         count = candidate * (previous + 1)
         reward, done = self._reward_from_count(s, a, s1, task_reward, count, frames)
@@ -414,7 +431,7 @@ class KukaMDP:
         return reward, success
 
     def contract(self):
-        return {
+        contract = {
             "task": self.task,
             "coordinates": "iiwa_link_0; actor pose = xyz, rotation column 0, rotation column 1",
             "reward_mode": "imagined_endpoint",
@@ -433,3 +450,8 @@ class KukaMDP:
             "required_steps": self.required_steps,
             "controller_dtype": str(self.cfg.dtype).removeprefix("torch."),
         }
+        if self.has_latency:
+            contract.update(
+                latency_steps=list(self.latency_steps), pending_action_field="previous_action"
+            )
+        return contract

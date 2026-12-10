@@ -135,7 +135,10 @@ def _binding(env):
 def capture_state(env):
     """Return independent float32 (state, context) snapshots of all parallel worlds."""
     binding = _binding(env)
-    return binding.state(), binding.context()
+    state, context = binding.state(), binding.context()
+    if binding.mdp.has_latency:
+        context = torch.cat((context, binding.arm.latency[:, None]), -1)
+    return state, context
 
 
 class _TransitionCapture:

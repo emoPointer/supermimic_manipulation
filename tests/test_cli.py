@@ -112,6 +112,35 @@ def test_train_learning_rate_decay_iterations_option(monkeypatch):
     assert settings["run"].learning_rate_decay_iterations == 6000
 
 
+@pytest.mark.parametrize("flags, expected", [([], (0,)), (["--control-latency", "0,1"], (0, 1))])
+def test_train_and_eval_control_latency(monkeypatch, flags, expected):
+    from clab.algorithms.supermimic import train as training
+    from clab.cli import evaluate
+
+    settings = {}
+    monkeypatch.setattr(training, "train", lambda task, **kw: settings.update(kw))
+    main(["train", "supermimic", "--task", "box_in_bin", *flags])
+    assert settings["latency_steps"] == expected
+
+    monkeypatch.setattr(evaluate, "run", lambda args: settings.update(eval_latency=args.control_latency))
+    main(["eval", "policy", "--task", "box_in_bin", "--checkpoint", "model.pt", "--bank", "bank.pt", *flags])
+    assert settings["eval_latency"] == expected
+
+
+def test_resume_restores_control_latency(tmp_path, monkeypatch):
+    import torch
+
+    from clab.algorithms.supermimic import train as training
+
+    checkpoint = tmp_path / "model.pt"
+    torch.save({"task": "box_in_bin", "config": {}, "run_config": {},
+                "mdp_contract": {"latency_steps": [1]}}, checkpoint)
+    settings = {}
+    monkeypatch.setattr(training, "train", lambda task, **kw: settings.update(kw))
+    main(["train", "supermimic", "--resume", str(checkpoint)])
+    assert settings["latency_steps"] == (1,)
+
+
 @pytest.mark.parametrize(("metadata", "flags", "expected_bank"), [
     ({}, [], "banks/box_in_bin/train.pt"),
     ({"seed": 7, "reset_bank": "first.pt"}, ["--seed", "0", "--reset-bank", "second.pt"], "second.pt"),
