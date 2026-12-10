@@ -13,7 +13,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.utils.lab_api.math import matrix_from_quat, quat_apply_inverse, quat_from_matrix
 
 from clab.cell import names
-from clab.cell.control import imp_action_cfg
+from clab.cell.control import POLICY_DT, imp_action_cfg
 from clab.cell.robot import robot_spec
 from clab.cell.workspace import TABLE_Z
 from clab.control.actions import arm_term
@@ -261,14 +261,17 @@ def test_raw_gripper_decision_and_grasp_gates(mdp):
     assert grad[0, 6] == 0
     assert (grad[1:, 6] < 0).all()
     torch.testing.assert_close(grad[1:, 6], grad[1, 6].expand(3))
-    torch.testing.assert_close(reward[:2] - reward[2:], torch.full((2,), mdp.early_release_penalty))
+    torch.testing.assert_close(
+        reward[:2] - reward[2:], torch.full((2,), POLICY_DT * mdp.early_release_penalty)
+    )
 
-    # An empty hand beside the mug earns reach only after its pads open.
+    # With an open command at a fixed distance, opening the empty hand quadruples reaching.
     mdp.state.get(s, "object_position")[:, 0] += 0.15
     empty = mdp._task_reward(s, a, s, c)
     grip.zero_()
     approach = mdp._task_reward(s, a, s, c)
-    assert (approach > 0).all() and empty.eq(0).all()
+    assert (empty[2:] > 0).all()
+    torch.testing.assert_close(approach, empty + 3 * empty[2])
 
 
 def test_bilateral_pads_require_mug_material():

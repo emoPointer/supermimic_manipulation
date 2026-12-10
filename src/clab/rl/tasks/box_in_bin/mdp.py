@@ -9,21 +9,22 @@ import torch
 from mjlab.utils.lab_api.math import quat_from_matrix
 
 from clab.cell.control import POLICY_DT
+from clab.rl.free_object_mdp import GraspReleaseMDP
 from clab.rl.kinematics import IiwaKinematics
-from clab.rl.kuka_mdp import KukaMDP, six_to_matrix
+from clab.rl.kuka_mdp import six_to_matrix
 from clab.rl.task_geometry import distance_reward, grasp_angle, part_boxes, straight_through_gate
 from clab.rl.tasks.box_in_bin.geometry import (
     box_contact_margins_at_pose,
-    box_goal,
     box_grasp_pose,
     box_success_margins,
 )
+from clab.tasks.box_in_bin.task import BOX_HALF_HEIGHT, FLOOR
 
 _BOX_HALF = tuple(part_boxes("box_in_bin", "box")[1][0].tolist())
 _BOX_WIDTH = 2 * _BOX_HALF[1]
 
 
-class BoxInBinMDP(KukaMDP):
+class BoxInBinMDP(GraspReleaseMDP):
     """Native bin footprint and height band with imagined gripper clearance and rest."""
 
     task = "box_in_bin"
@@ -32,7 +33,6 @@ class BoxInBinMDP(KukaMDP):
     # opening slightly either side while held. Two millimetres give a narrow band.
     grip_tolerance = 0.002
     release_weight = 0.2
-    early_release_penalty = 2.0
 
     def _placed(self, s, c):
         get = self.context.get
@@ -51,6 +51,12 @@ class BoxInBinMDP(KukaMDP):
 
     def _geometry(self, s):
         return self.gripper(self.state.get(s, "arm_q"), self.state.get(s, "gripper_q"))
+
+    def _grasp_pose(self, s):
+        return box_grasp_pose(
+            self.state.get(s, "object_position"),
+            quat_from_matrix(six_to_matrix(self.state.get(s, "object_rotation"))),
+        )
 
     def _pads(self, geometry):
         ids = list(self.gripper.pad_box_indices)
@@ -106,8 +112,8 @@ class BoxInBinMDP(KukaMDP):
         return holding, opening
 
     def _task_reward(self, s, a, s1, c):
-        tcp = IiwaKinematics.tcp_pose(self.state.get(s1, "arm_q"))
-        return self._reward_at_pose(s, a, s1, c, tcp, self._geometry(s1), self._placed(s1, c))
+        tcp, hand = self._tcp_and_hand(s1)
+        return self._reward_at_pose(s, a, s1, c, tcp, hand, self._placed(s1, c))
 
     def _imagined_terms(self, s, a, s1, c, frames, tcp):
         hand = self.gripper.from_flange(
@@ -118,33 +124,40 @@ class BoxInBinMDP(KukaMDP):
         reward = self._reward_at_pose(s, a, s1, c, tcp, hand, placed)
         return candidate, reward
 
+    def _release_progress(self, opening):
+        low = _BOX_WIDTH - self.grip_tolerance
+        end = _BOX_WIDTH + 2 * self.release_clearance
+        progress = ((opening - _BOX_WIDTH) / (2 * self.release_clearance)).clamp(0, 1)
+        # Compliance can squeeze the pads inside the nominal box width while held.
+        soft = torch.where(opening < end, (opening - low).clamp_min(0) / (end - low), 1.0)
+        return progress.detach() + (soft - soft.detach())
+
     def _reward_at_pose(self, s, a, s1, c, tcp_pose, hand, placed):
         g = self.state.get
         tcp, tcp_R = tcp_pose
         obj = g(s1, "object_position")
-        grasp, grasp_R = box_grasp_pose(
-            obj, quat_from_matrix(six_to_matrix(g(s1, "object_rotation")))
-        )
+        grasp, grasp_R = self._grasp_pose(s1)
         distance = (tcp - grasp).norm(dim=-1) + 0.05 * grasp_angle(tcp_R, grasp_R)
         holding, opening = self._grasp(s1, hand)
         open_hand = self._gate(opening - (_BOX_WIDTH + self.grip_tolerance), 0.002)
         placed = placed.detach()
-        reaching = distance_reward(distance) * torch.maximum(open_hand, holding) * (1 - placed)
+        reaching = self._reaching(distance, open_hand, holding, placed)
 
         fixture = self.context.get(c, "fixture_position")
-        goal, _ = box_goal(fixture)
+        # The expert lets go 4 mm above the floor. Transport aims at the resting centre.
+        goal = fixture + obj.new_tensor((0, 0, FLOOR + BOX_HALF_HEIGHT))
         # On placement the transport credit survives release. Even its derivative
         # is independent of the hand, so it cannot oppose the opening reward.
         transport = distance_reward((obj - goal).norm(dim=-1)) * (placed + (1 - placed) * holding)
-        progress = ((opening - _BOX_WIDTH) / (2 * self.release_clearance)).clamp(0, 1)
-        # Gate the command penalty on PRE: dropping the object in this transition
-        # cannot erase the cost. At the expert's placement height opening is free.
+        progress = self._release_progress(opening)
         with torch.no_grad():
-            held_before, _ = self._grasp(s)
-            early_gate = held_before * (1 - self._placed(s, c))
-        early = early_gate * self._commands_open(a)
-        return (
-            POLICY_DT
-            * (0.2 * reaching + 0.2 * transport + self.release_weight * placed * progress)
-            - self.early_release_penalty * early
+            (pre_tcp, _), pre_hand = self._tcp_and_hand(s)
+            pre_held, _ = self._grasp(s, pre_hand)
+            pre_placed = self._placed(s, c)
+            pre_grasp, _ = self._grasp_pose(s)
+            pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
+        return POLICY_DT * (
+            0.2 * (reaching + transport)
+            + self.release_weight * placed * progress
+            - self._gripper_command_cost(a, pre_held, pre_placed, pre_distance)
         )

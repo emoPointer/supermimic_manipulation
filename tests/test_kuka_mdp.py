@@ -15,7 +15,7 @@ from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
 from mjlab.managers.event_manager import EventTermCfg
 
 from clab.cell import names
-from clab.cell.control import DECIMATION, imp_action_cfg, imp_robot_cfg, sim_cfg
+from clab.cell.control import DECIMATION, POLICY_DT, imp_action_cfg, imp_robot_cfg, sim_cfg
 from clab.cell.scene import make_scene_cfg
 from clab.control.actions import arm_term
 from clab.control.arm import rotation_from_vector
@@ -452,9 +452,25 @@ def test_box_grasp_release_and_success():
     action.requires_grad_()
     task_reward = mdp._task_reward(s, action, s, c)
     assert mdp._grasp(s)[0].eq(1).all()
-    torch.testing.assert_close(task_reward[:2] - task_reward[2:], s.new_full((2,), 2))
+    torch.testing.assert_close(task_reward[:2] - task_reward[2:], s.new_full((2,), 2 * POLICY_DT))
     gradient = torch.autograd.grad(task_reward.sum(), action)[0]
-    torch.testing.assert_close(gradient[:, 6], s.new_tensor((0, -1, -1, -1)))
+    torch.testing.assert_close(gradient[:, 6], POLICY_DT * s.new_tensor((0, -1, -1, -1)))
+
+    # A squeezed grasp has no forward release credit and a slope across the 43–47 mm band.
+    opening = s.new_tensor([0.0447], requires_grad=True)
+    progress = mdp._release_progress(opening)
+    assert progress.item() == 0
+    assert torch.autograd.grad(progress.sum(), opening)[0].item() == pytest.approx(250.0)
+
+    # Vary only box height relative to the bin. Transport should lower the held box
+    # through the 75 mm placement threshold, all the way to the 60 mm resting height.
+    height = s.new_tensor([0.140, 0.076, 0.062, 0.058], requires_grad=True)
+    z = torch.zeros_like(height)
+    under_box = obj - torch.stack((z, z, height), -1)
+    centred = torch.cat((under_box, identity), -1)
+    carrying = mdp._task_reward(s, action.detach(), s, centred)
+    (vertical,) = torch.autograd.grad(carrying.sum(), height)
+    assert vertical[:3].lt(0).all() and vertical[3] > 0
 
     c[:, 0] -= 0.2
     opened = s.clone()

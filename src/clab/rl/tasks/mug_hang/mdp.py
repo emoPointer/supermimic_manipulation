@@ -9,7 +9,6 @@ import torch
 
 from clab.cell.control import POLICY_DT
 from clab.rl.free_object_mdp import FreeObjectMDP
-from clab.rl.kinematics import IiwaKinematics
 from clab.rl.task_geometry import distance_reward, grasp_angle
 from clab.rl.tasks.mug_hang.geometry import (
     handle_to_hang_target,
@@ -74,8 +73,7 @@ class MugHangMDP(FreeObjectMDP):
     def _landing(pose, goal):
         return mug_landed(*pose).to(pose[0].dtype)
 
-    def _grasp(self, s, pose):
-        hand = self._hand(s)
+    def _grasp_from_hand(self, pose, hand):
         opening = self.gripper.opening(hand)
         low, high = self.held_band
         # Recover a fully squeezed hand from below the band. Once it holds material,
@@ -94,21 +92,16 @@ class MugHangMDP(FreeObjectMDP):
             **mug_contact_margins(*pose, self._hand(s).collision_boxes()),
         }
 
-    def _commands_open(self, a):
-        raw = a[..., 6]
-        hinge = (raw + self.gripper_margin).relu() / (2 * self.gripper_margin)
-        return (raw >= 0).to(raw.dtype) + (hinge - hinge.detach())
-
     def _task_reward(self, s, a, s1, c):
         pose = self._pose(s1, c)
-        tcp, tcp_rotation = IiwaKinematics.tcp_pose(self.state.get(s1, "arm_q"))
+        (tcp, tcp_rotation), hand = self._tcp_and_hand(s1)
         grasp, grasp_rotation = self._grasp_target(pose)
         d = (tcp - grasp).norm(dim=-1) + 0.05 * grasp_angle(tcp_rotation, grasp_rotation)
         goal, _ = self._goal(pose)
         placed = self._landing(pose, goal)
-        holding, opening = self._grasp(s1, pose)
+        holding, opening = self._grasp_from_hand(pose, hand)
         open_hand = self._gate(opening - self.held_band[1], 0.002)
-        reaching = (1 - placed) * torch.maximum(open_hand, holding) * distance_reward(d)
+        reaching = self._reaching(d, open_hand, holding, placed)
         # Threading preserves transport and carry credit through the release. Only the
         # opening term should depend on the fingers once the branch is through the handle.
         carried = placed + (1 - placed) * holding
@@ -117,19 +110,11 @@ class MugHangMDP(FreeObjectMDP):
         carry = placed + (1 - placed) * holding * torch.exp(-handle_distance)
         release = self._release_progress(opening, placed)
 
-        # Charge the decision on the pre-action grasp, even if the model immediately
-        # drops the mug and no longer recognizes a grasp at the endpoint.
-        with torch.no_grad():
-            before = self._pose(s, c)
-            early = self._grasp(s, before)[0] * (~mug_landed(*before))
-        return (
-            POLICY_DT
-            * (
-                0.2 * (reaching + transport)
-                + self.carry_weight * carry
-                + self.release_weight * release
-            )
-            - self.early_release_penalty * early * self._commands_open(a)
+        return POLICY_DT * (
+            0.2 * (reaching + transport)
+            + self.carry_weight * carry
+            + self.release_weight * release
+            - self._command_cost_before(s, a, c)
         )
 
     def action_bound_cost(self, a):

@@ -10,12 +10,13 @@ import torch
 from mjlab.utils.lab_api.math import quat_from_matrix
 
 from clab.cell.control import POLICY_DT
+from clab.rl.free_object_mdp import GraspReleaseMDP
 from clab.rl.kinematics import IiwaKinematics
-from clab.rl.kuka_mdp import HINGE_DELTA, HINGE_STATE, KukaMDP, six_to_matrix
-from clab.rl.task_geometry import distance_reward, straight_through_gate
+from clab.rl.kuka_mdp import HINGE_DELTA, HINGE_STATE, six_to_matrix
+from clab.rl.task_geometry import straight_through_gate
 
 
-class ArticulatedMDP(KukaMDP):
+class ArticulatedMDP(GraspReleaseMDP):
     """The world model predicts hinge state; fixture FK determines both actor poses."""
 
     state = HINGE_STATE
@@ -115,9 +116,8 @@ class ArticulatedMDP(KukaMDP):
         tcp_pos, tcp_rot = tcp
         grasp, grasp_rot = self.grasp_pose(*fixture)
         distance = (tcp_pos - grasp).norm(dim=-1) + 0.05 * self.wrist_angle(tcp_rot, grasp_rot)
-        kernel = distance_reward(distance)
         open_hand = self._gate(opening - self.grip_width - self.grip_tolerance, self.grip_tolerance)
-        reaching = kernel * torch.maximum(open_hand, holding) * (1 - placed)
+        reaching = self._reaching(distance, open_hand, holding, placed)
         transport = self.transport(fixture) * (placed + (1 - placed) * holding)
 
         # Opening by 2 mm clears a centred pinch by 1 mm per jaw. Once open,
@@ -126,13 +126,15 @@ class ArticulatedMDP(KukaMDP):
         retreat = (clear / 0.02).clamp(0, 1) * self._gate(margins["still"], 0.02)
         with torch.no_grad():
             pre_fixture = self._fixture(s, c)
-            pre_held, _ = self._grasp_from_hand(pre_fixture, self._hand(s))
+            (pre_tcp, _), pre_hand = self._tcp_and_hand(s)
+            pre_held, _ = self._grasp_from_hand(pre_fixture, pre_hand)
             pre_margins = self.hinge_margins(pre_fixture, self.state.get(s, "hinge_dq").squeeze(-1))
-            held_before_goal = pre_held * (pre_margins[self.angle_condition] < 0)
-        early = held_before_goal * self._commands_open(a)
-        reward = (
-            POLICY_DT
-            * (0.2 * (reaching + transport + placed * opened) + 0.05 * placed * retreat)
-            - 2 * early
+            pre_placed = (pre_margins[self.angle_condition] >= 0).to(s.dtype)
+            pre_grasp, _ = self.grasp_pose(*pre_fixture)
+            pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
+        reward = POLICY_DT * (
+            0.2 * (reaching + transport + placed * opened)
+            + 0.05 * placed * retreat
+            - self._gripper_command_cost(a, pre_held, pre_placed, pre_distance)
         )
         return candidate, reward
