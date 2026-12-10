@@ -12,9 +12,10 @@ Trials run sequentially in fresh interpreters so graph pools and compiler state 
 Only --save-replay creates a persistent file (new path). Replay snapshots have data, count,
 pointer and worlds, in vector-step × world order, with native SI coordinates in iiwa_link_0.
 
-Both combined presets use a 4,096-window model batch. combined-wm uses 3,072 worlds,
+The combined presets use a 4,096-window model batch. combined-wm uses 3,072 worlds,
 WM overlap, 5x1024 and one policy update. combined-full uses 4,096 worlds, full overlap,
-4x1024 and two policy updates. All presets budget 10,240 new transitions per iteration
+4x1024 and two policy updates. fast-5x1024 and fast-4x1024 use 4,096 worlds, full
+overlap and one policy update. All presets budget 10,240 new transitions per iteration
 on average and 1,024,000 replay transitions rounded down to whole vector steps.
 
 World-model ms/update excludes the first two updates for kernel warmup/capture (retains at
@@ -86,6 +87,8 @@ PRESETS = {
     "combined-full": Preset(
         worlds=4096, overlap="full", hidden=ARCHITECTURES[2], batch=4096, utd=2
     ),
+    "fast-5x1024": Preset(worlds=4096, overlap="full", hidden=ARCHITECTURES[1], batch=4096),
+    "fast-4x1024": Preset(worlds=4096, overlap="full", hidden=ARCHITECTURES[2], batch=4096),
 }
 
 
