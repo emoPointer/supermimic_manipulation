@@ -1,4 +1,4 @@
-"""Run KUKA experts, collect reset banks, train SuperMimic and evaluate saved actors.
+"""Run KUKA experts, collect reset banks, train SuperMimic, evaluate and export actors.
 
     clab tasks
     clab expert box_in_bin --seeds 0 63 --num-envs 16
@@ -76,11 +76,12 @@ def main(argv: list[str] | None = None) -> None:
                      help="inclusive episode-seed interval (default: seed 0)")
     run.add_argument("--num-envs", type=int, default=16, help="maximum parallel worlds")
     run.add_argument("--device", default="cuda:0")
-    from clab.cli import evaluate, resets, train
+    from clab.cli import evaluate, export, resets, train
 
     for group, command, module in (
         ("train", "supermimic", train),
         ("eval", "policy", evaluate),
+        ("export", "policy", export),
         ("resets", "collect", resets),
     ):
         sub = commands.add_parser(group).add_subparsers(required=True)
