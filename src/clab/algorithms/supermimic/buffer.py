@@ -6,9 +6,13 @@ POST before automatic reset, not reconstruct terminal states from reset output.
 Optionally, ``pin`` keeps the current rows as a fixed segment and continues
 collection in a new streaming ring; sampling is uniform over both segments and
 never forms a window across them.
+Use `with buffer.exclude_oldest_rows(steps):` to sample during collection.
+Rows preserve the task's SI coordinates in the iiwa_link_0 base frame.
 """
 
 from __future__ import annotations
+
+from contextlib import contextmanager
 
 import torch
 
@@ -59,6 +63,7 @@ class ReplayBuffer:
         self._episode_step = torch.zeros(num_envs, dtype=torch.long, device=self.device)
         self._all_valid = torch.ones(num_envs, dtype=torch.bool, device=self.device)
         self.pinned = None  # Fixed segment after pin(): data, ptr, size, capacity_steps.
+        self._sampling_segment = None
 
     @property
     def allocated_nbytes(self) -> int:
@@ -133,9 +138,26 @@ class ReplayBuffer:
     def _row(self, age):
         return (self.ptr - self.size + age) % self.capacity_steps
 
+    def available_streaming_rows(self, write_steps: int) -> int:
+        """How many existing rows survive the next write_steps vector steps."""
+        return max(0, min(self.size, self.capacity_steps - write_steps))
+
+    @contextmanager
+    def exclude_oldest_rows(self, count: int):
+        """Sample the pre-collection ring, excluding slots the next count writes touch."""
+        previous = self._sampling_segment
+        # Snapshot both ends: collection may advance the live ptr before the last sample.
+        self._sampling_segment = (
+            self.data, self.ptr, self.available_streaming_rows(count), self.capacity_steps,
+        )
+        try:
+            yield
+        finally:
+            self._sampling_segment = previous
+
     def _segments(self, segment=None):
-        """(data, ptr, size, capacity) per segment, pinned first."""
-        streaming = (self.data, self.ptr, self.size, self.capacity_steps)
+        """(data, end pointer, sampleable rows, capacity) per segment, pinned first."""
+        streaming = self._sampling_segment or (self.data, self.ptr, self.size, self.capacity_steps)
         if self.pinned is None:
             if segment == "pinned":
                 raise ValueError("Replay has no pinned segment")
@@ -152,12 +174,14 @@ class ReplayBuffer:
         return [first, batch_size - first]
 
     def sample_windows(
-        self, batch_size: int, window: int, segment=None, env_range=None, newest=None, keys=None
+        self, batch_size: int, window: int, segment=None, env_range=None, newest=None, keys=None,
+        out: dict[str, torch.Tensor] | None = None,
     ) -> dict:
         """Uniform over valid window starts of all (or one named) segment(s).
 
         ``env_range`` restricts worlds to ``[low, high)``. ``newest`` keeps only
-        windows lying inside the newest rows of the streaming ring.
+        windows lying inside the newest rows of the streaming ring. Pass the previous
+        result as ``out`` to refill its tensors in place (contiguous batch/time axes).
         """
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("Replay batch_size must be a positive integer")
@@ -171,12 +195,15 @@ class ReplayBuffer:
         segments = self._segments(segment)
         if newest is not None:
             segments = [(data, ptr, min(size, newest), cap) for data, ptr, size, cap in segments]
-        segments = [s for s in segments if type(window) is int and s[2] >= window]
-        if type(window) is not int or window < 1 or not segments:
-            size = self.size + self.pinned_size
-            raise ValueError(f"Replay has {size} rows, cannot sample window={window}")
+        available = max(s[2] for s in segments)
+        if type(window) is not int or not 1 <= window <= available:
+            raise ValueError(
+                f"Replay has at most {available} eligible rows per segment, cannot sample window={window}"
+            )
+        segments = [s for s in segments if s[2] >= window]
         counts = self._split(batch_size, [size - window + 1 for _, _, size, _ in segments])
-        parts = []
+        out = {} if out is None else out
+        offset = 0
         for (data, ptr, size, capacity), count in zip(segments, counts, strict=True):
             if not count:
                 continue
@@ -187,14 +214,26 @@ class ReplayBuffer:
                 env = torch.randint(low, high, (count,), device=self.device)
             ages = start[:, None] + torch.arange(window, device=self.device)
             rows = (ptr - size + ages) % capacity
+            indices = (rows * self.num_envs + env[:, None]).flatten()
             columns = data if keys is None else dict.fromkeys((*keys, "terminated", "truncated", "valid"))
-            parts.append({key: data[key][rows, env[:, None]] for key in columns})
-        out = parts[0] if len(parts) == 1 else {key: torch.cat([p[key] for p in parts]) for key in parts[0]}
-        done = out["terminated"] | out["truncated"]
+            for key in columns:
+                values = data[key]
+                tail = values.shape[2:]
+                if key not in out:
+                    out[key] = values.new_empty((batch_size, window, *tail))
+                dest = out[key][offset : offset + count].view(count * window, *tail)
+                torch.index_select(values.flatten(0, 1), 0, indices, out=dest)
+            offset += count
+        done = torch.logical_or(out["terminated"], out["truncated"], out=out.get("done"))
         # The terminal transition remains valid. Only later rows cross a reset.
         # An invalid row (diverged physics) and everything after it are masked.
-        before = torch.cat((torch.ones_like(done[:, :1]), ~done[:, :-1]), dim=1)
-        out["mask"] = torch.cumprod((before & out["valid"]).float(), dim=1)
+        if "mask" not in out:
+            out["mask"] = torch.empty_like(done, dtype=torch.float32)
+        mask = out["mask"]
+        mask[:, 0].copy_(out["valid"][:, 0])
+        torch.logical_not(done[:, :-1], out=mask[:, 1:])
+        mask[:, 1:].mul_(out["valid"][:, 1:])
+        torch.cumprod(mask, dim=1, out=mask)
         out["done"] = done
         return out
 
@@ -203,7 +242,7 @@ class ReplayBuffer:
         segments = [s for s in self._segments() if s[2]]
         if type(batch_size) is not int or batch_size < 1 or not segments:
             raise ValueError(
-                "Replay imagination starts require positive batch_size and nonempty data"
+                "Replay imagination starts require positive batch_size and at least one eligible row"
             )
         resets = round(batch_size * reset_fraction)
         columns = tuple(self.data) if keys is None else keys

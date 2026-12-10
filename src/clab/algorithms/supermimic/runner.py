@@ -3,6 +3,8 @@
 The task adapter captures native POST states before autoreset. Real task rewards,
 controller execution and observation history are never replaced by predictions.
 Checkpoints exclude simulator/replay state: resume always refills replay first.
+Use `runner.run()` with a `RunConfig` to select the collection schedule.
+Timings are seconds; replay retains the adapter's SI coordinates in iiwa_link_0.
 """
 
 from __future__ import annotations
@@ -10,6 +12,9 @@ from __future__ import annotations
 import math
 import random
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -66,6 +71,9 @@ class RunConfig:
     exploration_steps: int = 10
     # Actor/critic update every policy_update_interval iterations after WM-only.
     policy_update_interval: int = 1
+    policy_updates_per_iter: int = 1
+    # "wm" shares the current actor; "full" collects with the previous iteration's actor.
+    async_overlap: str = "none"
     # Real-transition diagnostics (native observation reconstruction, surrogate
     # versus native reward and success predicates) run every diagnostic_interval
     # vector steps; the host reads accumulated results at the collection boundary.
@@ -105,7 +113,9 @@ class RunConfig:
             raise ValueError("Exploration and validation worlds must leave policy training worlds")
         if not 0 < self.exploration_start_probability <= 1:
             raise ValueError("exploration_start_probability must be in (0, 1]")
-        for name in ("exploration_steps", "policy_update_interval"):
+        if self.async_overlap not in ("none", "wm", "full"):
+            raise ValueError("async_overlap must be 'none', 'wm' or 'full'")
+        for name in ("exploration_steps", "policy_update_interval", "policy_updates_per_iter"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -162,24 +172,34 @@ def finite_tensors(value) -> bool:
 
 
 class _IterationTimer:
-    """Synchronized wall time for the phases of a single measured CUDA iteration."""
+    """Per-stream phase spans and a fork-to-join iteration span, in seconds."""
 
-    def __init__(self, device, seconds):
-        self.device, self.seconds = device, seconds
-        self.start = self._now()
+    def __init__(self, device, enabled):
+        self.device, self.enabled = device, enabled
+        self.spans = []
 
-    def _now(self):
+    def mark(self):
+        if not self.enabled:
+            return None
         if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+            stream = torch.cuda.current_stream(self.device)
+            return stream.record_event(torch.cuda.Event(enable_timing=True))
         return time.perf_counter()
 
-    def finish(self, phase):
-        end = self._now()
-        self.seconds[phase] = end - self.start
-        self.start = end
+    def finish(self, phase, start):
+        end = self.mark()
+        if self.enabled:
+            self.spans.append((phase, start, end))
+        return end
 
-    def actor_finished(self, *_):
-        self.finish("actor")
+    def seconds(self):
+        result = {}
+        if self.enabled and self.device.type == "cuda":
+            self.spans[-1][2].synchronize()  # Last event follows the stream join.
+        for phase, start, end in self.spans:
+            elapsed = start.elapsed_time(end) * 0.001 if self.device.type == "cuda" else end - start
+            result[phase] = result.get(phase, 0.0) + elapsed
+        return result
 
 
 class SuperMimicRunner:
@@ -196,6 +216,13 @@ class SuperMimicRunner:
         self.output, self.task = Path(output), task
         self.device = torch.device(env.device)
         self.agent = SuperMimicAgent(self.mdp, config, self.device)
+        self._learn_stream = (
+            torch.cuda.Stream(device=self.device)
+            if run_config.async_overlap != "none" and self.device.type == "cuda" else None
+        )
+        self._collection_policy = (
+            deepcopy(self.agent.policy) if run_config.async_overlap == "full" else None
+        )
         if run_config.compile_world_model:
             self.agent.enable_world_model_compile()
         if run_config.compile_policy_update:
@@ -293,7 +320,11 @@ class SuperMimicRunner:
         return metrics
 
     @torch.no_grad()
-    def collect(self, steps: int, *, warmup: bool = False) -> None:
+    def collect(
+        self, steps: int, *, warmup: bool = False, defer_wm_norm: bool = False,
+        defer_obs_norm: bool = False, policy=None,
+    ) -> Callable[[], None] | None:
+        """Collect real steps. In deferred mode call the returned closure after the learner joins."""
         def report_warmup(completed: int) -> None:
             metrics = {
                 "Warmup/vector_steps_completed": completed,
@@ -321,6 +352,14 @@ class SuperMimicRunner:
             noise = after
         if not steps:
             return
+        if (defer_wm_norm or defer_obs_norm) and steps > self.buffer.capacity_steps:
+            raise ValueError("Deferred collection must fit its normalization rows in the streaming ring")
+        if policy is None:
+            policy = self.agent.policy
+        actor_norm = self.agent.policy.obs_norm
+        original_std = actor_norm._std
+        start_ptr = self.buffer.ptr
+        deferred_rows = []
         timing = DiagnosticTiming(self.device)
         safety, diagnostics = [], []
         norm_ok = torch.ones((), device=self.device, dtype=torch.bool)
@@ -331,11 +370,10 @@ class SuperMimicRunner:
             diagnose = self.sim_steps % self.run_config.diagnostic_interval == 0
             if diagnose:
                 errors = timing.measure(self.adapter.observation_errors, state, context, obs)
-            action = self.agent.policy(obs)
+            action = policy(obs)
             action = self._explore(action + noise * torch.randn_like(action))
             action_finite = torch.isfinite(action)
-            # Keep simulator inputs finite even if a policy fails. Report the failure
-            # before any optimizer update, without waiting for this device kernel.
+            # Keep simulator inputs finite and report bad actions at the collection boundary.
             action = torch.where(action_finite, action, 0.0)
             observations, reward, terminated, truncated, extras = self.env.step(action)
             post = self.adapter.post_step()
@@ -360,17 +398,18 @@ class SuperMimicRunner:
                 "s": state, "s1": post, "a": action, "context": context, "obs": obs,
                 "reward": reward, "terminated": terminated, "truncated": truncated, "valid": valid,
             }, check_values=False)
-            self.agent.observe_actor_observation(observations["actor"])
+            if not defer_obs_norm:
+                self.agent.observe_actor_observation(observations["actor"])
             # WM moments do not affect collection. Use bounded, contiguous replay
             # slices, including the final partial slice and wrap at the ring end.
             pending += 1
             if pending == 10 or not self.buffer.ptr or index + 1 == steps:
                 end = self.buffer.ptr or self.buffer.capacity_steps
-                data = self.buffer.data
-                rows = (slice(end - pending, end), slice(self.training_worlds))
-                norm_ok &= self.agent.observe_transitions(
-                    *(data[k][rows] for k in ("s", "s1", "a", "context", "valid"))
-                )
+                rows = slice(end - pending, end)
+                if defer_wm_norm:
+                    deferred_rows.append(rows)
+                else:
+                    norm_ok &= self._observe_rows(rows)
                 pending = 0
             episode_totals = extras.get("log", {}).get("episode_totals")
             if episode_totals is not None:
@@ -381,6 +420,31 @@ class SuperMimicRunner:
             if warmup and (index + 1 == steps or (index + 1) % 10 == 0):
                 report_warmup(index + 1)
 
+        def finish():
+            if defer_obs_norm:
+                # The next real observation is the following PRE row, including autoresets.
+                for offset in range(1, steps):
+                    row = (start_ptr + offset) % self.buffer.capacity_steps
+                    self.agent.observe_actor_observation(self.buffer.data["obs"][row])
+                self.agent.observe_actor_observation(self.observations["actor"])
+            # RSL rebinds _std on every update. A captured actor must still see the
+            # new moments at the original address on its next learner-stream replay.
+            actor_norm._std = original_std.copy_(actor_norm._std)
+            for rows in deferred_rows:
+                norm_ok.logical_and_(self._observe_rows(rows))
+            self._collection_report(safety, diagnostics, norm_ok, timing, warmup)
+
+        if defer_wm_norm or defer_obs_norm:
+            return finish
+        finish()
+
+    def _observe_rows(self, rows):
+        data = self.buffer.data
+        return self.agent.observe_transitions(
+            *(data[k][rows, :self.training_worlds] for k in ("s", "s1", "a", "context", "valid"))
+        )
+
+    def _collection_report(self, safety, diagnostics, norm_ok, timing, warmup):
         flags = torch.stack(safety)
         per_step = flags.sum(1)
         n_explore = round(self.run_config.exploration_fraction * self.env.num_envs)
@@ -513,7 +577,7 @@ class SuperMimicRunner:
             "replay_included": False,
             "rng": {
                 "torch": torch.get_rng_state(),
-                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+                "cuda": torch.cuda.get_rng_state_all() if self.device.type == "cuda" else [],
                 "python": random.getstate(),
                 "numpy": (numpy_state[0], numpy_state[1].tolist(), *numpy_state[2:]),
             },
@@ -540,6 +604,7 @@ class SuperMimicRunner:
         if not finite_tensors(checkpoint):
             raise ValueError("Checkpoint contains non-finite tensors")
         self.agent.load_state_dict(checkpoint["agent"])
+        self._refresh_collection_policy()
         self.iteration = checkpoint["iteration"]
         self.sim_steps = checkpoint["sim_steps"]
         self.real_transitions = checkpoint["real_transitions"]
@@ -593,7 +658,112 @@ class SuperMimicRunner:
                 result[f"Model/wm_{name}_step_loss"] = torch.stack(losses).mean()
         return result
 
-    def run(self, *, stop_requested=lambda: False) -> tuple[Path, bool]:
+    def _refresh_collection_policy(self):
+        if self._collection_policy is not None:
+            self._collection_policy.load_state_dict(self.agent.policy.state_dict())
+
+    def _fit_model(self, updates, train_envs, metrics, timer):
+        start = timer.mark()
+        self.compiler.begin("world_model")
+        kwargs = {} if train_envs is None else {"env_range": train_envs}
+        for _ in range(updates):
+            update = self.agent.update_world_model(self.buffer, **kwargs)
+            if metrics is not None:
+                for key, value in update.items():
+                    name = "Model/" + key
+                    metrics[name] = metrics.get(name, 0.0) + value / updates
+        if updates:
+            self.compiler.finish()
+        timer.finish("world_model", start)
+
+    def _fit_policy(self, updates, metrics, timer):
+        # Hybrid optimizers step AdamW last. Its hook separates actor and critic
+        # on the stream doing the work, including every update at UTD > 1.
+        def actor_finished(*_):
+            nonlocal start
+            start = timer.finish("actor", start)
+
+        opt = self.agent.policy_optimizer
+        opt = getattr(opt, "adamw", opt)
+        hook = opt.register_step_post_hook(actor_finished) if timer.enabled else nullcontext()
+        self.compiler.begin("policy")
+        with hook:
+            for _ in range(updates):
+                start = timer.mark()
+                update = self.agent.update_policy(self.buffer)
+                timer.finish("critic", start)
+                if metrics is not None:
+                    for key, value in update.items():
+                        prefix = "Critic/" if key.startswith("critic_") else "Policy/"
+                        if key.startswith("imagined_"):
+                            prefix = "Imagination/"
+                        name = prefix + key
+                        metrics[name] = metrics.get(name, 0.0) + value / updates
+        self.compiler.finish()
+
+    def _train_iteration(self, steps, wm_updates, policy_updates, train_envs, metrics, timer):
+        cfg = self.run_config
+        full = cfg.async_overlap == "full"
+        trim = cfg.trim_phase_memory and self.device.type == "cuda"
+        required = self.config.wm_window if wm_updates else 1
+        overlap = (
+            cfg.async_overlap != "none" and 0 < steps <= self.buffer.capacity_steps
+            and (wm_updates or (full and policy_updates))
+            and max(self.buffer.pinned_size, self.buffer.available_streaming_rows(steps)) >= required
+        )
+        if trim:
+            torch.cuda.empty_cache()
+
+        if overlap:
+            learner = self._learn_stream
+            on_learner = torch.cuda.stream(learner) if learner is not None else nullcontext()
+            if learner is not None:
+                collector = torch.cuda.current_stream(self.device)
+                learner.wait_event(collector.record_event())
+            with self.buffer.exclude_oldest_rows(steps):
+                try:
+                    with on_learner:
+                        self._fit_model(wm_updates, train_envs, metrics, timer)
+                    start = timer.mark()
+                    self.compiler.begin("collection")
+                    finish = self.collect(
+                        steps, defer_wm_norm=True, defer_obs_norm=full, policy=self._collection_policy,
+                    )
+                    self.compiler.finish()
+                    timer.finish("collection", start)
+                    if full and policy_updates:
+                        # Eager policy updates have host reads. Queue the real steps before
+                        # those reads, and leave their own safety transfer until the join.
+                        with on_learner:
+                            self._fit_policy(policy_updates, metrics, timer)
+                finally:
+                    if learner is not None:
+                        collector.wait_event(learner.record_event())
+            start = timer.mark()
+            finish()
+            if trim:
+                trim_idle_graph_memory(self.device)
+            timer.finish("collection", start)
+        else:
+            start = timer.mark()
+            self.compiler.begin("collection")
+            self.collect(steps)
+            self.compiler.finish()
+            if trim:
+                trim_idle_graph_memory(self.device)
+            timer.finish("collection", start)
+            self._fit_model(wm_updates, train_envs, metrics, timer)
+
+        if wm_updates:
+            self.agent.check_world_model_updates()
+        if policy_updates and not (overlap and full):
+            self._fit_policy(policy_updates, metrics, timer)
+        self._refresh_collection_policy()
+
+    def run(
+        self, *, stop_requested=lambda: False, iteration_callback=None, timing_iterations=None,
+    ) -> tuple[Path, bool]:
+        """Pass (1-based iteration, phase seconds) to the callback on selected training iterations."""
         cfg = self.run_config
         if cfg.pin_replay and self.iteration > cfg.world_model_only_iterations:
             # Replay is not checkpointed; refilled warmup would come from the
@@ -613,6 +783,7 @@ class SuperMimicRunner:
         log_windows = log_new_transitions = 0
         start = time.monotonic()
         self.collect(cfg.warmup_steps, warmup=True)
+        self._refresh_collection_policy()
         last_checkpoint = None
         end = self.iteration + cfg.iterations
         for iteration in range(self.iteration, end):
@@ -627,23 +798,6 @@ class SuperMimicRunner:
             self.collection_fraction += 1.0 / cfg.updates_per_sim_step
             collect_steps = int(self.collection_fraction)
             self.collection_fraction -= collect_steps
-            first_wm = "world_model" not in self.first_learning_seconds
-            first_policy = (
-                "actor" not in self.first_learning_seconds and iteration >= cfg.world_model_only_iterations
-            )
-            seconds = self.phase_seconds if iteration + 1 == end else {}
-            timed = first_wm or first_policy or iteration + 1 == end
-            timer = _IterationTimer(self.device, seconds) if timed else None
-            if cfg.trim_phase_memory:
-                # Learning has finished using the allocator's cached activation blocks.
-                torch.cuda.empty_cache()
-            self.compiler.begin("collection")
-            self.collect(collect_steps)
-            self.compiler.finish()
-            if cfg.trim_phase_memory:
-                trim_idle_graph_memory(self.device)
-            if timer:
-                timer.finish("collection")
             new_transitions = collect_steps * (worlds - held_out)
             if cfg.world_model_schedule == "epochs":
                 self.world_model_fraction += (
@@ -656,56 +810,34 @@ class SuperMimicRunner:
             log_windows += wm_updates * self.config.wm_batch_size
             log_new_transitions += new_transitions
             metrics: dict[str, float | torch.Tensor] = {}
-            self.compiler.begin("world_model")
-            for _ in range(wm_updates):
-                if train_envs is None:
-                    update = self.agent.update_world_model(self.buffer)
-                else:
-                    update = self.agent.update_world_model(self.buffer, env_range=train_envs)
-                if record:
-                    for key, value in update.items():
-                        name = "Model/" + key
-                        # Keep detached diagnostics on their device until logging.
-                        # Non-recorded iterations need no metric reduction/transfer.
-                        metrics[name] = metrics.get(name, 0.0) + value / wm_updates
-            if wm_updates:
-                self.agent.check_world_model_updates()
-                self.compiler.finish()
-            if timer:
-                timer.finish("world_model")
-                if first_wm and wm_updates:
-                    self.first_learning_seconds["world_model"] = seconds["world_model"]
             policy_phase = iteration - cfg.world_model_only_iterations
-            if policy_phase >= 0 and policy_phase % cfg.policy_update_interval == 0:
-                if timer:
-                    # In the hybrid optimizer AdamW steps last, after Muon. This boundary
-                    # includes imagination, backpropagation and both actor optimizer steps.
-                    opt = self.agent.policy_optimizer
-                    hook = getattr(opt, "adamw", opt).register_step_post_hook(
-                        timer.actor_finished
-                    )
-                self.compiler.begin("policy")
-                try:
-                    policy_metrics = self.agent.update_policy(self.buffer)
-                    self.compiler.finish()
-                finally:
-                    if timer:
-                        hook.remove()
-                if timer:
-                    timer.finish("critic")
-                    if first_policy:
-                        self.first_learning_seconds.update(
-                            actor=seconds["actor"], critic=seconds["critic"]
-                        )
-                for key, value in policy_metrics.items():
-                    prefix = "Policy/"
-                    if key.startswith("critic_"):
-                        prefix = "Critic/"
-                    elif key.startswith("imagined_"):
-                        prefix = "Imagination/"
-                    metrics[prefix + key] = value
+            policy_updates = (
+                cfg.policy_updates_per_iter if policy_phase >= 0 and policy_phase % cfg.policy_update_interval == 0
+                else 0
+            )
+            first_wm = wm_updates > 0 and "world_model" not in self.first_learning_seconds
+            first_policy = policy_updates > 0 and "actor" not in self.first_learning_seconds
+            sample = iteration_callback is not None and (
+                timing_iterations is None or iteration + 1 in timing_iterations
+            )
+            timed = first_wm or first_policy or iteration + 1 == end or sample
+            timer = _IterationTimer(self.device, timed)
+            iteration_start = timer.mark()
+            self._train_iteration(
+                collect_steps, wm_updates, policy_updates, train_envs, metrics if record else None, timer,
+            )
+            timer.finish("iteration", iteration_start)
+            seconds = timer.seconds()
+            if first_wm:
+                self.first_learning_seconds["world_model"] = seconds["world_model"]
+            if first_policy:
+                self.first_learning_seconds.update(actor=seconds["actor"], critic=seconds["critic"])
+            if iteration + 1 == end:
+                self.phase_seconds = seconds
             self.iteration = iteration + 1
             self.timed_iterations += 1
+            if sample:
+                iteration_callback(self.iteration, seconds)
             if record:
                 self.compiler.begin("diagnostics")
                 if self.device.type == "cuda":
@@ -722,6 +854,7 @@ class SuperMimicRunner:
                     log_windows / log_new_transitions if log_new_transitions else 0.0
                 )
                 metrics["Train/world_model_updates"] = getattr(self.agent, "world_model_updates", 0)
+                metrics["Train/policy_updates"] = self.agent.policy_updates
                 log_windows = log_new_transitions = 0
                 diagnostics = self._world_model_diagnostics(cfg, train_envs, val_envs)
                 metrics.update(diagnostics)
@@ -759,15 +892,16 @@ class SuperMimicRunner:
                         ),
                     }
                 )
-                if timer:
+                if timed:
                     metrics.update({f"Timing/{k}_seconds": v for k, v in seconds.items()})
                 metrics.update({f"Timing/{k}": v for k, v in self.compiler.metrics().items()})
                 self.logger.log(metrics, step=self.iteration)
                 print(f"SuperMimic iteration={self.iteration} metrics={metrics}", flush=True)
                 self.compiler.finish()
-                self.logging_seconds += time.perf_counter() - logging_start
-                if timer:
-                    timer.finish("diagnostics_and_logging")
+                elapsed = time.perf_counter() - logging_start
+                self.logging_seconds += elapsed
+                if timed:
+                    seconds["diagnostics_and_logging"] = elapsed
             stopped = stop_requested()
             if self.iteration % cfg.save_interval == 0 or self.iteration == end or stopped:
                 last_checkpoint = self.save()
