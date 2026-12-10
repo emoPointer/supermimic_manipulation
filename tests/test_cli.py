@@ -3,10 +3,21 @@
     pytest tests/test_cli.py
 """
 
+import subprocess
+import sys
+
 import pytest
 
 from clab.cli import main
 from clab.tasks import TASKS
+
+
+def test_policy_evaluation_module_entry_point():
+    result = subprocess.run(
+        [sys.executable, "-m", "clab.cli", "eval", "policy", "--help"],
+        capture_output=True, text=True, check=True,
+    )
+    assert "clab eval policy" in result.stdout and "--episodes-per-category" in result.stdout
 
 
 @pytest.mark.parametrize("command", ["tasks", "expert"])

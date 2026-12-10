@@ -2118,3 +2118,38 @@ desktop codec probe. The exclusive monitor stopped that attempt. The table
 uses its fresh, fully exclusive retry (monitor `matrix-eager-3-r2`).
 The completed 50×5 measurements and all ten pairwise distances are in
 `runs/wpp1/6d/{curve-all.csv,curve-all.png,comparison.txt}`.
+
+## 2026-12-10 JST — WP-Eval-Audit, native policy evaluation
+
+On base `bcdccf1`, `python -m clab.cli eval policy --help` exited 1 because the
+package lacked `clab.cli.__main__`. The new entry point calls the installed CLI's
+dispatcher. A subprocess regression in `tests/test_cli.py` exercises this invocation.
+
+The five real held-out banks each have 256 rows in each of four saved categories.
+Knob collection recorded 512 candidate seeds. Its final four groups still use
+local row indices 0–255. A CPU assignment check with simulation construction and
+rollout mocked verified the evaluator scheduled every row once, plus 256 live
+category-zero layouts starting at 1,000,000. It scheduled the same 100 protocol
+seeds starting at 10,000,000 at each horizon. Native 1×/2× lengths in policy steps
+were 400/800 (box, shelf and door), 640/1,280 (banana) and 380/760 (knob).
+
+The real-bank audit is explicitly selected because its inputs are external. Run
+from the checkout with the completed banks. The audit used NVIDIA toolkit stubs
+for the CUDA and NVML driver libraries in addition to these environment settings.
+Warp listed only the CPU, and both Warp and Torch reported CUDA uninitialized.
+
+```bash
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 uv run python -m clab.cli eval policy --help
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CLAB_BANK_ROOT=../supermimic_manipulation/banks uv run pytest -q tests/evaluate_cpu.py --durations=5
+```
+
+The initial box test took 3.16 s inside the test call. The five-task repeat passed
+in 17.02 s (3.05/2.70/3.28/2.36/2.51 s per test in task order). Each CPU policy
+had a 255-input actor, one eight-unit hidden layer and seven outputs. It loaded
+through the production evaluator and used FP64 impedance control at 20 Hz.
+The test checked forced categories, saved qpos and knob start angles, and identical
+CLab layouts across 1×/2× runs with different batch widths. Across 10 bank and
+four protocol episodes per task (70 total), the reports contained zero successes,
+physical stops and nonfinite outcomes. The test shortened the horizons to one and
+two policy steps. These counts exercise routing, resets and aggregation. The
+existing compound-stop regression separately exercises nonzero cause accounting.
