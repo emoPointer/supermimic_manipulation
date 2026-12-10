@@ -353,3 +353,17 @@ not assumed. Same comparison metrics as E1.
 `clab eval policy --task T --checkpoint ... --bank held_out.pt`: complete episodes per reset category with the
 deterministic actor, native success. Category 0 additionally with CLab's protocol seeds (episode i uses layout seed
 10,000,000 + i, 100 episodes, horizon 1x and 2x) so numbers line up with CLab's sim-domain `eval100`.
+
+To evaluate all saved checkpoints in a run, use the held-out bank and start one
+evaluator process per checkpoint. The default is 256 episodes per category and
+100 CLab seeds at each horizon. Rerun the same command to pick up new checkpoints.
+
+```bash
+uv run python tests/eval_report.py eval-run --task box_in_bin --run-dir runs/e1b
+uv run python tests/eval_report.py compare E1-A=runs/e1a E1-B=runs/e1b --out-dir runs/e1
+```
+
+The first command writes per-checkpoint JSON and `summary.md` under the run's
+`eval/` directory. The second writes `comparison.md` and `curves.png` for the
+supplied runs, including runs still training. Scalars use the latest sample at or
+before each checkpoint. Native evaluation rates appear at their measured checkpoint.

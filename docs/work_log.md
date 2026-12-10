@@ -2153,3 +2153,27 @@ four protocol episodes per task (70 total), the reports contained zero successes
 physical stops and nonfinite outcomes. The test shortened the horizons to one and
 two policy steps. These counts exercise routing, resets and aggregation. The
 existing compound-stop regression separately exercises nonzero cause accounting.
+
+### Checkpoint runner and E1/E2 comparison
+
+`tests/eval_report.py eval-run` evaluates checkpoints in numeric iteration order.
+Each child writes to a temporary directory. A successful child exit publishes
+the JSON and updates the Markdown table. A retry reuses completed reports,
+including reports whose source checkpoint has since been pruned.
+`compare` reads scalar events, exact-checkpoint evaluation results and optional
+completion records. It reports category mean and episode-pooled rates, native
+stop causes, both CLab horizons, and all E1/E2 training metrics. Its six-panel
+Agg plot includes the measurements available for each run.
+
+`CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 uv run pytest -q tests/test_eval_report.py`
+passed both focused tests. The resume test interrupted a child during a JSON
+write. The comparison test used real SummaryWriter events and an in-progress
+run. At checkpoint 1,000 the report selected the scalar from iteration 999
+(1.25), then selected the later scalar (8.5 at 1,001) for checkpoint 1,500.
+It distinguished category-mean success (0.375) from pooled success (0.5) for
+unequal sample sizes. The PNG decoded successfully.
+
+`CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 uv run ruff check src tests`
+passed. `CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 uv run pytest -q -m "not gpu"`
+passed 150 tests in 26.67 s with 19 GPU tests deselected. The 12 warnings comprised
+11 MuJoCo attachment warnings and one Torch probe of the CUDA driver stub.
