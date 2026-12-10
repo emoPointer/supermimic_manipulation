@@ -1,4 +1,4 @@
-"""Run KUKA experts, collect reset banks, train SuperMimic and evaluate saved actors.
+"""Run KUKA experts, collect reset banks, train SuperMimic, evaluate and export actors.
 
     clab tasks
     clab expert box_in_bin --seeds 0 63 --num-envs 16
@@ -13,6 +13,18 @@ import argparse
 from itertools import batched
 
 from clab.tasks import TASKS, TIERS, load_task
+
+
+def add_control_latency(parser, *, default):
+    """Register per-episode choices in units of one 50 ms policy step."""
+    def parse(value):
+        choices = [part.strip() for part in value.split(",")]
+        if any(part not in ("0", "1") for part in choices):
+            raise argparse.ArgumentTypeError("expected comma-separated steps drawn from 0 and 1")
+        return tuple(map(int, choices))
+
+    parser.add_argument("--control-latency", type=parse, default=default, metavar="STEPS",
+                        help="latency choices per episode in 50 ms steps, e.g. 0,1 (default: off for new runs)")
 
 
 def _report_batch(task, env, clearance, seeds):
@@ -64,11 +76,12 @@ def main(argv: list[str] | None = None) -> None:
                      help="inclusive episode-seed interval (default: seed 0)")
     run.add_argument("--num-envs", type=int, default=16, help="maximum parallel worlds")
     run.add_argument("--device", default="cuda:0")
-    from clab.cli import evaluate, resets, train
+    from clab.cli import evaluate, export, resets, train
 
     for group, command, module in (
         ("train", "supermimic", train),
         ("eval", "policy", evaluate),
+        ("export", "policy", export),
         ("resets", "collect", resets),
     ):
         sub = commands.add_parser(group).add_subparsers(required=True)

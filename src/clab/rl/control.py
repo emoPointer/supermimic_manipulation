@@ -2,8 +2,9 @@
 
 `make_train_env_cfg("box_in_bin").actions["arm"]` builds this action. TCP deltas
 use iiwa_link_0 axes (metres and radians after scaling). CLab owns the IK, guard,
-spring and gripper dynamics. This term owns per-world episode stops and the
-home null-space posture. Reset events restore the gripper from saved states.
+spring and gripper dynamics. This term owns per-world episode stops, optional
+one-step command latency and the home null-space posture. Reset events restore
+the gripper from saved states.
 """
 
 from dataclasses import dataclass
@@ -17,7 +18,9 @@ from clab.cell.names import HOME_POSE_DEG
 from clab.control.actions import ImpCartesianAction, ImpCartesianActionCfg
 from clab.control.arm import rotation_from_vector
 from clab.control.impedance import Arm64, ImpedanceController
+from clab.env.make import EPISODE_SEEDS
 from clab.rl.kinematics import IiwaKinematics
+from clab.rl.latency import applied_action, sample_latency, seeded_latency
 
 
 def _packet_frames(arm, q):
@@ -110,12 +113,15 @@ class TrainImpActionCfg(ImpCartesianActionCfg):
 
     stop_mode: str = "log"
     dtype: torch.dtype = torch.float32
+    latency_steps: tuple[int, ...] = (0,)
 
     def __post_init__(self):
         if self.stop_mode not in ("log", "terminate"):
             raise ValueError("Training stop_mode must be log or terminate")
         if self.dtype not in (torch.float32, torch.float64):
             raise ValueError("Training impedance dtype must be torch.float32 or torch.float64")
+        if not self.latency_steps or any(step not in (0, 1) for step in self.latency_steps):
+            raise ValueError("Control latency choices must be 0 or 1 policy step")
         super().__post_init__()
         if self.input_mode != "relative":
             raise ValueError("Training impedance actions require input_mode='relative'")
@@ -129,6 +135,11 @@ class TrainImpAction(ImpCartesianAction):
 
     def __init__(self, cfg, env):
         self.stopped = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self.latency = None
+        if 1 in cfg.latency_steps:
+            self.latency = torch.zeros_like(self.stopped)
+            self._latency_choices = self.latency.new_tensor(cfg.latency_steps)
+            self._latency_seeds = None
         self.would_stop = torch.zeros_like(self.stopped)
         self._flags = self.stopped.new_zeros((4, env.num_envs))
         (
@@ -224,8 +235,16 @@ class TrainImpAction(ImpCartesianAction):
         """Last raw policy command, including the gripper command at reset."""
         return self._raw_actions
 
+    @property
+    def pending_action(self):
+        """The previous issued action also holds the bank-restored first-step gripper command."""
+        return self._raw_actions
+
     def process_actions(self, actions):
-        self._raw_actions.copy_(actions)
+        issued = actions
+        if self.latency is not None:
+            actions = applied_action(issued, self.pending_action, self.latency)
+        self._raw_actions.copy_(issued)
         actions = actions.to(self.controller.dtype)
         delta = actions[:, :6].clamp(-1, 1)
         # The cabinet's relative command uses its own measured TCP geometry.
@@ -364,6 +383,18 @@ class TrainImpAction(ImpCartesianAction):
         self._flags[:, rows] = False
         self.stopped[rows] = False
         self.would_stop[rows] = False
+        if self.latency is not None:
+            seeds = self._env.extras.get(EPISODE_SEEDS)
+            if seeds is None or len(self._latency_choices) == 1:
+                count = len(range(self.num_envs)[rows]) if isinstance(rows, slice) else len(rows)
+                self.latency[rows] = sample_latency(self._latency_choices, count)
+            else:
+                # reset_episodes replaces this tensor on explicit reset. Autoresets
+                # index cached device flags for the same seeds without a host read.
+                if seeds is not self._latency_seeds:
+                    self._seeded_latency = seeded_latency(self.cfg.latency_steps, seeds)
+                    self._latency_seeds = seeds
+                self.latency[rows] = self._seeded_latency[rows]
 
     def reset_masked(self, mask, goal, target, category, source_row):
         """Reset selected rows without compacting indices or copying the reset mask to the host."""
@@ -381,6 +412,8 @@ class TrainImpAction(ImpCartesianAction):
         self._flags.masked_fill_(mask[None], False)
         write(self.stopped, False)
         write(self.would_stop, False)
+        if self.latency is not None:
+            write(self.latency, sample_latency(self._latency_choices, self.num_envs))
         write(self._gripper_goal, goal)
         write(self._gripper_target, target)
         self._entity.set_tendon_len_target(self._gripper_target, tendon_ids=self.tendon_ids)

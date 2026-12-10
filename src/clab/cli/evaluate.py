@@ -14,8 +14,11 @@ import json
 from itertools import batched
 from pathlib import Path
 
+from clab.cli import add_control_latency
+
 
 def add_arguments(parser):
+    add_control_latency(parser, default=(0,))
     parser.add_argument("--task", required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--bank", type=Path, required=True)
@@ -95,12 +98,14 @@ def run(args):
             for i in range(args.episodes_per_category) for category in range(len(names))]
     protocol = [(0, 10_000_000 + i) for i in range(args.clab_seeds)]
     report = {"task": args.task, "checkpoint": str(args.checkpoint), "bank": str(args.bank)}
+    if args.control_latency != (0,):
+        report["latency_steps"] = list(args.control_latency)
     for multiplier in ((1, 2) if protocol else (1,)):
         worlds = min(args.num_envs, max(len(held) if multiplier == 1 else 0, len(protocol)))
         initial = (held if multiplier == 1 else protocol)[:worlds]
         categories, seeds = zip(*initial, strict=True)
         cfg = make_train_env_cfg(
-            args.task, worlds, args.bank, play=True,
+            args.task, worlds, args.bank, play=True, latency_steps=args.control_latency,
             forced_category=categories + categories[-1:] * (worlds - len(initial)), episode_seeds=seeds,
         )
         cfg.episode_length_s *= multiplier

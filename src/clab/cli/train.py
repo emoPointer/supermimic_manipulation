@@ -17,8 +17,11 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+from clab.cli import add_control_latency
+
 
 def add_arguments(parser):
+    add_control_latency(parser, default=None)
     parser.add_argument("--task", help="training task (defaults to the saved task on resume)")
     parser.add_argument("--reset-bank", type=Path, help="training bank (defaults to the saved bank on resume)")
     parser.add_argument("--output", type=Path)
@@ -57,6 +60,7 @@ def run(args):
     task = args.task
     seed = args.seed
     bank = args.reset_bank
+    latency_steps = args.control_latency
     if args.resume:
         import torch
 
@@ -70,6 +74,8 @@ def run(args):
             seed = saved.get("seed")
         if bank is None and saved.get("reset_bank") is not None:
             bank = Path(saved["reset_bank"])
+        if latency_steps is None:
+            latency_steps = tuple(saved.get("mdp_contract", {}).get("latency_steps", (0,)))
         replay_worlds = saved.get("num_envs", worlds)
         del saved
     else:
@@ -109,6 +115,7 @@ def run(args):
         run=replace(run_cfg, **overrides),
         num_envs=worlds,
         seed=0 if seed is None else seed,
+        latency_steps=latency_steps or (0,),
         device=args.device,
         resume=args.resume,
         cuda_graph_mode=args.cuda_graph_mode,
