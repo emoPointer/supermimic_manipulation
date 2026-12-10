@@ -1,0 +1,576 @@
+"""Exercise Drawer rollout geometry, physical milestones and policy inputs on CPU.
+
+Run with CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 and
+`uv run pytest -q tests/test_drawer_rl.py`. Positions and slide travel use metres
+in iiwa_link_0, rotations use radians, and a tick is 50 ms.
+"""
+
+import pytest
+import torch
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.utils.lab_api.math import matrix_from_quat
+
+from clab.cell import names
+from clab.cell.control import imp_action_cfg
+from clab.cell.robot import robot_spec
+from clab.env.make import reset_episodes
+from clab.expert import top_down
+from clab.rl.kinematics import GripperKinematics, IiwaKinematics
+from clab.rl.kuka_mdp import Fields, matrix_to_six
+from clab.rl.tasks.drawer import geometry
+from clab.rl.tasks.drawer.mdp import DrawerMDP, advance_process
+from clab.tasks import load_task
+from clab.tasks.drawer import task as native
+
+
+@pytest.fixture(scope="module")
+def mdp():
+    return DrawerMDP(
+        GripperKinematics(robot_spec(actuation="torque").compile(), prefix=""),
+        Fields((("fixture_position", 3), ("fixture_rotation", 6))),
+        action_cfg=imp_action_cfg(input_mode="relative", dtype=torch.float32),
+    )
+
+
+@pytest.fixture
+def drawer_cfg(monkeypatch):
+    from clab.rl import env_cfg
+    from clab.rl.tasks import TASK_BINDINGS
+    from clab.rl.tasks.drawer.binding import CONTACT_CAPACITY, TASK_BINDING, configure_drawer
+
+    monkeypatch.setitem(TASK_BINDINGS, "drawer", TASK_BINDING)
+    monkeypatch.setitem(env_cfg._CONTACT_CAPACITY, "drawer", CONTACT_CAPACITY)
+
+    def build(n, *, play=True, **kwargs):
+        cfg = env_cfg.make_train_env_cfg("drawer", n, play=play, **kwargs)
+        configure_drawer(cfg)
+        return cfg
+
+    return build
+
+
+def _states(mdp, n):
+    state = torch.zeros(n, mdp.state_dim)
+    context = torch.zeros(n, mdp.context_dim)
+    g, h = mdp.state.get, mdp.context.get
+    q = torch.tensor(names.HOME_POSE_DEG).deg2rad().expand(n, -1)
+    p, rot = IiwaKinematics.tcp_pose(q)
+    g(state, "arm_q").copy_(q)
+    g(state, "q_des").copy_(q)
+    g(state, "setpoint_position").copy_(p)
+    g(state, "setpoint_rotation").copy_(matrix_to_six(rot))
+    g(state, "object_rotation").copy_(matrix_to_six(torch.eye(3)))
+    g(state, "slide_q").fill_(native.INITIAL_SLIDE)
+    h(context, "fixture_rotation").copy_(matrix_to_six(torch.eye(3)))
+    h(context, "fixture_position").copy_(p + p.new_tensor((0.4, 0.0, -0.04)))
+    return state, context
+
+
+def test_process_matches_every_native_milestone_and_failure():
+    from clab.rl.tasks.drawer.binding import _FixedProcess
+
+    # First lane succeeds. Three lanes lose the pod at different stages. Another
+    # closes without contacting the panel, and the last starts the release streak twice.
+    n = 6
+    reference = native.Process(n, "cpu")
+    fixed = _FixedProcess(n, "cpu")
+    reference.reset(torch.arange(n), torch.full((n,), 0.023))
+    fixed.reset(torch.arange(n), torch.full((n,), 0.023))
+    data_ptrs = {key: column.data_ptr() for key, column in vars(fixed).items()}
+    analytic = {name: value.float().clone() for name, value in vars(reference).items()}
+    ticks = 0
+
+    def advance(*, height=0.023, grasp=True, inside=False, contact=False, slide=0.13):
+        nonlocal analytic, ticks
+        args = dict(
+            slide=torch.as_tensor(slide).expand(n),
+            pod_z=torch.as_tensor(height).expand(n),
+            grasped=torch.as_tensor(grasp).expand(n),
+            inside=torch.as_tensor(inside).expand(n),
+            contact=torch.as_tensor(contact).expand(n),
+        )
+        ordered = reference.update(**args)
+        assert torch.equal(fixed.update(**args), ordered)
+        analytic = advance_process(analytic, **{key: value.float() for key, value in args.items()})
+        ticks += 1
+        for name, actual in analytic.items():
+            torch.testing.assert_close(
+                actual.float(), getattr(reference, name).float(), atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                getattr(fixed, name), getattr(reference, name), atol=0, rtol=0
+            )
+            assert getattr(fixed, name).data_ptr() == data_ptrs[name]
+
+    for _ in range(native.GRASP_STEPS):
+        advance()
+    advance(height=0.075, grasp=[True, False, True, True, True, True])
+    assert reference.stage.tolist() == [1, 0, 1, 1, 1, 1]
+    for _ in range(native.RELEASE_STEPS - 1):
+        advance(grasp=False, inside=[True, True, False, True, True, True])
+    advance(grasp=[False, False, False, False, False, True], inside=True)
+    assert reference.stage.tolist() == [2, 0, 1, 2, 2, 1]
+    for _ in range(native.RELEASE_STEPS):
+        advance(grasp=False, inside=[True, True, True, False, True, True])
+    advance(grasp=False, inside=True, contact=[True, True, True, True, False, True], slide=0.125)
+    advance(grasp=False, inside=True, slide=0.025)
+    assert reference.stage.tolist() == [3, 0, 1, 2, 2, 3]
+    assert reference.failed.tolist() == [False, True, True, True, False, False]
+    assert ticks == native.GRASP_STEPS + 2 * native.RELEASE_STEPS + 3
+
+
+def test_pod_opening_boundaries_and_grasp_gradient():
+    local = torch.tensor(
+        [
+            (0.0, 0.0, 0.059),
+            (0.08, 0, 0),
+            (0, -0.08, 0),
+            (0.0, 0.0, 0.06),
+            (0.0, 0.0, 0.15),
+        ]
+    )
+    over, inside = geometry.pod_regions(local, torch.zeros(len(local)))
+    assert over.tolist() == [1, 0, 0, 1, 1]
+    assert inside.tolist() == [1, 0, 0, 0, 0]
+
+    # Four pad centres as two opposed jaws, 2 mm tall either side of their midplane.
+    pads = torch.tensor(
+        [(0, -0.025, 0.002), (0, -0.025, -0.002), (0, 0.025, 0.002), (0, 0.025, -0.002)]
+    ).expand(4, -1, -1)
+    low, high = geometry.HELD_BAND
+    opening = torch.tensor(
+        [high - 0.0001, high + 0.004, low - 0.004, (low + high) / 2], requires_grad=True
+    )
+    pod = torch.zeros(4, 3)
+    # Still between the jaws and within grasp_radius, but only one jaw reaches the pod.
+    pod[-1, 1] = 0.012
+    grasp = geometry.pod_grasp(pod, pads, opening)
+    assert grasp.tolist() == [1, 0, 0, 0]
+    (grad,) = torch.autograd.grad(grasp.sum(), opening)
+    assert torch.isfinite(grad).all()
+    assert grad[0] < 0 and grad[1] < 0 and grad[2] > 0
+
+
+def test_native_final_candidate_and_consecutive_hold(mdp):
+    s, c = _states(mdp, 8)
+    g = mdp.state.get
+    slide = g(s, "slide_q")
+    slide.fill_(0.02)
+    slide[1] = native.CLOSED  # Native final comparison is strict.
+    g(s, "slide_dq")[2] = 0.0101
+    g(s, "slide_dq")[7] = 0.01  # Native stillness comparisons are inclusive.
+    g(s, "object_velocity")[3, 0] = 0.011
+    g(s, "object_velocity")[4, 3] = 0.101
+    g(s, "object_velocity")[7, 0] = 0.01
+    g(s, "object_velocity")[7, 3] = 0.1
+    g(s, "object_position").copy_(mdp.context.get(c, "fixture_position"))
+    g(s, "object_position")[:, 0] += slide[:, 0]
+    g(s, "object_position")[:, 2] += 0.029
+    g(s, "stage").fill_(3)
+    g(s, "failed")[5] = 1
+    g(s, "stage")[6] = 2
+    assert mdp._candidate(s, c).tolist() == [1, 0, 0, 0, 0, 0, 0, 1]
+
+    s, c = s[:1].clone(), c[:1]
+    a = torch.zeros(1, 7)
+    delta = torch.zeros(1, mdp.delta_dim)
+    for expected in (1, 2, 0, *range(1, 11)):
+        g(s, "slide_dq").fill_(0.02 if expected == 0 else 0.0)
+        post = mdp.integrate(s, delta, a, c)
+        reward, terminal = mdp.reward(s, a, post, c)
+        assert g(post, "success_count").item() == expected
+        assert terminal.item() == (expected == 10)
+        if expected == 9:
+            reward_nine = reward.item()
+        if expected == 10:
+            assert reward.item() - reward_nine == pytest.approx(10.0)
+        s = post
+
+
+def test_pod_and_slide_deltas_are_learned_but_process_is_analytic(mdp):
+    s, c = _states(mdp, 2)
+    a = torch.zeros(2, 7)
+    g, d = mdp.state.get, mdp.delta.get
+    for field, width in (
+        ("object_position", 3),
+        ("object_rotation", 3),
+        ("object_velocity", 6),
+        ("slide_q", 1),
+        ("slide_dq", 1),
+    ):
+        assert mdp.delta.widths[field] == width
+    process_fields = vars(native.Process(1, "cpu")).keys()
+    assert set(process_fields).isdisjoint(mdp.delta.widths)
+    assert set(process_fields).isdisjoint(mdp.input.widths)
+    delta = torch.zeros(2, mdp.delta_dim)
+    d(delta, "object_rotation")[:, 0] = 0.3
+    d(delta, "object_position").fill_(0.01)
+    d(delta, "object_velocity").fill_(0.02)
+    d(delta, "slide_q").fill_(-0.015)
+    d(delta, "slide_dq").fill_(-0.1)
+    features, cmd, tendon = mdp.command_inputs(s, a, c)
+    assert features.shape == (2, mdp.input_dim)
+    post = mdp.integrate_command(s, delta, a, cmd, tendon)
+    torch.testing.assert_close(mdp.targets(s, post), delta, atol=1e-6, rtol=0)
+    for field in process_fields:
+        torch.testing.assert_close(g(s, field), g(post, field), rtol=0, atol=0)
+
+
+def test_stage_reward_gradient_signs(mdp, record_property):
+    # Rows are open-hand approach, held lift, held carry outside/opening, and contact push.
+    s, c = _states(mdp, 5)
+    g, h = mdp.state.get, mdp.context.get
+    q = g(s, "arm_q")
+    tcp, _ = IiwaKinematics.tcp_pose(q)
+    hinges = g(s, "gripper_q")
+    hinges[1:4] = s.new_tensor((0.37, 0.0, 0.37, -0.37) * 2)
+    hand = mdp.gripper(q, hinges)
+    jaw_midpoint = hand.geom_position[:, list(mdp.gripper.pad_box_indices)].mean(1)
+    g(s, "object_position").copy_(jaw_midpoint)
+    g(s, "object_position")[0] = tcp[0] + s.new_tensor((0.3, 0.0, 0.0))
+    g(s, "pod_z0").copy_(g(s, "object_position")[:, 2:3] - 0.02)
+    g(s, "confirmed")[1] = 1
+    g(s, "stage")[:, 0] = s.new_tensor([0, 0, 1, 1, 2])
+    # The held pod is in the drawer for row 3, and its centre is under the opening.
+    h(c, "fixture_position")[3] = jaw_midpoint[3] - s.new_tensor((native.INITIAL_SLIDE, 0, 0.035))
+    # Target just beyond the hand in +x: reducing the slide improves both
+    # the panel reach and closed-slide progress.
+    h(c, "fixture_position")[4] = tcp[4] - s.new_tensor(
+        (native.INITIAL_SLIDE + native.PARTS["drawer"]["front_x"] + 0.02 - 0.04, 0, native.PUSH_Z)
+    )
+    g(s, "object_position")[4] = h(c, "fixture_position")[4] + s.new_tensor(
+        (native.INITIAL_SLIDE, 0, 0.03)
+    )
+    a = torch.zeros(5, 7, requires_grad=True)
+    delta = torch.zeros(5, mdp.delta_dim, requires_grad=True)
+    _, command, tendon = mdp.command_inputs(s, a, c)
+    obs = torch.zeros(5, mdp.obs_dim)
+    post, reward, _, history = mdp.imagine_endpoint(s, a, c, obs, delta, command, tendon)
+    assert torch.isfinite(post).all() and torch.isfinite(history).all()
+    ddelta, draw = torch.autograd.grad(reward.sum(), (delta, a))
+    assert torch.isfinite(ddelta).all() and torch.isfinite(draw).all()
+    # Moving the distant pod nearer improves the reach; continuing to lift
+    # a held pod improves lift progress; closing the slide improves push progress.
+    dpos = mdp.delta.get(ddelta, "object_position")
+    dslide = mdp.delta.get(ddelta, "slide_q")[4, 0]
+    assert dpos[0, 0] < 0 and dpos[1, 2] > 0 and dslide < 0
+    assert draw[1, 6] < 0 and draw[2, 6] < 0 and draw[3, 6] > 0
+    record_property(
+        "reach_lift_push_gradients",
+        [dpos[0, 0].item(), dpos[1, 2].item(), dslide.item()],
+    )
+    record_property("lift_carry_release_action_gradients", draw[1:4, 6].tolist())
+
+
+def test_native_frame_and_exactly_one_predicate_call(drawer_cfg, record_property):
+    from clab.rl.tasks.drawer.binding import RESET_CATEGORIES, DrawerAdapter
+
+    cfg = drawer_cfg(2, episode_seeds=[17, 53])
+    real = cfg.terminations["success"].params["predicate"]
+    calls = []
+
+    def counted(env):
+        calls.append(env.common_step_counter)
+        return real(env)
+
+    cfg.terminations["success"].params["predicate"] = counted
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        reset_episodes(env, [17, 53])
+        adapter = DrawerAdapter(env)
+        expert = load_task("drawer").expert(env)
+        phases = [p.name for p in expert.phases]
+        assert all(spec.phase in phases for spec in RESET_CATEGORIES.values())
+
+        pod, fixture = env.scene["pod"].data, env.scene["drawer"].data
+        fixture_r = matrix_from_quat(fixture.root_link_quat_w)
+        grasp, grasp_r = geometry.drawer_grasp_pose(pod.root_link_pos_w, fixture_r)
+        native_grasp, native_yaw = native.grasp(expert.ctx)
+        torch.testing.assert_close(grasp, native_grasp, atol=1e-6, rtol=0)
+        torch.testing.assert_close(grasp_r, top_down(native_yaw), atol=1e-6, rtol=0)
+        local, slide = native._pod_in_housing(env)
+        torch.testing.assert_close(
+            geometry.housing_local(pod.root_link_pos_w, fixture.root_link_pos_w, fixture_r),
+            local,
+            atol=1e-6,
+            rtol=0,
+        )
+        torch.testing.assert_close(
+            geometry.drawer_goal(fixture.root_link_pos_w, fixture_r, slide),
+            native.goal(expert.ctx),
+            atol=1e-6,
+            rtol=0,
+        )
+
+        assert calls == []
+        maximum = 0.0
+        action = torch.zeros(2, 7)
+        action[0, 0] = 0.5
+        action[1, 4] = -0.3
+        action[1, 6] = -1
+        for _ in range(3):
+            obs, *_ = env.step(action)
+            state, context = adapter.read(obs)
+            frame = adapter.mdp.observe(state, context)
+            maximum = max(maximum, (frame - obs["actor"][:, -frame.shape[-1] :]).abs().max().item())
+            assert obs["critic"].shape[-1] == adapter.mdp.critic_dim
+            torch.testing.assert_close(
+                adapter.mdp.critic_features(state, context, obs["actor"]),
+                obs["critic"],
+                atol=0,
+                rtol=0,
+            )
+            adapter.candidate_comparison(adapter.post_step(), context)
+            env.reward_manager.compute(env.step_dt)
+            env.observation_manager.compute(update_history=False)
+        assert len(calls) == len(set(calls)) == 3
+        assert maximum <= 1e-5
+        record_property("max_actor_error", maximum)
+    finally:
+        env.close()
+
+
+def test_post_release_reset_has_identical_actor_and_critic_inputs(drawer_cfg):
+    from clab.env.task import write_state
+    from clab.rl.tasks.drawer.binding import DrawerAdapter, capture_process, restore_process
+
+    cfg = drawer_cfg(2, episode_seeds=[53, 53])
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        ids = torch.arange(2)
+        reset_episodes(env, [53, 53])
+        fixture = env.scene["drawer"].data
+        slide = fixture.joint_pos[:, 0]
+        local = torch.stack((slide, torch.zeros_like(slide), torch.full_like(slide, 0.035)), -1)
+        pos = fixture.root_link_pos_w + (
+            matrix_from_quat(fixture.root_link_quat_w) @ local.unsqueeze(-1)
+        ).squeeze(-1)
+        write_state(env, "pod", ids, pos, env.scene["pod"].data.root_link_quat_w)
+        env.sim.forward()
+        env.sim.sense()
+        # Same physical state. World zero earns release from grasp and lift;
+        # world one starts at the released bank category's process boundary.
+        process = native.process(env)
+        z0 = process.pod_z0.clone()
+        # A banked episode can have a different pick-up height and grasp duration.
+        process.stage[1] = 2
+        process.close_q[1] = slide[1]
+        process.grasp_count[1] = 25
+        process.pod_z0[1] -= 0.013
+        packed = capture_process(env, ids[1:])
+        process.reset(ids[1:], z0[1:])
+        restore_process(env, ids[1:], packed)
+        adapter = DrawerAdapter(env)
+        obs = env.observation_manager.compute(update_history=True)
+        history = obs["actor"]
+        yes = torch.ones(2, dtype=torch.bool)
+        for tick in range(native.GRASP_STEPS + native.RELEASE_STEPS):
+            lift = tick < native.GRASP_STEPS
+            grasped = torch.tensor([lift, False])
+            env.episode_length_buf[0] += 1
+            process.update(
+                slide=slide,
+                pod_z=z0 + 0.05 if lift else pos[:, 2],
+                inside=~grasped,
+                grasped=grasped,
+                contact=~yes,
+            )
+            obs = env.observation_manager.compute(update_history=True)
+            s, c = adapter.read(obs)
+            history = adapter.mdp.advance_obs(history, s, env.action_manager.action, c)
+            torch.testing.assert_close(history, obs["actor"], atol=1e-5, rtol=0)
+            if tick == native.GRASP_STEPS:
+                assert not torch.equal(history[0], history[1])
+        assert process.stage.tolist() == [2, 2]
+        assert process.grasp_count[0] != process.grasp_count[1]
+        for features in (
+            obs["actor"],
+            obs["critic"],
+            history,
+            adapter.mdp.observe(s, c),
+            adapter.mdp.critic_features(s, c, obs["actor"]),
+        ):
+            torch.testing.assert_close(features[0], features[1], atol=0, rtol=0)
+        # Still-active push history must survive the mask.
+        process.pushed[0] = True
+        obs = env.observation_manager.compute(update_history=True)
+        assert not torch.equal(obs["actor"][0], obs["actor"][1])
+        assert not torch.equal(obs["critic"][0], obs["critic"][1])
+    finally:
+        env.close()
+
+
+def test_completed_stage_credit_and_panel_location(mdp):
+    s, c = _states(mdp, 4)
+    stage = mdp.state.get(s, "stage")
+    stage[:, 0] = torch.arange(4)
+    g, h = mdp.state.get, mdp.context.get
+    tcp, _ = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    g(s, "pod_z0").fill_(0)
+    g(s, "object_position").copy_(tcp)
+    g(s, "confirmed").fill_(1)
+    g(s, "slide_q").fill_(0.13)
+    a = torch.zeros(4, 7)
+    a[:, 6] = -1
+    reward = mdp._task_reward(s, a, s, c)
+    assert torch.all(reward[1:] >= reward[:-1])
+    fixture = h(c, "fixture_position")
+    slide = g(s, "slide_q")[:, 0]
+    rot = torch.eye(3).expand(4, -1, -1)
+    panel = geometry.panel_target(fixture, rot, slide, offset=0.02)
+    assert torch.allclose(
+        panel[:, 0] - fixture[:, 0] - slide,
+        torch.full_like(slide, native.PARTS["drawer"]["front_x"] + 0.02),
+    )
+    point = panel.clone()
+    point[1, 1] += 0.15
+    point[2, 2] += 0.13
+    # Rows zero and three share the same reachable TCP. Only the former
+    # puts hand material on the protruding knob and is allowed to earn a push.
+    hand_centres = point[:, None].clone()
+    hand_centres[3, 0, 0] += 0.02
+    boxes = hand_centres, rot[:, None], torch.full((1, 3), 0.01)
+    assert geometry.push_contact(point, fixture, rot, slide, boxes).tolist() == [1, 0, 0, 0]
+
+
+def test_success_gradient_and_action_bounds(mdp):
+    s, _ = _states(mdp, 1)
+    mdp.state.get(s, "success_count").fill_(9)
+    a = torch.zeros(1, 7)
+    count = torch.tensor([10.0], requires_grad=True)
+    reward, _ = mdp._reward_from_count(s, a, s, torch.zeros(1), count)
+    (grad,) = torch.autograd.grad(reward.sum(), count)
+    # Sigmoid slope at its midpoint is 1/(4*0.5), scaled only for the actor.
+    torch.testing.assert_close(grad, torch.tensor([10 * 0.02 / (4 * 0.5)]))
+    a[0, 1] = -1.5
+    a[0, 6] = 4.0
+    a.requires_grad_()
+    cost = mdp.action_bound_cost(a)
+    (grad,) = torch.autograd.grad(cost.sum(), a)
+    torch.testing.assert_close(cost, torch.tensor([0.05 * 0.05 * (0.5**2 + 1.0)]))
+    assert grad[0, 1] < 0 and grad[0, 6] > 0 and grad[0, 0] == 0
+
+
+def test_bank_restores_recorded_process_by_row_and_live_pose(drawer_cfg, tmp_path):
+    from clab.rl.resets import snapshot
+    from clab.rl.tasks.drawer.binding import capture_process
+
+    ids = torch.arange(2)
+    # The native sampler must also initialize the real Process when it uses
+    # the unseeded layout pool, since it randomizes a separate scratch scene.
+    source = ManagerBasedRlEnv(drawer_cfg(2), device="cpu")
+    try:
+        source.reset()
+        proc = native.process(source)
+        torch.testing.assert_close(proc.pod_z0, source.scene["pod"].data.root_link_pos_w[:, 2])
+        proc.stage.fill_(2)
+        proc.grasp_count[:] = torch.tensor([13, 19])
+        proc.release_count.fill_(native.RELEASE_STEPS)
+        proc.confirmed.fill_(True)
+        proc.close_q[:] = torch.tensor([0.127, 0.124])
+        rows = snapshot(source, ids)
+        rows["drawer_process"] = capture_process(source, ids)
+        category = "released_in_open_drawer"
+        path = tmp_path / "bank.pt"
+        torch.save(
+            dict(
+                task="drawer",
+                categories=[category],
+                states={category: rows},
+                meta=dict(controller="imp", physics_dt=source.physics_dt, policy_dt=source.step_dt),
+            ),
+            path,
+        )
+    finally:
+        source.close()
+
+    cfg = drawer_cfg(2, bank=path, forced_category=[0, 1], episode_seeds=[14, 15])
+    restored = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        restored.reset()
+        proc = native.process(restored)
+        assert proc.stage.tolist() == [0, 2]
+        actual = capture_process(restored, ids)
+        torch.testing.assert_close(actual[1], rows["drawer_process"][1], atol=0, rtol=0)
+        assert proc.pod_z0[0] == restored.scene["pod"].data.root_link_pos_w[0, 2]
+        cfg = restored.event_manager.get_term_cfg("reset_from_bank")
+        cfg.params["category"] = [1, 0]
+        restored.reset(env_ids=ids.flip(0))
+        assert proc.stage.tolist() == [2, 0]
+        actual = capture_process(restored, ids)
+        torch.testing.assert_close(actual[0], rows["drawer_process"][0], atol=0, rtol=0)
+        assert proc.pod_z0[1] == restored.scene["pod"].data.root_link_pos_w[1, 2]
+    finally:
+        restored.close()
+
+
+def test_training_noise_and_critic_rebuild(drawer_cfg, record_property):
+    from clab.rl.tasks.drawer.binding import DrawerAdapter
+
+    cfg = drawer_cfg(3, play=False, seed=31, episode_seeds=[17, 31, 53])
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        env.reset()
+        adapter = DrawerAdapter(env)
+        obs, *_ = env.step(torch.zeros(3, 7))
+        s, c = adapter.read(obs)
+        actor = obs["actor"]
+        frame_error, excess_noise = adapter.observation_errors(s, c, actor)
+        frame = adapter.mdp.observe(s, c)
+        observed_error = (actor[:, -adapter.mdp.frame_dim :] - frame).abs()
+        assert frame_error <= 1e-5 and excess_noise <= 1e-7
+        assert observed_error.max() > 1e-5
+        assert observed_error[:, -geometry.PROCESS_OBS_DIM :].amax() == 0.0
+        torch.testing.assert_close(
+            adapter.mdp.critic_features(s, c, actor), obs["critic"], rtol=0, atol=0
+        )
+        record_property("training_clean_error", frame_error.item())
+        record_property("training_noise_excess", excess_noise.item())
+    finally:
+        env.close()
+
+
+def test_push_contact_matches_native_mujoco_at_four_standoffs():
+    """The opened jaws can straddle the knob at a TCP where the closed hand touches it."""
+    import mujoco
+    import numpy as np
+
+    spec = robot_spec(actuation="torque")
+    spec.attach(native.fixture_cfg().spec_fn(), prefix="fixture/", frame=spec.worldbody.add_frame())
+    spec.option.gravity = (0, 0, 0)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    kinematics = GripperKinematics(model, prefix="")
+    arm = np.deg2rad(names.HOME_POSE_DEG)
+    ids = [model.joint(name).id for name in names.ARM_JOINTS]
+    finger_q = model.jnt_qposadr[list(kinematics.joint_ids)]
+    tray = model.body("fixture/drawer").id
+    tray_geoms = set(np.flatnonzero(model.geom_bodyid == tray))
+    hand_geoms = set(kinematics.geom_ids)
+    for driver, expected in ((0.0, [1, 0, 0, 0]), (0.8, [1, 1, 0, 0])):
+        # Close in free space first so each probe has the settled four-bar linkage.
+        data.mocap_pos[0] = (2, 2, 0)
+        data.ctrl[model.actuator(names.GRIPPER_ACTUATOR).id] = driver
+        for _ in range(1100):
+            data.qpos[model.jnt_qposadr[ids]] = arm
+            data.qvel[model.jnt_dofadr[ids]] = 0
+            mujoco.mj_step(model, data)
+        data.qpos[model.jnt_qposadr[ids]] = arm
+        data.qpos[model.joint("fixture/slide").qposadr] = 0.02
+        mujoco.mj_forward(model, data)
+        tcp = torch.tensor(data.site(names.TCP_SITE).xpos.copy(), dtype=torch.float32)[None]
+        hinges = torch.tensor(data.qpos[finger_q], dtype=torch.float32)[None]
+        hand = kinematics(torch.tensor(arm, dtype=torch.float32)[None], hinges)
+        for offset, want in zip((0.01, 0.02, 0.03, 0.04), expected, strict=True):
+            x = 0.02 + native.PARTS["drawer"]["front_x"] + offset
+            housing = tcp - tcp.new_tensor((x, 0, native.PUSH_Z))
+            data.mocap_pos[0] = housing[0].numpy()
+            mujoco.mj_forward(model, data)
+            touched = any(
+                tray_geoms.intersection(c.geom) and hand_geoms.intersection(c.geom)
+                for c in data.contact
+            )
+            proxy = geometry.push_contact(
+                tcp, housing, torch.eye(3)[None], tcp.new_tensor([0.02]), hand.collision_boxes()
+            )
+            assert touched == want and proxy.item() == touched
