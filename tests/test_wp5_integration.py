@@ -23,7 +23,7 @@ from clab.control.actions import arm_term
 from clab.rl.adapter import KukaAdapter
 from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.export import DeployedKukaPolicy
-from clab.rl.reset_categories import categories_for
+from clab.rl.reset_categories import Category, categories_for
 from clab.rl.tasks.drawer.binding import DrawerAdapter
 from clab.rl.terms import actor_observation
 
@@ -44,7 +44,15 @@ def test_reset_cli_and_bank_categories(capsys):
         args = parser.parse_args(["--task", task, "--per-category", "1", "--out", "bank.pt"])
         assert args.task == task
         categories = categories_for(task)
-        assert len(categories) == {"box_in_bin": 5, "drawer": 6}.get(task, 4)
+        if task in EASY:
+            assert len(categories) == 5
+            assert next(iter(categories)) == "approach"
+            assert categories["approach"] == Category(
+                "pick_approach", "approach", alternate_midpoint="pick_descend"
+            )
+        else:
+            assert len(categories) == (6 if task == "drawer" else 4)
+            assert "approach" not in categories
         assert all(category.phase for category in categories.values())
 
 

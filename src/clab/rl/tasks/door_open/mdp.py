@@ -6,7 +6,7 @@ The measured release signal and native success event belong to the environment.
 """
 
 from clab.rl.articulated_mdp import ArticulatedMDP
-from clab.rl.task_geometry import grasp_angle, pad_gaps_at_pose, part_boxes_on
+from clab.rl.task_geometry import imagined_grasp_angle, pad_gaps_at_pose, part_boxes_on
 from clab.rl.tasks.door_open.geometry import (
     door_body_pose,
     door_contact_margins,
@@ -28,7 +28,7 @@ class DoorOpenMDP(ArticulatedMDP):
     key_frame = staticmethod(door_key_frame)
     goal_pose = staticmethod(door_goal)
     grasp_pose = staticmethod(door_grasp_pose)
-    wrist_angle = staticmethod(grasp_angle)
+    wrist_angle = staticmethod(imagined_grasp_angle)
 
     @staticmethod
     def grip_gaps(fixture, key, pads):

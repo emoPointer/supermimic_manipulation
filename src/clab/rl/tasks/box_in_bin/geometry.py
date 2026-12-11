@@ -26,21 +26,6 @@ def box_grasp_pose(obj_pos, obj_quat):
     return obj_pos + obj_pos.new_tensor((0, 0, box.GRASP_HEIGHT)), top_down(yaw)
 
 
-def box_imagined_grasp_angle(tcp_rot, grasp_rot):
-    """Angle to the nearest of the two equivalent jaw orientations."""
-    delta = tcp_rot.mT @ grasp_rot
-    # The larger trace yields the shorter rotation. Select the jaw orientation
-    # before atan2 so compiled backward never traverses the unused half-turn.
-    xy_trace = delta[:, 0, 0] + delta[:, 1, 1]
-    flip = torch.where(xy_trace < 0, -1.0, 1.0)
-    skew = torch.stack((
-        flip * delta[:, 2, 1] - delta[:, 1, 2],
-        delta[:, 0, 2] - flip * delta[:, 2, 0],
-        flip * (delta[:, 1, 0] - delta[:, 0, 1]),
-    ), -1)
-    return safe_atan2(skew.norm(dim=-1), xy_trace.abs() + delta[:, 2, 2] - 1)
-
-
 def box_goal(fixture_pos):
     return fixture_pos + fixture_pos.new_tensor(
         (0, 0, box.FLOOR + box.BOX_HALF_HEIGHT + 0.004)

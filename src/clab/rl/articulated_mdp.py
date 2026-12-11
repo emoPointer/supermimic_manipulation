@@ -112,17 +112,24 @@ class ArticulatedMDP(GraspReleaseMDP):
         margins = self.hinge_margins(fixture, self.state.get(s1, "hinge_dq").squeeze(-1))
         clear = self.release_margin(fixture, hand)
         candidate = self._candidate_from_margins({**margins, "released": clear})
-        placed = (margins[self.angle_condition] >= 0).to(s.dtype)
+        placed_grad = self._gate(margins[self.angle_condition], 0.02)
+        placed = placed_grad.detach()
         tcp_pos, tcp_rot = tcp
         grasp, grasp_rot = self.grasp_pose(*fixture)
-        distance = (tcp_pos - grasp).norm(dim=-1) + 0.05 * self.wrist_angle(tcp_rot, grasp_rot)
         open_hand = self._gate(opening - self.grip_width - self.grip_tolerance, self.grip_tolerance)
-        reaching = self._reaching(distance, open_hand, holding, placed)
+        reaching = self._approach_reaching(
+            tcp_pos, tcp_rot, grasp, grasp_rot, open_hand, holding, placed,
+            angle_fn=self.wrist_angle,
+        )
         transport = self.transport(fixture) * (placed + (1 - placed) * holding)
 
         # Opening by 2 mm clears a centred pinch by 1 mm per jaw. Once open,
         # a further 20 mm of withdrawal rewards moving clear of the entire fixture.
         opened = ((opening - self.grip_width) / (2 * self.contact_band)).clamp(0, 1)
+        low = self.grip_width - self.grip_tolerance
+        end = self.grip_width + 2 * self.contact_band
+        soft = torch.where(opening < end, (opening - low).clamp_min(0) / (end - low), 1.0)
+        opened = opened.detach() + (soft - soft.detach())
         retreat = (clear / 0.02).clamp(0, 1) * self._gate(margins["still"], 0.02)
         with torch.no_grad():
             pre_fixture = self._fixture(s, c)
@@ -133,7 +140,7 @@ class ArticulatedMDP(GraspReleaseMDP):
             pre_grasp, _ = self.grasp_pose(*pre_fixture)
             pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
         reward = POLICY_DT * (
-            0.2 * (reaching + transport + placed * opened)
+            0.2 * (reaching + transport + placed_grad + placed * opened)
             + 0.05 * placed * retreat
             - self._gripper_command_cost(a, pre_held, pre_placed, pre_distance)
         )

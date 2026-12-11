@@ -66,6 +66,21 @@ def grasp_angle(tcp_rot, grasp_rot, *, axial=False):
     return safe_atan2(sine, cosine).amin(-1)
 
 
+def imagined_grasp_angle(tcp_rot, grasp_rot):
+    """Angle to the nearest of the two equivalent jaw orientations."""
+    delta = tcp_rot.mT @ grasp_rot
+    # The larger trace yields the shorter rotation. Select the jaw orientation
+    # before atan2 so compiled backward never traverses the unused half-turn.
+    xy_trace = delta[:, 0, 0] + delta[:, 1, 1]
+    flip = torch.where(xy_trace < 0, -1.0, 1.0)
+    skew = torch.stack((
+        flip * delta[:, 2, 1] - delta[:, 1, 2],
+        delta[:, 0, 2] - flip * delta[:, 2, 0],
+        flip * (delta[:, 1, 0] - delta[:, 0, 1]),
+    ), -1)
+    return safe_atan2(skew.norm(dim=-1), xy_trace.abs() + delta[:, 2, 2] - 1)
+
+
 def straight_through_gate(condition, margin, width):
     """Preserve the exact bool forward as 0/1; width has the physical unit of the margin."""
     soft = torch.sigmoid(margin / width)

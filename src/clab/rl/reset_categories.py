@@ -38,10 +38,10 @@ def categories_for(task_name: str) -> dict[str, Category]:
         from clab.rl.tasks.drawer.binding import RESET_CATEGORIES
 
         return RESET_CATEGORIES
-    pre = {}
-    if task_name == "box_in_bin":
-        pre["approach"] = Category("pick_approach", "approach", alternate_midpoint="pick_descend")
-    pre["pre_grasp"] = Category("pick_descend", "pregrasp")
+    pre = {
+        "approach": Category("pick_approach", "approach", alternate_midpoint="pick_descend"),
+        "pre_grasp": Category("pick_descend", "pregrasp"),
+    }
     if task_name in ("box_in_bin", "banana", "shelf_place"):
         over = {"box_in_bin": "over_bin", "banana": "over_plate", "shelf_place": "over_shelf"}
         carry = "place_carry" if task_name == "shelf_place" else None

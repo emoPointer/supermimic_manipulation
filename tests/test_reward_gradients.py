@@ -15,6 +15,7 @@ from clab.env.task import rotation_z
 from clab.rl.articulated_mdp import ArticulatedMDP
 from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six
+from clab.rl.task_geometry import imagined_grasp_angle
 from clab.rl.tasks import TASK_BINDINGS
 from clab.rl.tasks.box_in_bin.mdp import BoxInBinMDP
 
@@ -246,3 +247,52 @@ def test_box_grasp_distinguishes_an_edge_pinch_from_a_top_touch(pinch):
     (grad,) = torch.autograd.grad(held[1], batch)
     assert torch.isfinite(grad).all()
     assert mdp.state.get(grad, "object_position")[1, 2].abs() > 0
+
+
+@pytest.mark.parametrize("task", ["banana", "shelf_place", "knob_turn", "door_open"])
+def test_wp4_approach_angle_and_height(task, gripper):
+    binding = TASK_BINDINGS[task]
+    mdp = binding.mdp(gripper, Fields(binding.context_fields))
+    angle_fn = mdp.wrist_angle if isinstance(mdp, ArticulatedMDP) else imagined_grasp_angle
+
+    @torch.compile(backend="aot_eager", fullgraph=True)
+    def reach(position, yaw):
+        goal = torch.zeros_like(position)
+        rotation = torch.eye(3, dtype=position.dtype).expand(len(position), -1, -1)
+        open_hand = torch.ones_like(yaw)
+        empty = torch.zeros_like(yaw)
+        return mdp._approach_reaching(
+            position, rotation_z(yaw), goal, rotation, open_hand, empty, empty, angle_fn=angle_fn
+        )
+
+    position = torch.tensor(
+        [[0.15, 0, 0], [0, 0, 0.08], [0.20, 0, 0], [0, 0, 0]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    yaw = torch.tensor([0., 0., 50., 180.], dtype=position.dtype).deg2rad().requires_grad_()
+    reward = reach(position, yaw)
+    d_position, d_yaw = torch.autograd.grad(reward.sum(), (position, yaw))
+    assert torch.isfinite(d_position).all() and torch.isfinite(d_yaw).all()
+    assert d_position[0, 2] > 0
+    assert d_position[1, 2] < 0
+    assert d_yaw[2] < 0
+    if task == "knob_turn":
+        assert reward[3] < 0.5
+    else:
+        assert reward[3].item() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("pinch", ["banana", "shelf_place"], indirect=True)
+def test_free_object_placement_gate_is_hard_with_vertical_gradient(pinch):
+    mdp, s, c = pinch
+    s, c = s.double(), c.double()
+    pose = mdp._pose(s, c)
+    goal, _ = mdp._goal(pose)
+    z = s.new_tensor([-0.001, 0.010], requires_grad=True)
+    pos = goal + torch.stack((torch.zeros_like(z), torch.zeros_like(z), z), -1)
+    poses = (pos, *(field.expand(2, -1) for field in pose[1:]))
+    placed = mdp._landing(poses, goal.expand_as(pos))
+    assert placed.tolist() == [1.0, 0.0]
+    (dz,) = torch.autograd.grad(placed.sum(), z)
+    assert (dz < 0).all()

@@ -11,7 +11,13 @@ from mjlab.utils.lab_api.math import quat_from_matrix
 from clab.cell.control import POLICY_DT
 from clab.rl.kinematics import IiwaKinematics
 from clab.rl.kuka_mdp import KukaMDP, six_to_matrix
-from clab.rl.task_geometry import distance_reward, grasp_angle, straight_through_gate
+from clab.rl.task_geometry import (
+    distance_reward,
+    imagined_grasp_angle,
+    pad_gaps,
+    part_boxes_on,
+    straight_through_gate,
+)
 
 
 class GraspReleaseMDP(KukaMDP):
@@ -33,6 +39,23 @@ class GraspReleaseMDP(KukaMDP):
         # A closed empty hand can still approach. Opening or grasping pays four times as much.
         hand_weight = 0.25 + 0.75 * torch.maximum(open_hand, holding)
         return distance_reward(distance) * hand_weight * (1 - placed)
+
+    @staticmethod
+    def _approach_reaching(
+        tcp_pos, tcp_rot, grasp_pos, grasp_rot, open_hand, holding, placed,
+        *, angle_fn=imagined_grasp_angle, clearance=0.08,
+    ):
+        """Lift before traversing or turning, then descend as the grasp aligns."""
+        xy_err = (tcp_pos[:, :2] - grasp_pos[:, :2]).norm(dim=-1)
+        ang_err = angle_fn(tcp_rot, grasp_rot)
+        misalign = 1 - torch.exp(-((xy_err / 0.04).square() + (ang_err / 0.35).square()))
+        lift = clearance * misalign
+        zero = torch.zeros_like(lift)
+        target = grasp_pos + torch.stack((zero, zero, lift), -1)
+        pos_rew = distance_reward((tcp_pos - target).norm(dim=-1))
+        ori_rew = distance_reward(0.15 * ang_err)
+        hand_weight = 0.25 + 0.75 * torch.maximum(open_hand, holding)
+        return 0.5 * (pos_rew + ori_rew) * hand_weight * (1 - placed)
 
     def _gripper_command_cost(self, a, pre_held, pre_placed, pre_distance):
         """Cost per second, gated by the grasp before the command takes effect."""
@@ -89,8 +112,20 @@ class FreeObjectMDP(GraspReleaseMDP):
 
     def _grasp_from_hand(self, pose, hand):
         opening = self.gripper.opening(hand)
-        jaws = self._pads(hand)[0].reshape(-1, 2, 2, 3).mean(dim=2)
-        holding = self._between(jaws, pose) * self._band(opening, *self.held_band, 0.002)
+        pads = self._pads(hand)
+        centres, rotations, half_sizes = pads
+        jaws = centres.reshape(-1, 2, 2, 3).mean(dim=2)
+        # Pad1 is distal. Local +z runs along the face from pad2 to pad1.
+        distal = (centres[:, ::2] + rotations[:, ::2, :, 2] * half_sizes[::2, 2, None]).mean(1)
+        proximal = (centres[:, 1::2] - rotations[:, 1::2, :, 2] * half_sizes[1::2, 2, None]).mean(1)
+        obj, quat = pose[:2]
+        gaps = pad_gaps(pads, obj, quat, part_boxes_on(self.task, self.grasp_part, obj))
+        gap = gaps.reshape(-1, 2, 2).amin(-1).amax(-1)
+        holding = (
+            self._between(jaws, proximal, distal, pose)
+            * self._gate(0.004 - gap, 0.002)
+            * self._band(opening, *self.held_band, 0.002)
+        )
         return holding, opening
 
     @staticmethod
@@ -120,15 +155,17 @@ class FreeObjectMDP(GraspReleaseMDP):
         pose = self._pose(s1, c)
         (tcp, tcp_R), hand = self._tcp_and_hand(s1)
         grasp, grasp_R = self._grasp_target(pose)
-        grasp_distance = (tcp - grasp).norm(dim=-1) + 0.05 * grasp_angle(tcp_R, grasp_R)
         goal, _ = self._goal(pose)
-        placed = self._landing(pose, goal).detach()
+        placed_grad = self._landing(pose, goal)
+        placed = placed_grad.detach()
         holding, opening = self._grasp_from_hand(pose, hand)
         open_hand = self._gate(opening - self.held_band[1], 0.002)
-        reach = self._reaching(grasp_distance, open_hand, holding, placed)
+        reach = self._approach_reaching(tcp, tcp_R, grasp, grasp_R, open_hand, holding, placed)
         carry = (placed + (1 - placed) * holding) * distance_reward(
             self._transport_distance(pose, goal, tcp)
         )
         release = self._release_progress(opening, placed)
 
-        return POLICY_DT * (0.2 * (reach + carry + release) - self._command_cost_before(s, a, c))
+        return POLICY_DT * (
+            0.2 * (reach + carry + placed_grad + release) - self._command_cost_before(s, a, c)
+        )

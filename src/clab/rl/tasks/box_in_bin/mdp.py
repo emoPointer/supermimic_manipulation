@@ -22,7 +22,6 @@ from clab.rl.task_geometry import (
 from clab.rl.tasks.box_in_bin.geometry import (
     box_contact_margins_at_pose,
     box_grasp_pose,
-    box_imagined_grasp_angle,
     box_success_margins,
 )
 from clab.tasks.box_in_bin.task import BOX_HALF_HEIGHT, FLOOR
@@ -169,20 +168,11 @@ class BoxInBinMDP(GraspReleaseMDP):
         tcp, tcp_R = tcp_pose
         obj = g(s1, "object_position")
         grasp, grasp_R = self._grasp_pose(s1)
-        xy_err = (tcp[:, :2] - grasp[:, :2]).norm(dim=-1)
-        ang_err = box_imagined_grasp_angle(tcp_R, grasp_R)
-        misalign = 1 - torch.exp(-((xy_err / 0.04).square() + (ang_err / 0.35).square()))
-        clearance = 0.08 * misalign
-        zero = torch.zeros_like(clearance)
-        target = grasp + torch.stack((zero, zero, clearance), -1)
-        pos_rew = distance_reward((tcp - target).norm(dim=-1))
-        ori_rew = distance_reward(0.15 * ang_err)
         holding, opening = self._grasp(s1, hand)
         open_hand = self._gate(opening - (_BOX_WIDTH + self.grip_tolerance), 0.002)
         placed_grad = placed
         placed = placed.detach()
-        hand_weight = 0.25 + 0.75 * torch.maximum(open_hand, holding)
-        reaching = 0.5 * (pos_rew + ori_rew) * hand_weight * (1 - placed)
+        reaching = self._approach_reaching(tcp, tcp_R, grasp, grasp_R, open_hand, holding, placed)
 
         fixture = self.context.get(c, "fixture_position")
         # The expert lets go 4 mm above the floor. Transport aims at the resting centre.
