@@ -59,14 +59,16 @@ def test_expert_geometry_actor_and_reset_phases():
         expert = load_task("mug_hang").expert(env)
         phases = [phase.name for phase in expert.phases]
         assert tuple(RESET_CATEGORIES) == (
+            "approach",
             "pre_grasp",
             "grasped_on_table",
             "grasped_in_air",
             "handle_threaded",
         )
         ends = [spec.phase for spec in RESET_CATEGORIES.values()]
-        assert ends == ["pick_descend", "close", "pick_lift", "thread"]
+        assert ends == ["pick_approach", "pick_descend", "close", "pick_lift", "thread"]
         assert [phases[phases.index(end) + 1] for end in ends] == [
+            "pick_descend",
             "close",
             "pick_lift",
             "carry",
@@ -186,6 +188,7 @@ def test_native_placement_and_jaw_symmetries():
     actual = geo.mug_landed(*pose).bool()
     assert actual.tolist() == [True, True, False, False, False, False, False, True]
     assert torch.equal(actual, native.success(env))
+    assert torch.equal(MugHangMDP._landing(pose, None), actual.to(pos))
     speed = torch.tensor([1.0, 1.01, 0.99, 0.0, 1.01, 1.0, 0.0, 0.0])
     mug.root_link_lin_vel_w = torch.stack((speed * REST_LINEAR, zero[:, 0], zero[:, 0]), -1)
     mug.root_link_ang_vel_w = torch.stack(
@@ -387,7 +390,7 @@ def test_imagination_arm_and_opening_gradients(mdp):
     grad = torch.autograd.grad(reward.sum(), a)[0]
     assert grad.isfinite().all()
     turn = rotation_vector(top_down(s.new_tensor([0.25])) @ wrist[:1].mT)[0]
-    assert (grad[0, :6] * torch.cat((displacement, turn)) > 0).all()
+    assert (grad[0, :6] * torch.cat((displacement + s.new_tensor((0, 0, 0.08)), turn)) > 0).all()
     assert grad[1, 0] > 0 and grad[1, 6] < 0  # Carry toward +x and retain the pinch.
     assert grad[2, 6] > 0  # Open on the branch.
     print(
@@ -420,3 +423,46 @@ def test_one_finger_blocks_release_at_one_millimetre(mdp):
     boxes[:, nonpad, 2] = pose[0][:, 2] + top + sizes[nonpad, 2] + torch.tensor([0.0009, 0.0011])
     margin = geo.mug_contact_margins(*pose, (boxes, axes, sizes))["released"]
     torch.testing.assert_close(margin, torch.tensor([-0.0001, 0.0001]), atol=1e-6, rtol=0)
+
+
+def test_hanging_and_release_reward(mdp):
+    from test_reward_gradients import command_slopes
+
+    from clab.algorithms.supermimic.config import SuperMimicConfig
+
+    state, c = held_states(mdp)
+    state, c = state.double(), c.double()
+    seat_tree(mdp, state, c, drop=native.SEAT_DROP)
+    hover_c = c.clone()
+    mdp.context.get(hover_c, "fixture_position")[:, 0] -= 0.026
+    g = mdp.state.get
+    for context, expected in ((hover_c, 0), (c, 1)):
+        pose = mdp._pose(state, context)
+        placed = mdp._landing(pose, mdp._goal(pose)[0])
+        assert placed.item() == expected
+        assert torch.equal(placed.bool(), geo.mug_landed(*pose))
+    poses = tuple(torch.cat((a, b)) for a, b in zip(mdp._pose(state, hover_c), mdp._pose(state, c), strict=True))
+    pos = poses[0].detach().requires_grad_()
+    placed = mdp._landing((pos, *poses[1:]), None)
+    (gradient,) = torch.autograd.grad(placed.sum(), pos)
+    assert (gradient[:, 0] < 0).all()
+
+    action = state.new_zeros(1, 7)
+    action[:, 6] = -0.5
+    g(state, "previous_action").copy_(action)
+    hover, _ = mdp.reward(state, action, state, hover_c)
+    pre = state.clone()
+    g(pre, "object_position")[:, 0] += 0.026
+    hung, _ = mdp.reward(pre, action, state, c)
+    opened = state.clone()
+    g(opened, "gripper_q").zero_()
+    release, _ = mdp.reward(state, -action, opened, c)
+    _, early_slope = command_slopes(mdp, state, state, hover_c, (-0.5, 0.5))
+    _, hold_slope = command_slopes(mdp, state, state, c, (-0.5, 0.5))
+    gain = (release - hover).item()
+    value = hover.item() / (1 - SuperMimicConfig().gamma)
+    assert hung.item() >= hover.item() and gain >= 0.008 and 0 < value <= 4.5
+    assert early_slope.tolist() == pytest.approx([-0.05] * 2)
+    assert hold_slope.tolist() == pytest.approx([0.05] * 2)
+    print(f"mug_hang hover={hover.item():.12g} entry={hung.item():.12g} release={release.item():.12g} "
+          f"gain={gain:.12g} V_hover={value:.12g} grip={early_slope[0].item():.12g}/{hold_slope[0].item():.12g}")

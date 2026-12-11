@@ -31,11 +31,13 @@ RESET_CATEGORIES = {
     "held_above_open_drawer": Category("place_hover", "held_over_opening"),
     "released_in_open_drawer": Category("place_retreat", "released_inside"),
     "partly_closed": Category("push", "partly_closed", hinge_midpoint=True),
+    "approach": Category("pick_approach", "approach", alternate_midpoint="pick_descend"),
     "pre_grasp": Category("pick_descend", "pregrasp"),
 }
 HALF_CLOSED_SLIDE = 0.07  # First crossing in push, in metres along housing x.
 CONTACT_CAPACITY = (native.TASK.nconmax, native.TASK.njmax)
 VALIDATION_NOTES = {
+    "approach": "Open hand approaching a stationary object without robot contact.",
     "live": "Native random layout, stage 0, measured pod_z0 and all other witnesses zero.",
     "pre_grasp": "Stage 0, open pads straddle the resting pod before close.",
     "grasped_on_table": "Stage 0, preserve the stable two-finger count, confirmation and pod_z0.",
@@ -79,8 +81,16 @@ class DrawerHoldContacts(HoldContacts):
 def category_ok(env, category, contacts, start):
     """Validate the inherited native witnesses and the current physical category."""
     proc = native.process(env)
-    local, slide = native._pod_in_housing(env)
     pod = env.scene["pod"].data.root_link_pos_w
+    if category.condition == "approach":
+        return (
+            (proc.stage == 0)
+            & ~proc.failed
+            & ((pod - start).norm(dim=-1) < DRIFT_LIMIT)
+            & (arm_term(env)._gripper_goal[:, 0] == 0)
+            & ~robot_touches(env, "pod")
+        )
+    local, slide = native._pod_in_housing(env)
     over = ((local[:, 0] - slide).abs() < 0.08) & (local[:, 1].abs() < 0.08)
     inside = over & (local[:, 2] < 0.06)
     opened = slide > HALF_CLOSED_SLIDE

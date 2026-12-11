@@ -296,3 +296,57 @@ def test_free_object_placement_gate_is_hard_with_vertical_gradient(pinch):
     assert placed.tolist() == [1.0, 0.0]
     (dz,) = torch.autograd.grad(placed.sum(), z)
     assert (dz < 0).all()
+
+
+@pytest.mark.parametrize("task", ["square", "mug_hang", "drawer"])
+def test_wp5_approach_gradients(task, gripper, monkeypatch):
+    from clab.rl.tasks.drawer.geometry import drawer_grasp_pose
+    from clab.rl.tasks.square.geometry import square_success_margins
+
+    binding = TASK_BINDINGS[task]
+    mdp = binding.mdp(gripper, Fields(binding.context_fields))
+    s = torch.zeros(4, mdp.state_dim, dtype=torch.float64)
+    c = torch.zeros(4, mdp.context_dim, dtype=s.dtype)
+    g, h = mdp.state.get, mdp.context.get
+    g(s, "arm_q").copy_(s.new_tensor(HOME_POSE_DEG).deg2rad())
+    g(s, "q_des").copy_(g(s, "arm_q"))
+    g(s, "gripper_q").copy_(s.new_tensor((0.8, 0, 0.8, -0.81) * 2))
+    g(s, "object_position").copy_(s.new_tensor((0.5, 0, 0.05)))
+    h(c, "fixture_position").copy_(s.new_tensor((0.5, 0.3, 0)))
+    for field in (g(s, "object_rotation"), h(c, "fixture_rotation")):
+        field.copy_(matrix_to_six(torch.eye(3, dtype=s.dtype)))
+    frames = IiwaKinematics.frames(g(s, "arm_q"))
+    hand = gripper(g(s, "arm_q"), g(s, "gripper_q"))
+    if task == "drawer":
+        end = mdp._endpoint(s, c, frames)
+        grasp, grasp_R = drawer_grasp_pose(end.pod, end.fixture_rotation)
+    else:
+        pose = mdp._pose(s, c)
+        grasp, grasp_R = mdp._grasp_target(pose)
+
+    offset = s.new_tensor([[0.15, 0, 0], [0, 0, 0.08], [0.2, 0, 0], [0, 0, 0]])
+    offset.requires_grad_()
+    angle = s.new_tensor([0., 0., 50., 180.]).deg2rad().requires_grad_()
+    tcp = grasp + offset, rotation_z(angle) @ grasp_R
+    action = s.new_zeros(4, 7)
+    action[:, 6] = -0.5
+    action.requires_grad_()
+    if task == "square":
+        reward = mdp._reward_at_pose(s, action, c, pose, tcp, hand, square_success_margins(*pose))
+    elif task == "mug_hang":
+        # The command cost still sees a real FK state before the action.
+        before = mdp._tcp_and_hand
+        pre = s.clone()
+        monkeypatch.setattr(mdp, "_tcp_and_hand", lambda state: before(state) if state is pre else (tcp, hand))
+        reward = mdp._task_reward(pre, action, s, c)
+    else:
+        reward = mdp._shaping(s, action, s, tcp, end)
+    d_tcp, d_angle, d_action = torch.autograd.grad(reward.sum(), (offset, angle, action))
+    assert all(t.isfinite().all() for t in (d_tcp, d_angle, d_action))
+    assert d_tcp[0, 2] > 0 and d_tcp[1, 2] < 0 and d_angle[2] < 0
+    torch.testing.assert_close(d_action[:, 6], s.new_full((4,), 0.005))
+    print(
+        f"{task} closed approach dR/dz_lift={d_tcp[0, 2].item():.12g} "
+        f"dR/dz_descend={d_tcp[1, 2].item():.12g} dR/dangle={d_angle[2].item():.12g} "
+        f"dR/da6={d_action[0, 6].item():.12g}"
+    )

@@ -12,7 +12,15 @@ from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 
 from clab.cell.workspace import TABLE_Z
 from clab.expert import fold_yaw, top_down
-from clab.rl.task_geometry import pad_gaps_at_pose, part_boxes_on, quat_matrix, yaw_of
+from clab.rl.task_geometry import (
+    pad_gaps_at_pose,
+    pad_pinch_segment,
+    pad_segment_overlap,
+    part_boxes_on,
+    quat_matrix,
+    straight_through_gate,
+    yaw_of,
+)
 from clab.tasks.square import geometry as nut
 from clab.tasks.square import task
 
@@ -98,13 +106,17 @@ def square_success_geometry(nut_p, nut_q, peg_p, peg_q):
     }
 
 
-def square_material_margin(points, nut_p, nut_q):
-    """Pinch point(s) against all nut solids. Returns one signed margin per input point."""
-    probes = points.reshape(nut_p.shape[0], -1, 3)
-    local = (probes - nut_p[:, None]) @ quat_matrix(nut_q)
-    centre, half, _ = part_boxes_on("square", "nut", points)
-    margins = (half - (local[:, :, None] - centre).abs()).amin(-1).amax(-1)
-    return margins.reshape(points.shape[:-1])
+def square_pad_grasp(pads, nut_p, nut_q):
+    """Require the nut material to extend into the pinch and reach both pads."""
+    pose = nut_p, quat_matrix(nut_q)
+    boxes = part_boxes_on("square", "nut", nut_p)
+    depth = pad_segment_overlap(*pad_pinch_segment(pads), pose, boxes)
+    gaps = pad_gaps_at_pose(pads, pose, boxes)
+    gap = gaps.reshape(-1, 2, 2).amin(-1).amax(-1)
+    return (
+        straight_through_gate(depth > 0.001, depth - 0.001, 0.002)
+        * straight_through_gate(gap <= 0.002, 0.002 - gap, 0.002)
+    )
 
 
 def square_contact_margins(nut_p, nut_q, peg_p, peg_q, hand):

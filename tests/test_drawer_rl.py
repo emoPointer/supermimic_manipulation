@@ -129,7 +129,9 @@ def test_pod_opening_boundaries_and_grasp_gradient():
     pod = torch.zeros(4, 3)
     # Still between the jaws and within grasp_radius, but only one jaw reaches the pod.
     pod[-1, 1] = 0.012
-    grasp = geometry.pod_grasp(pod, pads, opening)
+    pad_rot = torch.eye(3).expand(4, 4, 3, 3)
+    pad_half = torch.tensor((0.008, 0.003, 0.005)).expand(4, -1)
+    grasp = geometry.pod_grasp(pod, torch.eye(3).expand(4, -1, -1), (pads, pad_rot, pad_half), opening)
     assert grasp.tolist() == [1, 0, 0, 0]
     (grad,) = torch.autograd.grad(grasp.sum(), opening)
     assert torch.isfinite(grad).all()
@@ -269,7 +271,7 @@ def test_delayed_release_penalizes_the_applied_command(mdp):
     )
     reference, _ = delayed.reward(state, issued, post, context)
     torch.testing.assert_close(reward, reference, atol=1e-6, rtol=0)
-    assert (reward[1] - reward[0]).item() == pytest.approx(delayed.outside_release_penalty)
+    assert (reward[1] - reward[0]).item() == pytest.approx(0.05 * delayed.outside_release_penalty)
     latest_frame = history[:, -delayed.frame_dim:]
     torch.testing.assert_close(latest_frame[:, 9:16], issued, atol=0, rtol=0)
 
@@ -293,6 +295,9 @@ def test_native_frame_and_exactly_one_predicate_call(record_property):
         expert = load_task("drawer").expert(env)
         phases = [p.name for p in expert.phases]
         assert all(spec.phase in phases for spec in RESET_CATEGORIES.values())
+        approach = RESET_CATEGORIES["approach"]
+        assert phases[phases.index(approach.phase) + 1] == approach.alternate_midpoint
+        assert adapter.mdp.critic_state_dim == adapter.mdp.state.slices["clock"].start
 
         pod, fixture = env.scene["pod"].data, env.scene["drawer"].data
         fixture_r = matrix_from_quat(fixture.root_link_quat_w)
@@ -615,3 +620,71 @@ def test_reset_hold_advances_native_process_once_per_step(monkeypatch):
         assert proc.failed.item() and result["condition_failed"].item()
     finally:
         env.close()
+
+
+def test_stage_crossing_and_release_reward(mdp):
+    from test_reward_gradients import command_slopes
+
+    from clab.algorithms.supermimic.config import SuperMimicConfig
+
+    state, c = _states(mdp, 1)
+    g, h = mdp.state.get, mdp.context.get
+    q, hinges = g(state, "arm_q"), g(state, "gripper_q")
+    hinges.copy_(state.new_tensor((0.37, 0, 0.37, -0.37) * 2))
+    hand = mdp.gripper(q, hinges)
+    pod = g(state, "object_position")
+    pod.copy_(hand.geom_position[:, list(mdp.gripper.pad_box_indices)].mean(1))
+    g(state, "pod_z0").copy_(pod[:, 2:] - native.MIN_POD_LIFT)
+    g(state, "confirmed").fill_(1)
+    approach_c = c.clone()
+    h(approach_c, "fixture_position").copy_(
+        pod - state.new_tensor((native.INITIAL_SLIDE + native.POD_PLACE_X, 0, 0.09))
+    )
+    seated_c = c.clone()
+    seat_height = native.DRAWER_FLOOR + native.POD_HALF + 0.006
+    h(seated_c, "fixture_position").copy_(
+        pod - state.new_tensor((native.INITIAL_SLIDE + native.POD_PLACE_X, 0, seat_height))
+    )
+    lifted = state.clone()
+    g(lifted, "stage").fill_(1)
+    released = lifted.clone()
+    g(released, "stage").fill_(2)
+    g(released, "gripper_q").zero_()
+    pushed = released.clone()
+    g(pushed, "pushed").fill_(1)
+    g(pushed, "slide_q").fill_(native.CLOSED)
+    g(pushed, "object_position")[:, 0] += native.CLOSED - native.INITIAL_SLIDE
+    closed = pushed.clone()
+    g(closed, "stage").fill_(3)
+
+    action = state.new_zeros(1, 7)
+    action[:, 6] = -0.5
+    g(state, "previous_action").copy_(action)
+    before_lift, _ = mdp.reward(state, action, state, approach_c)
+    hover, _ = mdp.reward(state, action, lifted, approach_c)
+    before_release, _ = mdp.reward(lifted, -action, lifted, seated_c)
+    release, _ = mdp.reward(lifted, -action, released, seated_c)
+    before_close, _ = mdp.reward(pushed, -action, pushed, seated_c)
+    close, _ = mdp.reward(pushed, -action, closed, seated_c)
+    _, early_slope = command_slopes(mdp, state, state, approach_c, (-0.5, 0.5))
+    _, hold_slope = command_slopes(mdp, lifted, lifted, seated_c, (-0.5, 0.5))
+
+    # The post-action fingers begin inside the loaded band. Verify that opening
+    # can improve reward here before a discrete release count can advance.
+    hand_step = torch.zeros((), requires_grad=True)
+    loosening = lifted.clone()
+    g(loosening, "gripper_q").copy_(hinges - hand_step * state.new_tensor((1, 0, 1, -1) * 2))
+    dense = mdp._task_reward(lifted, -action, loosening, seated_c)
+    (d_open,) = torch.autograd.grad(dense.sum(), hand_step)
+
+    gain = (release - hover).item()
+    value = hover.item() / (1 - SuperMimicConfig().gamma)
+    assert hover >= before_lift and release >= before_release and close >= before_close
+    assert gain >= 0.008 and 0 < value <= 4.5 and d_open > 0
+    assert early_slope.tolist() == pytest.approx([-0.05] * 2)
+    assert hold_slope.tolist() == pytest.approx([0.05, 0.05])
+    print(f"drawer 0->1={before_lift.item():.12g}/{hover.item():.12g} "
+          f"1->2={before_release.item():.12g}/{release.item():.12g} "
+          f"2->3={before_close.item():.12g}/{close.item():.12g} "
+          f"gain={gain:.12g} V_hover={value:.12g} "
+          f"dR/d_open={d_open.item():.12g} grip={early_slope[0].item():.12g}/{hold_slope[0].item():.12g}")

@@ -31,8 +31,9 @@ CONTACT_CAPACITY = (TASK.nconmax, TASK.njmax)
 CONTACT_SENSOR_MAXMATCH = TASK.nconmax
 
 # The collector snapshots on EXIT from the named phase. Category zero samples
-# the live native layout. Category four enters seat with the handle threaded and the hand closed.
+# the live native layout. The handle_threaded category enters seat with the handle threaded and the hand closed.
 RESET_CATEGORIES = {
+    "approach": Category("pick_approach", "approach", alternate_midpoint="pick_descend"),
     "pre_grasp": Category("pick_descend", "pregrasp"),
     "grasped_on_table": Category("close", "grasped"),
     "grasped_in_air": Category("pick_lift", "grasped"),
@@ -41,14 +42,14 @@ RESET_CATEGORIES = {
 
 VALIDATION_NOTES = (
     "Use the mug-local expert GRASP point opposite the handle for the between-pads test. "
-    "Use the shared open-hand hold for pre_grasp and the bilateral pad contacts and "
+    "Use the shared open-hand hold for approach and pre_grasp and the bilateral pad contacts and "
     "no-drop hold for all grasped categories. For handle_threaded also require the native "
     "tree-frame root envelope and finite-branch engagement throughout the hold."
 )
 
 
 def handle_threaded(env):
-    """Check category four's extra condition on each measured step of the restore hold."""
+    """Check the handle_threaded condition on each measured step of the restore hold."""
     mug, tree = (env.scene[name].data for name in MugHangMeasurements.entities)
     return mug_landed(
         mug.root_link_pos_w, mug.root_link_quat_w, tree.root_link_pos_w, tree.root_link_quat_w

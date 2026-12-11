@@ -9,15 +9,15 @@ import torch
 
 from clab.cell.control import POLICY_DT
 from clab.rl.free_object_mdp import FreeObjectMDP
-from clab.rl.task_geometry import distance_reward, grasp_angle
+from clab.rl.task_geometry import distance_reward
 from clab.rl.tasks.mug_hang.geometry import (
     handle_to_hang_target,
     mug_contact_margins,
     mug_goal,
     mug_grasp_pose,
-    mug_landed,
     mug_pad_grasp,
     mug_placement_margins,
+    mug_placement_mask,
 )
 
 
@@ -69,9 +69,14 @@ class MugHangMDP(FreeObjectMDP):
     def _goal(pose):
         return mug_goal(*pose[2:])
 
-    @staticmethod
-    def _landing(pose, goal):
-        return mug_landed(*pose).to(pose[0].dtype)
+    @classmethod
+    def _landing(cls, pose, goal):
+        margins = mug_placement_margins(*pose)
+        soft = torch.stack([
+            torch.sigmoid(value / cls.gate_widths.get(name, 0.005))
+            for name, value in margins.items()
+        ], -1).prod(-1)
+        return mug_placement_mask(margins).to(soft.dtype) + (soft - soft.detach())
 
     def _grasp_from_hand(self, pose, hand):
         opening = self.gripper.opening(hand)
@@ -96,12 +101,14 @@ class MugHangMDP(FreeObjectMDP):
         pose = self._pose(s1, c)
         (tcp, tcp_rotation), hand = self._tcp_and_hand(s1)
         grasp, grasp_rotation = self._grasp_target(pose)
-        d = (tcp - grasp).norm(dim=-1) + 0.05 * grasp_angle(tcp_rotation, grasp_rotation)
         goal, _ = self._goal(pose)
-        placed = self._landing(pose, goal)
+        placed_grad = self._landing(pose, goal)
+        placed = placed_grad.detach()
         holding, opening = self._grasp_from_hand(pose, hand)
         open_hand = self._gate(opening - self.held_band[1], 0.002)
-        reaching = self._reaching(d, open_hand, holding, placed)
+        reaching = self._approach_reaching(
+            tcp, tcp_rotation, grasp, grasp_rotation, open_hand, holding, placed
+        )
         # Threading preserves transport and carry credit through the release. Only the
         # opening term should depend on the fingers once the branch is through the handle.
         carried = placed + (1 - placed) * holding
@@ -111,7 +118,7 @@ class MugHangMDP(FreeObjectMDP):
         release = self._release_progress(opening, placed)
 
         return POLICY_DT * (
-            0.2 * (reaching + transport)
+            0.2 * (reaching + transport + placed_grad)
             + self.carry_weight * carry
             + self.release_weight * release
             - self._command_cost_before(s, a, c)

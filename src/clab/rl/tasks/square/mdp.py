@@ -13,12 +13,12 @@ from mjlab.utils.lab_api.math import quat_apply_inverse
 from clab.cell.control import POLICY_DT
 from clab.rl.free_object_mdp import FreeObjectMDP
 from clab.rl.kinematics import IiwaKinematics
-from clab.rl.task_geometry import distance_reward, grasp_angle, quat_matrix, straight_through_gate
+from clab.rl.task_geometry import distance_reward, quat_matrix, straight_through_gate
 from clab.rl.tasks.square.geometry import (
     square_contact_margins,
     square_goal,
     square_grasp_pose,
-    square_material_margin,
+    square_pad_grasp,
     square_success_geometry,
     square_success_margins,
     square_threaded,
@@ -114,12 +114,9 @@ class SquareMDP(FreeObjectMDP):
         return self._grasp_from_hand(pose, self._hand(s))
 
     def _grasp_from_hand(self, pose, hand):
-        pads = self._pads(hand)[0].reshape(-1, 2, 2, 3)
-        # A handle near the fingertips is below the mean of all four pads.
-        # Test opposing pads at the same depth on their two contact faces.
-        material = square_material_margin(pads.mean(dim=1), *pose[:2]).amax(dim=-1)
         opening = self.gripper.opening(hand)
-        return self._gate(material, 0.002) * self._band(opening, *self.held_band, 0.002), opening
+        material = square_pad_grasp(self._pads(hand), *pose[:2])
+        return material * self._band(opening, *self.held_band, 0.002), opening
 
     def candidate_margins(self, s, c):
         return self._margins_at_pose(s, self._pose(s, c), self._hand(s))
@@ -155,18 +152,22 @@ class SquareMDP(FreeObjectMDP):
         # Test the pre-action grasp: dropping the nut on this step cannot erase the cost.
         with torch.no_grad():
             pose = self._pose(s, c)
-            held, _ = self._grasp(s, pose)
+            (tcp, _), hand = self._tcp_and_hand(s)
+            held, _ = self._grasp_from_hand(pose, hand)
             threaded = square_threaded(square_success_margins(*pose))
             relative = quat_apply_inverse(pose[3], pose[0] - pose[2])
             over_peg = relative[:, :2].norm(dim=-1) < self.shaping.release_radius
             early = held * (~threaded & ~over_peg)
             drop = held * self._drop_zone(relative)
+            grasp, _ = self._grasp_target(pose)
+            approach = (held == 0) & ~threaded & ((tcp - grasp).norm(dim=-1) > 0.04)
         command = a / self.shaping.gripper_margin
         closed = self._commands_closed(command)
         # The opening bonus uses the complement of the closed-command cost: its gradient
         # still corrects a saturated closed decision and stops past the open margin.
         return (
-            -self.shaping.early_release_penalty * early * self._commands_open(command)
+            -POLICY_DT * self.shaping.early_release_penalty * early * self._commands_open(command)
+            - POLICY_DT * 0.2 * approach * self._commands_closed(a)
             - POLICY_DT * self.shaping.peg_hold_cost * threaded * closed
             + POLICY_DT * self.shaping.drop_release_bonus * drop * (1 - closed)
         )
@@ -174,8 +175,8 @@ class SquareMDP(FreeObjectMDP):
     def _task_reward(self, s, a, s1, c):
         pose = self._pose(s1, c)
         tcp = IiwaKinematics.tcp_pose(self.state.get(s1, "arm_q"))
-        threaded = square_threaded(square_success_margins(*pose))
-        return self._reward_at_pose(s, a, c, pose, tcp, self._hand(s1), threaded)
+        margins = square_success_margins(*pose)
+        return self._reward_at_pose(s, a, c, pose, tcp, self._hand(s1), margins)
 
     def _imagined_terms(self, s, a, s1, c, frames, tcp):
         # Candidate and dense reward see the same post-action hand and peg intersections.
@@ -185,17 +186,24 @@ class SquareMDP(FreeObjectMDP):
         )
         margins = self._margins_at_pose(s1, pose, hand)
         candidate = self._candidate_from_margins(margins)
-        reward = self._reward_at_pose(s, a, c, pose, tcp, hand, square_threaded(margins))
+        reward = self._reward_at_pose(s, a, c, pose, tcp, hand, margins)
         return candidate, reward
 
-    def _reward_at_pose(self, s, a, c, pose, tcp_pose, hand, threaded):
+    def _reward_at_pose(self, s, a, c, pose, tcp_pose, hand, margins):
         tcp, tcp_rot = tcp_pose
         obj, obj_quat, peg, peg_quat = pose
         grasp, grasp_rot = self._grasp_target(pose)
-        distance = (tcp - grasp).norm(dim=-1) + 0.05 * grasp_angle(tcp_rot, grasp_rot)
+        threaded = square_threaded(margins).to(tcp.dtype)
+        # The axial endpoint supplies a vertical derivative even for a centred, upright nut.
+        soft = (
+            torch.sigmoid(margins["thread_axis"] / 0.002)
+            * torch.sigmoid(margins["thread_axial"] / 0.005)
+            * torch.sigmoid(margins["thread_hole"] / 0.002)
+        )
+        threaded_grad = threaded + (soft - soft.detach())
         held, opening = self._grasp_from_hand(pose, hand)
         open_hand = self._gate(opening - self.held_band[1], 0.002)
-        reach = distance_reward(distance) * torch.maximum(open_hand, held) * ~threaded
+        reach = self._approach_reaching(tcp, tcp_rot, grasp, grasp_rot, open_hand, held, threaded)
 
         relative = quat_apply_inverse(peg_quat, obj - peg)
         axis = relative[:, :2].norm(dim=-1)
@@ -208,17 +216,22 @@ class SquareMDP(FreeObjectMDP):
         above = (relative - relative.new_tensor((0, 0, _ABOVE))).norm(dim=-1)
         carry = torch.exp(-torch.minimum(above, seat))  # 1 m length scale
         insertion = torch.exp(-(seat / 0.03).square())
-        drop = self._drop_zone(relative)
-        # A falling nut keeps transport and alignment credit after letting go over the peg.
-        kept = torch.where(drop, 1.0, held) * ~threaded
-        carried = kept + threaded
+        # The released nut crosses the space between the drop window and the
+        # threading boundary while falling. Preserve its transport credit there.
+        falling = (
+            (axis < self.shaping.release_radius)
+            & (relative[:, 2] > NUT_SEATED_OFFSET)
+            & (relative[:, 2] < _DROP_HIGH)
+        )
+        carried = torch.where(falling, 1.0, held) * (1 - threaded) + threaded
         goal, _ = self._goal(pose)
         return (
             POLICY_DT
             * (
                 0.2 * (reach + carried * distance_reward((obj - goal).norm(dim=-1)))
                 + self.shaping.carry_weight * carry * carried
-                + kept * (0.1 + 0.1 * alignment + self.shaping.centring_weight * centring)
+                + carried * (0.1 + 0.1 * alignment + self.shaping.centring_weight * centring)
+                + 0.25 * threaded_grad
                 + 0.2 * (threaded * insertion + self._release_progress(opening, threaded))
             )
             + self._release_command_reward(s, a, c)

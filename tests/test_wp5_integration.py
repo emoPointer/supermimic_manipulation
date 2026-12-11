@@ -44,15 +44,11 @@ def test_reset_cli_and_bank_categories(capsys):
         args = parser.parse_args(["--task", task, "--per-category", "1", "--out", "bank.pt"])
         assert args.task == task
         categories = categories_for(task)
-        if task in EASY:
-            assert len(categories) == 5
-            assert next(iter(categories)) == "approach"
-            assert categories["approach"] == Category(
-                "pick_approach", "approach", alternate_midpoint="pick_descend"
-            )
-        else:
-            assert len(categories) == (6 if task == "drawer" else 4)
-            assert "approach" not in categories
+        assert len(categories) == (7 if task == "drawer" else 5)
+        assert list(categories).index("approach") == list(categories).index("pre_grasp") - 1
+        assert categories["approach"] == Category(
+            "pick_approach", "approach", alternate_midpoint="pick_descend"
+        )
         assert all(category.phase for category in categories.values())
 
 
@@ -205,3 +201,102 @@ raw, _ = p.act([0.] * 53, [0.5, 0., 0.2], [1., 0., 0., 0.], list(range(13)))
 assert raw.shape == (7,) and raw.isfinite().all()
 """
         subprocess.run([sys.executable, "-c", code, str(bundle)], check=True)
+
+
+@pytest.mark.parametrize(("task_name", "high", "top", "top_y", "top_close"), [
+    ("square", 0.012, 0.018, 0.0, 0.030),
+    ("mug_hang", 0.018, 0.024, -0.001, 0.0),
+    ("drawer", 0.030, 0.042, 0.0, 0.030),
+])
+@torch.no_grad()
+def test_wp5_grasp_at_mujoco_contacts(task_name, high, top, top_y, top_close):
+    """Load the compiled colliders and compare held with actual pad contact directions."""
+    import mujoco
+    from test_drawer_rl import _states
+    from test_mug_hang_rl import held_states
+    from test_square_rl import _held_state
+
+    from clab.env.make import make_env, reset_episodes
+    from clab.rl.kinematics import IiwaKinematics
+    from clab.tasks import load_task
+
+    task = load_task(task_name)
+    with closing(make_env(task, num_envs=1, device="cpu")) as env:
+        reset_episodes(env, [0])
+        env.cfg.auto_reset = False
+        adapter = KukaAdapter(env)
+        mdp = adapter.mdp
+        g = mdp.state.get
+        _, context = adapter.read()
+        if task_name == "square":
+            state = _held_state(mdp, 1)
+        elif task_name == "mug_hang":
+            state, _ = held_states(mdp)
+        else:
+            state, _ = _states(mdp, 1)
+            g(state, "gripper_q").copy_(state.new_tensor((0.37, 0, 0.37, -0.37) * 2))
+            hand = mdp.gripper(g(state, "arm_q"), g(state, "gripper_q"))
+            centres = hand.geom_position[:, list(mdp.gripper.pad_box_indices)]
+            g(state, "object_position").copy_(centres.mean(1))
+
+        model = env.sim.mj_model
+        data = mujoco.MjData(model)
+        data.qpos[:] = env.sim.data.qpos[0].numpy()
+        robot = env.scene["robot"]
+        obj = env.scene[task.objects[0]]
+        moving = set(obj.indexing.geom_ids.tolist())
+        sides = {
+            mdp.gripper.geom_ids[geom_id]: i // 2
+            for i, geom_id in enumerate(mdp.gripper.pad_box_indices)
+        }
+        arm = robot.indexing.joint_q_adr[:7].tolist()
+        fingers = [int(model.joint("robot/" + name).qposadr[0]) for name in mdp.gripper.joint_names]
+        free = obj.indexing.free_joint_q_adr.tolist()
+        data.qpos[arm] = g(state, "arm_q")[0].numpy()
+        position = g(state, "object_position")[0].clone()
+        driver = g(state, "gripper_q")[0].clone()
+        closing_direction = state.new_tensor((1, 0, 1, -1) * 2)
+        # Contact tests at a loaded gap. The high pinch reaches the same side
+        # walls closer to the pad tips; the press has a near-vertical normal.
+        high_close = 0.030 if task_name == "drawer" else 0.004
+        cases = (
+            ("normal", (0, 0, 0), 0.004, 1),
+            ("high", (0, 0, -high), high_close, 1),
+            ("empty", (0.15, 0, 0), 0.004, 0),
+            ("top", (0, top_y, -top), top_close, 0),
+            ("released", (0, 0, 0), None, 0),
+        )
+        for name, displacement, closure, expected in cases:
+            p = position + position.new_tensor(displacement)
+            q = torch.zeros_like(driver) if closure is None else driver + closure * closing_direction
+            g(state, "object_position")[0].copy_(p)
+            g(state, "gripper_q")[0].copy_(q)
+            data.qpos[fingers] = q.numpy()
+            data.qpos[free] = [*p.tolist(), 1, 0, 0, 0]
+            mujoco.mj_forward(model, data)
+            touching, top_contact = set(), set()
+            for contact in data.contact:
+                a, b = contact.geom
+                if contact.dist > 0 or (a in moving) == (b in moving):
+                    continue
+                finger = b if a in moving else a
+                if finger in sides:
+                    touching.add(sides[finger])
+                    if abs(contact.frame[2]) > 0.7:
+                        top_contact.add(sides[finger])
+            if expected:
+                assert touching == {0, 1} and not top_contact
+            elif name == "top":
+                assert top_contact and top_contact == touching
+            else:
+                assert not touching
+            if task_name == "drawer":
+                frames = IiwaKinematics.frames(g(state, "arm_q"))
+                end = mdp._endpoint(state, context, frames)
+                held, opening = end.held, end.opening
+            else:
+                held, opening = mdp._grasp(state, mdp._pose(state, context))
+            assert held.item() == expected
+            print(f"{task_name} {name}: held={held.item():g} gap_mm={opening.item() * 1000:.5f} "
+                  f"pad_sides={len(touching)} top_sides={len(top_contact)}")
+    assert torch.cuda.is_initialized() is False

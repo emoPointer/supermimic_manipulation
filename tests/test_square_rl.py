@@ -56,12 +56,13 @@ def test_bank_phases(square_env):
     phases = [p.name for p in load_task("square").expert(square_env).phases]
     categories = list(RESET_CATEGORIES.values())
     assert [(entry.phase, phases[phases.index(entry.phase) + 1]) for entry in categories] == [
+        ("pick_approach", "pick_descend"),
         ("pick_descend", "close"),
         ("close", "pick_lift"),
         ("pick_lift", "align"),
         ("place_hover", "place_lower"),
     ]
-    assert [e.condition for e in categories] == ["pregrasp", "grasped", "grasped", "grasped"]
+    assert [e.condition for e in categories] == ["approach", "pregrasp", "grasped", "grasped", "grasped"]
 
 
 def test_native_geometry_grid():
@@ -226,7 +227,7 @@ def _context(mdp, s, relative):
 @pytest.mark.parametrize(
     ("offset", "reward_difference", "slope"),
     [
-        ((0.03, 0.0, 0.07), -2.0, (0, -1, -1, -1)),
+        ((0.03, 0.0, 0.07), -0.1, (0, -0.05, -0.05, -0.05)),
         ((0.005, 0.0, 0.07), 0.1, (0.05, 0.05, 0.05, 0)),
         ((0.0, 0.0, 0.00), 0.1, (0.05, 0.05, 0.05, 0)),
     ],
@@ -262,6 +263,7 @@ def test_open_hand_reaching_pose_gradient(mdp):
     c = _context(mdp, s, (0.1, 0.1, 0.0))
     goal, target = geometry.square_grasp_pose(*mdp._pose(s, c))
     expected = torch.cat((goal - tcp, rotation_vector(target @ wrist.mT)), -1)
+    expected[:, 2] += 0.08
 
     def cartesian(joints):
         p, r = IiwaKinematics.tcp_pose(joints)
@@ -282,7 +284,8 @@ def test_open_hand_reaching_pose_gradient(mdp):
     assert grad.isfinite().all() and (grad[:, :6] * expected > 0).all()
     closed = s.clone()
     g(closed, "gripper_q").copy_(s.new_tensor((0.75, 0.0, 0.75, -0.75) * 2))
-    assert mdp._task_reward(closed, action, closed, c).item() == 0
+    closed_reward = mdp._task_reward(closed, action, closed, c)
+    torch.testing.assert_close(closed_reward, mdp._task_reward(s, action, s, c) * 0.25)
 
 
 def test_success_streak_support_speed_and_clearance(mdp):
@@ -441,3 +444,43 @@ def test_terminal_actor_scale_and_saturated_action_cost(mdp):
     # The reference binary's logistic derivative at threshold is 0.25 / 0.5.
     torch.testing.assert_close(success_grad, s.new_full((2,), 10 * 0.02 * 0.25 / 0.5))
     assert done.eq(1).all()
+
+
+def test_threading_and_release_reward(mdp):
+    from test_reward_gradients import command_slopes
+
+    from clab.algorithms.supermimic.config import SuperMimicConfig
+
+    state = _held_state(mdp, 1).double()
+    hover_c = _context(mdp, state, (0, 0, 0.065)).to(state)
+    entry_c = _context(mdp, state, (0, 0, 0.019)).to(state)
+    seat_c = _context(mdp, state, (0, 0, -0.019)).to(state)
+    g = mdp.state.get
+    post = state.clone().requires_grad_()
+    opened = state.clone()
+    g(opened, "gripper_q").zero_()
+    action = state.new_zeros(1, 7)
+    action[:, 6] = -0.5
+    g(state, "previous_action").copy_(action)
+    hover, _ = mdp.reward(state, action, state, hover_c)
+    # Cross the gate on a pre-threading close command. The next tick owns the hold cost.
+    pre = state.clone()
+    g(pre, "object_position")[:, 2] += 0.004
+    assert not geometry.square_threaded(geometry.square_success_margins(*mdp._pose(pre, entry_c))).any()
+    assert geometry.square_threaded(geometry.square_success_margins(*mdp._pose(post, entry_c))).all()
+    assert mdp._grasp(pre, mdp._pose(pre, entry_c))[0].item() == 1
+    threaded, done = mdp.reward(pre, action, post, entry_c)
+    assert not done.any()
+    (gradient,) = torch.autograd.grad(threaded.sum(), post)
+    vertical = g(gradient, "object_position")[0, 2].item()
+    _, hold_slope = command_slopes(mdp, state, post.detach(), entry_c, (-0.5, 0.5))
+    _, early_slope = command_slopes(mdp, state, state, _context(mdp, state, (0.1, 0, 0.065)).to(state), (-0.5, 0.5))
+    release, _ = mdp.reward(state, -action, opened, seat_c)
+    gain = (release - hover).item()
+    value = hover.item() / (1 - SuperMimicConfig().gamma)
+    assert threaded.item() >= hover.item() and vertical < 0 and gain >= 0.008 and 0 < value <= 4.5
+    assert early_slope.tolist() == pytest.approx([-0.05] * 2)
+    assert hold_slope.tolist() == pytest.approx([0.05] * 2)
+    print(f"square hover={hover.item():.12g} entry={threaded.item():.12g} release={release.item():.12g} "
+          f"gain={gain:.12g} dR/dnut_z={vertical:.12g} V_hover={value:.12g} "
+          f"grip={early_slope[0].item():.12g}/{hold_slope[0].item():.12g}")

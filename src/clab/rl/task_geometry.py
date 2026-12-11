@@ -124,6 +124,33 @@ def part_boxes_on(task, name, like):
     return _boxes_on(task, name, like.device, like.dtype)
 
 
+def pad_pinch_segment(pads):
+    """Span between the proximal and distal ends of the opposing pad midline."""
+    centres, rotations, half_sizes = pads
+    offsets = rotations[..., 2] * half_sizes[:, 2, None]
+    proximal = (centres[:, 1::2] - offsets[:, 1::2]).mean(1)
+    distal = (centres[:, ::2] + offsets[:, ::2]).mean(1)
+    return proximal, distal
+
+
+def pad_segment_overlap(start, end, pose, boxes):
+    """Longest overlap in metres between a pinch segment and any solid piece."""
+    obj, rotation = pose
+    centres, half, axes = boxes
+    inverse = (rotation[:, None] @ axes).mT
+    relative = start[:, None] - (obj[:, None] + centres @ rotation.mT)
+    local = (inverse @ relative.unsqueeze(-1)).squeeze(-1)
+    span = (inverse @ (end - start)[:, None, :, None]).squeeze(-1)
+    parallel = span.abs() < 1e-8
+    divisor = torch.where(parallel, 1.0, span)
+    lo, hi = (-half - local) / divisor, (half - local) / divisor
+    entry = torch.where(parallel, -torch.inf, torch.minimum(lo, hi)).amax(-1).clamp(0, 1)
+    exit = torch.where(parallel, torch.inf, torch.maximum(lo, hi)).amin(-1).clamp(0, 1)
+    outside = (parallel & (local.abs() > half)).any(-1)
+    overlap = (exit - entry) * (end - start).norm(dim=-1, keepdim=True)
+    return torch.where(outside, -overlap.abs(), overlap).amax(-1)
+
+
 def pad_gaps(pads, obj_pos, obj_quat, boxes):
     return pad_gaps_at_pose(pads, (obj_pos, quat_matrix(obj_quat)), boxes)
 

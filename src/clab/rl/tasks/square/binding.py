@@ -1,4 +1,4 @@
-"""Bind square replay and measurements and specify its four expert bank categories.
+"""Bind square replay and measurements and specify its expert bank categories.
 
 `RESET_CATEGORIES["over_peg"]` captures the end of place_hover. Validate its
 restored pose with `reset_region_ok(env, category, drift_limit)` during the
@@ -34,6 +34,7 @@ TASK_BINDING = TaskBinding(
 CONTACT_CAPACITY = (TASK.nconmax, TASK.njmax)
 
 RESET_CATEGORIES = {
+    "approach": Category("pick_approach", "approach", alternate_midpoint="pick_descend"),
     "pre_grasp": Category("pick_descend", "pregrasp"),
     "grasped_on_table": Category("close", "grasped"),
     "grasped_in_air": Category("pick_lift", "grasped"),
@@ -41,6 +42,7 @@ RESET_CATEGORIES = {
 }
 
 VALIDATION_NOTES = {
+    "approach": "Open hand approaching a stationary object without robot contact.",
     "pre_grasp": "Open goal, handle centre between the jaws, nut stationary at table height.",
     "grasped_on_table": "Both pad sides touch the nut, straddling the handle at table height.",
     "grasped_in_air": "Both pad sides retain the handle off the table throughout the hold.",

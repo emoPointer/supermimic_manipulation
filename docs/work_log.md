@@ -2293,3 +2293,81 @@ eight task bindings in training and play, exact initial values, LR scaling,
 and two critic-only iterations followed by a joint update across a checkpoint
 restore in sequential and full-overlap schedules. CUDA stayed uninitialized.
 GPU replay and long-run training stability remain unmeasured.
+
+## 2026-12-11 — WP5 approach, release and pinch-depth recipe
+
+Square and drawer now scale the early open-command cost by the 50 ms policy
+step and charge 0.01 per step for closing an empty hand on distant approach.
+All three imagined rewards guide a low, misaligned TCP upward before
+traversing and guide an aligned TCP downward. Square retains the carry and
+alignment terms through threading and pays 0.25/s for the hard threading
+predicate with a straight-through derivative through the peg's axial and
+hole margins. Mug pays 0.2/s for the exact landing predicate with gradients
+from the root and finite-branch margins. Drawer retains completed release
+credit across the handoff to pushing and uses the same compressed-pad
+opening slope as the free-object recipe.
+
+The grasp proxies use finite pad depth and bilateral proximity. The same
+drawer proxy drives grasp confirmation, loss and release in imagination.
+Approach reset rows precede pre-grasp rows and preserve the order of the
+original categories. The drawer critic still excludes the clock. The
+vendored simulator and existing WP4 source definitions are identical to
+`9b58de1`. The shared geometry module adds two helpers used by WP5.
+
+`uv run pytest -qs` on the WP5 reward, approach and MuJoCo contact cases
+passed 9 tests. At raw gripper commands of −0.5 and +0.5, the direct early
+release and hold-cost slopes were −0.05 and +0.05 for every task. All three
+empty closed-hand approach slopes were +0.005. The closed-hand vertical
+lift/descent slopes were +0.000551300/−0.00310013 for square and mug and
++0.000892828/−0.00471263 for drawer. Far wrist-angle slopes were
+−0.000214704, −0.000214704 and −0.000412839 reward/rad.
+
+| Task | Hover reward per step | First supported or in-tray release reward per step | Release gain over hover | Static hover value at gamma 0.99 |
+| --- | ---: | ---: | ---: | ---: |
+| square | 0.03883829 | 0.06649883 | 0.02766054 | 3.88382938 |
+| mug_hang | 0.02615890 | 0.03923982 | 0.01308093 | 2.61588981 |
+| drawer | 0.02476661 | 0.04357350 | 0.01880689 | 2.47666091 |
+
+The first held threaded and hung steps paid 0.04480860 and 0.02928982,
+respectively. Square's vertical nut derivative on entry was −0.829864/m.
+Drawer's stage boundary step pairs were 0.01904863 to 0.02476661,
+0.02903613 to 0.04357350 and 0.05488149 to 0.06488149. The in-band
+drawer opening derivative was +0.0800032 per radian of the test closure
+coordinate.
+
+`test_wp5_grasp_at_mujoco_contacts` evaluated contact geometry from the
+compiled physical models. The normal and high pinches had two pad sides in
+contact and `held=1` at high offsets of 12, 18 and 30 mm respectively.
+The empty, top-contact and released probes all gave `held=0`. Top-contact
+witnesses came from the contact normal at loaded gaps of 28.49033, 4.41277
+and 45.28970 mm.
+
+The CPU expert lift reproduced a drawer miss at +24 and +30 mm. Both jaws
+contacted the pod, and the pod rose about 23 mm with the hand. The distance
+from the pod centre to one pad axis exceeded the 30 mm threshold because
+that distance also included the pod radius. Distance to the finite pinch
+centreline was 15.13 and 21.22 mm. Re-scoring the same captured closure and
+lift states with the centreline test returned `held=1` at both offsets.
+Bilateral pad gaps and penetration into the pinch segment still distinguish a
+loaded pinch from a pad pressing down on the top. The square lift similarly
+recognized both the original and +12 mm grip. The mug lift recognized the
+original and +18 mm grip through +36 mm in the offset sweep.
+
+The CPU collection used `collect(task, ["approach"], [0, 1], 2, "cpu")` with
+the native expert and `validate_detailed`. Seed 0 captured the end of
+`pick_approach` and seed 1 captured the midpoint of `pick_descend`.
+Each restored for ten 50 ms policy steps.
+
+| Task | Seed 0 capture step | Seed 1 capture step | Holds passed | Stops | Penetrations | Condition failures |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| square | 78 | 87 | 2/2 | 0 | 0 | 0 |
+| mug_hang | 59 | 83 | 2/2 | 0 | 0 | 0 |
+| drawer | 81 | 85 | 2/2 | 0 | 0 | 0 |
+
+The first CPU collection process was terminated after syscall tracing showed
+driver probes opening NVIDIA device nodes. The first stub directory
+provided only the versioned CUDA driver name. All reported simulation
+results came from reruns with both stub names and a separate device namespace
+containing no NVIDIA/DRI nodes. The traced collection opened no such nodes
+and ended with Torch CUDA uninitialized. The separate five-task held-out CPU
+evaluation passed for the existing WP4 banks.

@@ -13,6 +13,8 @@ from clab.expert import top_down
 from clab.rl.task_geometry import (
     _minimum_piece_gap,
     _rest_margins,
+    pad_pinch_segment,
+    pad_segment_overlap,
     part_boxes_on,
     quat_matrix,
     straight_through_gate,
@@ -89,30 +91,25 @@ def mug_success_margins(mug_pos, mug_quat, tree_pos, tree_quat, linear_vel, angu
 
 
 def mug_landed(mug_pos, mug_quat, tree_pos, tree_quat):
-    margins = mug_placement_margins(mug_pos, mug_quat, tree_pos, tree_quat)
+    return mug_placement_mask(mug_placement_margins(mug_pos, mug_quat, tree_pos, tree_quat))
+
+
+def mug_placement_mask(margins):
+    """Exact placement boundary, including strict root bounds and inclusive branch bounds."""
     return torch.stack(
         [value > 0 if key in _STRICT_PLACEMENT else value >= 0 for key, value in margins.items()],
         -1,
     ).all(-1)
 
 
-def mug_between_pads(jaws, mug_pos, mug_quat):
-    """Straight-through material gate: the opposing pad midpoint lies in a mug collider box."""
-    centre, half, orient = part_boxes_on("mug_hang", "mug", mug_pos)
-    midpoint = quat_apply_inverse(mug_quat, jaws.mean(dim=1) - mug_pos)
-    local = (orient.mT @ (midpoint[:, None] - centre).unsqueeze(-1)).squeeze(-1)
-    # Separate convex pieces preserve the hollow cup and the handle opening.
-    margin = (half - local.abs()).amin(-1).amax(-1)
-    return straight_through_gate(margin >= 0, margin, 0.002)
-
-
 def mug_pad_grasp(pads, mug_pos, mug_quat):
-    """Material lies between the jaws and at least one pad on each jaw is within 1 mm."""
+    """Require pinch depth into a solid mug piece and near contact on both jaws."""
     pos, rot, half = pads
-    jaws = pos.reshape(-1, 2, 2, 3).mean(dim=2)
-    between = mug_between_pads(jaws, mug_pos, mug_quat)
     mug_pose = mug_pos, quat_matrix(mug_quat)
     mug_boxes = part_boxes_on("mug_hang", "mug", mug_pos)
+    depth = pad_segment_overlap(*pad_pinch_segment(pads), mug_pose, mug_boxes)
+    # Separate convex pieces preserve the hollow cup and the handle opening.
+    between = straight_through_gate(depth > 0.001, depth - 0.001, 0.002)
     for side in (slice(0, 2), slice(2, 4)):
         gap = _minimum_piece_gap((pos[:, side], rot[:, side], half[side]), mug_pose, mug_boxes)
         between = between * straight_through_gate(gap <= 0.001, 0.001 - gap, 0.002)

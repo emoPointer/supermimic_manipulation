@@ -11,7 +11,15 @@ import torch
 from torch.nn.functional import normalize
 
 from clab.expert import fold_yaw, top_down
-from clab.rl.task_geometry import _minimum_piece_gap, part_boxes_on, straight_through_gate, yaw_of
+from clab.rl.task_geometry import (
+    _minimum_piece_gap,
+    pad_gaps_at_pose,
+    pad_pinch_segment,
+    pad_segment_overlap,
+    part_boxes_on,
+    straight_through_gate,
+    yaw_of,
+)
 from clab.tasks.drawer import task
 
 PROCESS_FIELDS = (
@@ -92,26 +100,36 @@ def pod_regions(local, slide):
     return over, over * straight_through_gate(height > 0, height, 0.002)
 
 
-def pod_grasp(pod_p, pad_positions, opening, grasp_radius=0.03):
-    """Opposed jaws straddling the pod root near the pad midpoint, in the loaded opening band."""
-    right, left = pad_positions.reshape(-1, 2, 2, 3).mean(-2).unbind(1)
-    offset = pod_p - 0.5 * (left + right)
+def pod_grasp(pod_p, pod_R, pads, opening, grasp_radius=0.03):
+    """Require finite pad reach, a loaded width and nearby pod material on both jaws."""
+    centres = pads[0]
+    right, left = centres.reshape(-1, 2, 2, 3).mean(-2).unbind(1)
     span = left - right
+    offset = pod_p - 0.5 * (left + right)
     lateral = (offset * normalize(span, dim=-1)).sum(-1).abs()
-    # The root can lie between the jaw centres while only one pad can reach
-    # the pod. Even the broad rim must reach the farther inner face to within 1 mm.
-    bilateral = 0.5 * (HELD_BAND[1] - opening)
+    start, end = pad_pinch_segment(pads)
+    axis = end - start
+    to_pod = pod_p - start
+    along = ((to_pod * axis).sum(-1) / axis.square().sum(-1)).clamp(0, 1)
+    distance = (to_pod - along[:, None] * axis).norm(dim=-1)
+
+    pose = pod_p, pod_R
+    boxes = part_boxes_on("drawer", "pod", pod_p)
+    gaps = pad_gaps_at_pose(pads, pose, boxes)
+    gap = gaps.reshape(-1, 2, 2).amin(-1).amax(-1)
+    depth = pad_segment_overlap(start, end, pose, boxes)
     margins = torch.stack(
         (
-            torch.minimum(0.5 * span.norm(dim=-1), bilateral) - lateral,
-            grasp_radius - offset.norm(dim=-1),
+            0.5 * span.norm(dim=-1) - lateral,
+            grasp_radius - distance,
+            0.004 - gap,
+            depth - 0.001,
             opening - HELD_BAND[0],
             HELD_BAND[1] - opening,
         ),
         -1,
     )
-    # Too-wide jaws can violate both width and bilateral reach. One signed
-    # intersection margin retains a closing gradient when both hard gates are zero.
+    # Take the intersection before applying the straight-through sigmoid.
     margin = margins.amin(-1)
     return straight_through_gate(margin >= 0, margin, 0.002)
 

@@ -23,8 +23,9 @@ from clab.rl.kuka_mdp import (
     COMMAND_FIELDS,
     Fields,
     KukaMDP,
+    six_to_matrix,
 )
-from clab.rl.task_geometry import grasp_angle, straight_through_gate
+from clab.rl.task_geometry import imagined_grasp_angle, straight_through_gate
 from clab.rl.tasks.drawer import geometry as geo
 from clab.tasks.drawer import task as native
 
@@ -174,10 +175,11 @@ class DrawerMDP(KukaMDP):
             (super().integrate_command(s, delta, a, new, tendon), s[..., self._process_start :]), -1
         )
 
-    def _pod_grasp(self, pod, hand):
+    def _pod_grasp(self, pod, rotation, hand):
         opening = self.gripper.opening(hand)
-        pads = hand.geom_position[:, list(self.gripper.pad_box_indices)]
-        return geo.pod_grasp(pod, pads, opening, self.grasp_radius), opening
+        ids = list(self.gripper.pad_box_indices)
+        pads = hand.geom_position[:, ids], hand.geom_rotation[:, ids], hand.geom_half_size[ids]
+        return geo.pod_grasp(pod, rotation, pads, opening, self.grasp_radius), opening
 
     def _endpoint(self, s, c, frames):
         pod, pod_R, fixture, fixture_R = self._actor_poses(s, c)
@@ -186,7 +188,7 @@ class DrawerMDP(KukaMDP):
         hand = self.gripper.from_flange(
             *IiwaKinematics.flange_from_frames(frames), self.state.get(s, "gripper_q")
         )
-        held, opening = self._pod_grasp(pod, hand)
+        held, opening = self._pod_grasp(pod, pod_R, hand)
         return _Endpoint(
             pod, pod_R, fixture, fixture_R, slide, inside, held, opening, hand.collision_boxes()
         )
@@ -283,15 +285,20 @@ class DrawerMDP(KukaMDP):
         stage = self.state.get(s1, "stage").squeeze(-1)
         tcp_p, tcp_R = tcp
         grasp, grasp_R = geo.drawer_grasp_pose(end.pod, end.fixture_rotation)
-        distance = (tcp_p - grasp).norm(dim=-1) + 0.05 * grasp_angle(tcp_R, grasp_R)
-        near = 1 - torch.tanh(distance / 0.10)
-        far = 1 - torch.tanh(distance / self.far_reaching_scale)
+        xy = (tcp_p[:, :2] - grasp[:, :2]).norm(dim=-1)
+        angle = imagined_grasp_angle(tcp_R, grasp_R)
+        lift = 0.08 * (1 - torch.exp(-((xy / 0.04).square() + (angle / 0.35).square())))
+        target = grasp + torch.stack((torch.zeros_like(lift), torch.zeros_like(lift), lift), -1)
+        distances = torch.stack(((tcp_p - target).norm(dim=-1), 0.15 * angle), -1)
+        near = 1 - torch.tanh(distances / 0.10)
+        far = 1 - torch.tanh(distances / self.far_reaching_scale)
+        grasp_reach = (near + far).mean(-1) * 0.5
         opened = self._gate(end.opening - geo.HELD_BAND[1], 0.002)
         seen = self.state.get(s1, "confirmed").squeeze(-1).bool() | (stage >= 1)
-        ready = torch.where(seen, 1.0, torch.maximum(opened, end.held))
+        ready = torch.where(seen, 1.0, 0.25 + 0.75 * torch.maximum(opened, end.held))
         panel = geo.panel_target(end.fixture, end.fixture_rotation, end.slide, offset=0.02)
         panel_reach = 1 - torch.tanh(10 * (tcp_p - panel).norm(dim=-1))
-        reach = torch.where(stage < 2, (near + far) * 0.5 * ready, 1 + panel_reach)
+        reach = torch.where(stage < 2, grasp_reach * ready, 1 + panel_reach)
 
         goal = geo.drawer_goal(end.fixture, end.fixture_rotation, end.slide)
         progress = stage + geo.stage_progress(
@@ -303,8 +310,12 @@ class DrawerMDP(KukaMDP):
         # that drops the pod on an open command cannot erase the cost of that action.
         with torch.no_grad():
             pre_pod = self.state.get(s, "object_position")
-            pre_hand = self.gripper(self.state.get(s, "arm_q"), self.state.get(s, "gripper_q"))
-            pre_held, _ = self._pod_grasp(pre_pod, pre_hand)
+            pre_rotation = six_to_matrix(self.state.get(s, "object_rotation"))
+            frames = IiwaKinematics.frames(self.state.get(s, "arm_q"))
+            pre_hand = self.gripper.from_flange(
+                *IiwaKinematics.flange_from_frames(frames), self.state.get(s, "gripper_q")
+            )
+            pre_held, _ = self._pod_grasp(pre_pod, pre_rotation, pre_hand)
             over, seated = geo.pod_regions(
                 geo.housing_local(pre_pod, end.fixture, end.fixture_rotation),
                 self.state.get(s, "slide_q").squeeze(-1),
@@ -313,11 +324,24 @@ class DrawerMDP(KukaMDP):
             was_alive = ~self.state.get(s, "failed").squeeze(-1).bool()
             outside = pre_held * was_alive * ((previous == 0) | ((previous == 1) & ~over.bool()))
             inside = was_alive * (previous == 1) * seated
+            pre_tcp, _ = IiwaKinematics.tcp_from_frames(frames)
+            pre_grasp, _ = geo.drawer_grasp_pose(pre_pod, end.fixture_rotation)
+            pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
+            approach = was_alive & (previous == 0) & (pre_held == 0) & (pre_distance > 0.04)
 
-        return (
-            POLICY_DT * (0.2 * (reach + progress) * alive)
+        # Pay opening beyond the loaded band, with a derivative from the first
+        # decompression of the pads. Later stages retain the completed release credit.
+        low, high = geo.HELD_BAND
+        opening = end.opening
+        fraction = ((opening - high) / 0.002).clamp(0, 1)
+        release_end = high + 0.002
+        soft = torch.where(opening < release_end, (opening - low).clamp_min(0) / (release_end - low), 1.0)
+        release = torch.where(stage >= 2, 1.0, inside * (fraction.detach() + (soft - soft.detach())))
+        return POLICY_DT * (
+            0.2 * ((reach + progress + release) * alive)
             - self.outside_release_penalty * outside * self._commands_open(a)
-            - self.inside_hold_cost * POLICY_DT * inside * self._commands_closed(a)
+            - self.inside_hold_cost * inside * self._commands_closed(a)
+            - 0.2 * approach * self._commands_closed(a)
         )
 
     def action_bound_cost(self, a):
