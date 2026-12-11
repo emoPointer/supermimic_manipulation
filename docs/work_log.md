@@ -2456,3 +2456,32 @@ reported stub error 34, and Torch CUDA remained uninitialized at pytest exit.
 24 warnings in 386.36 s. The warnings came from the driver stub, MuJoCo
 attachment settings and Dynamo's cache tracing. The full pytest process
 also reported `torch.cuda.is_initialized() == False` at exit.
+
+## 2026-12-12 · Banana imagined placement rewards
+
+The four-state regression reproduced the old landing gate rejecting a
+12 mm plate gap. Banana now uses a 15 mm landing gap and a 10 mm sigmoid
+width. The imagined early-open cost is 0.5/s, the placed closed-command
+cost is 0.2/s, and placement pays 0.5/s. The same regression checks the
+success proxy's 1 mm support tolerance independently.
+
+In the CPU regression, the rewards at 18 mm hovering closed and at 12 mm
+closed, commanded open, and fully released were 0.01787838, 0.02351437,
+0.03352062, and 0.04352062 per step. The stationary returns at gamma 0.99
+were 1.78783762 for hover and 4.35206169 for release. The placed closed
+state had gradients of −0.54388784 per metre of object height and
++0.005015 per raw gripper command unit. The landing term contributed
+−0.13609435/m and −0.02112788/m at 40 and 60 mm, respectively.
+
+Against `e9d55bc`, 64 seeded BoxInBin samples per dtype had zero maximum
+absolute differences in rewards, state gradients and action gradients
+in float32 and float64. ShelfPlace had reward deltas of at most
+7.45e-9 and 1.39e-17, respectively, and zero gradient differences.
+`uv run pytest -q -m 'not gpu' tests/test_reward_gradients.py -s` passed
+67 tests in 6.11 s with CUDA hidden, a private `/dev` and CUDA/NVML driver
+stubs. `torch.cuda.is_initialized()` was `False` at pytest exit.
+
+`uv run ruff check src tests` reported `All checks passed!`.
+`uv run pytest -q -m "not gpu"` passed 362 tests with 21 deselected and
+24 warnings in 398.97 s using the same CPU isolation and one thread for
+OpenMP and OpenBLAS. `torch.cuda.is_initialized()` was `False` at exit.

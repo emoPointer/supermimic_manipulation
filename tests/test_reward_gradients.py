@@ -17,7 +17,7 @@ from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.task_geometry import imagined_grasp_angle
 from clab.rl.tasks import TASK_BINDINGS
-from clab.rl.tasks.banana.geometry import banana_success_margins
+from clab.rl.tasks.banana.geometry import banana_success_margins, banana_surface_gap
 from clab.rl.tasks.box_in_bin.mdp import _BOX_WIDTH, BoxInBinMDP
 from clab.rl.tasks.knob_turn.geometry import knob_goal
 from clab.tasks.banana import task as banana
@@ -101,8 +101,12 @@ def command_slopes(mdp, pre, post, c, commands):
 def test_hold_before_placement(pinch):
     mdp, s, c = pinch
     reward, slope = command_slopes(mdp, s, s, c, (-0.5, 0.5))
-    assert slope.tolist() == pytest.approx([-0.05, -0.05])
-    assert (reward[0] - reward[1]).item() == pytest.approx(0.10)
+    assert mdp.early_release_penalty == (0.5 if mdp.task == "banana" else 2.0)
+    step_cost = POLICY_DT * mdp.early_release_penalty
+    assert slope.tolist() == pytest.approx([-step_cost / 2] * 2)
+    assert (reward[0] - reward[1]).item() == pytest.approx(step_cost)
+    if mdp.task == "banana":
+        assert reward[1] < 0
     v_hover = reward[0].item() / (1 - SuperMimicConfig().gamma)
     print(f"{mdp.task} stationary pinch V_hover={v_hover:.12g}")
     assert 0 < v_hover < 10
@@ -133,8 +137,11 @@ def test_placed_command_opens(pinch, slipped):
         mdp.state.get(post, "hinge_q").zero_()
     else:
         mdp.state.get(post, "object_position")[:, 2] += 0.15
-    _, slope = command_slopes(mdp, s, post, c, (-1.2, -0.5, 1.0, 1.2))
-    assert slope.tolist() == pytest.approx([0.05, 0.05, 0.0, 0.0], abs=1e-8)
+    reward, slope = command_slopes(mdp, s, post, c, (-1.2, -0.5, 0.5, 1.0, 1.2))
+    assert mdp.hold_cost == (0.2 if mdp.task == "banana" else 2.0)
+    step_cost = POLICY_DT * mdp.hold_cost
+    assert slope.tolist() == pytest.approx([step_cost / 2] * 3 + [0.0] * 2, abs=1e-8)
+    assert (reward[2] - reward[1]).item() == pytest.approx(step_cost)
 
 
 def test_closed_empty_hand_recovers_on_approach(pinch):
@@ -297,7 +304,7 @@ def test_free_object_placement_gate_is_hard_with_vertical_gradient(pinch):
     s, c = s.double(), c.double()
     pose = mdp._pose(s, c)
     goal, _ = mdp._goal(pose)
-    z = s.new_tensor([-0.001, 0.010], requires_grad=True)
+    z = s.new_tensor([-0.001, 0.012 if mdp.task == "banana" else 0.010], requires_grad=True)
     pos = goal + torch.stack((torch.zeros_like(z), torch.zeros_like(z), z), -1)
     poses = (pos, *(field.expand(2, -1) for field in pose[1:]))
     placed = mdp._landing(poses, goal.expand_as(pos))
@@ -452,7 +459,7 @@ def test_held_reach_is_constant(task, gripper, monkeypatch):
 
     monkeypatch.setattr(mdp, "_approach_reaching", perturbed_reach)
     _, slopes = command_slopes(mdp, s, s, c, (-0.5, 0.5))
-    assert slopes[0] == pytest.approx(-0.05)
+    assert slopes[0] == pytest.approx(-POLICY_DT * mdp.early_release_penalty / 2)
     action = s.new_zeros(1, 7)
     action[:, 6] = -0.5
     reward, _ = mdp.reward(s, action, s, c)
@@ -491,7 +498,8 @@ def test_landing_and_release_are_monotonic(pinch):
         h(c, "fixture_position").add_(pose[0] - mdp._goal(pose)[0])
         pre_c.copy_(c)
         # Lower the support in the hover sample, holding the same object and pad pose.
-        h(pre_c, "fixture_position")[:, 2] -= 0.010
+        dz = 0.012 if mdp.task == "banana" else 0.010
+        h(pre_c, "fixture_position")[:, 2] -= dz
         for state, context, landed in ((pre, pre_c, 0), (placed, c, 1)):
             pose = mdp._pose(state, context)
             assert mdp._landing(pose, mdp._goal(pose)[0]).item() == landed
@@ -511,6 +519,45 @@ def test_landing_and_release_are_monotonic(pinch):
     release = mdp._task_reward(placed, -action, opened, c)
     assert hover <= entry <= release + 1e-8
     print(f"{mdp.task}: hover/entry/release={hover.item():.9g}/{entry.item():.9g}/{release.item():.9g}")
+
+
+@pytest.mark.parametrize("pinch", ["banana"], indirect=True)
+def test_banana_closed_hand_reward_increases_across_placement(pinch):
+    mdp, s, c = pinch
+    s, c = s.double(), c.double()
+    g, h = mdp.state.get, mdp.context.get
+    pose = mdp._pose(s, c)
+    goal, _ = mdp._goal(pose)
+    # Centre the plate under the pinch and set the reference gap to 15 mm.
+    h(c, "fixture_position").add_(pose[0] - goal - s.new_tensor((0, 0, 0.010)))
+    post = s.repeat(4, 1)
+    g(post, "object_position")[:, 2] += s.new_tensor((0.003, -0.003, -0.003, -0.003))
+    g(post, "gripper_q")[3].zero_()
+    pose = mdp._pose(post, c)
+    gaps = s.new_tensor((0.018, 0.012, 0.012, 0.012))
+    torch.testing.assert_close(banana_surface_gap(*pose), gaps, atol=1e-10, rtol=0)
+    assert mdp._landing(pose, mdp._goal(pose)[0]).tolist() == [0, 1, 1, 1]
+    holding, _ = mdp._grasp(post, pose)
+    assert holding.tolist() == [1, 1, 1, 0]
+    supported = mdp.candidate_margins(post, c)["supported"]
+    torch.testing.assert_close(supported, 0.001 - gaps, atol=1e-10, rtol=0)
+
+    action = s.new_zeros(4, 7)
+    action[:, 6] = s.new_tensor((-1.5, -1.5, 1.0, 1.0))
+    pre = post.clone()
+    g(pre, "previous_action").copy_(action)
+    reward, done = mdp.reward(pre, action.requires_grad_(), post.requires_grad_(), c)
+    assert not done.any()
+    state_grad, action_grad = torch.autograd.grad(reward.sum(), (post, action))
+    hover, closed, cmd_open, released = reward.tolist()
+    v_hover, v_released = (r / (1 - SuperMimicConfig().gamma) for r in (hover, released))
+    d_z = g(state_grad, "object_position")[:, 2]
+    d_a6 = action_grad[:, 6]
+    print(f"banana placement rewards={reward.tolist()} V={v_hover:.9g}/{v_released:.9g} "
+          f"dR_dz={d_z.tolist()} dR_da6={d_a6.tolist()}")
+    assert hover < closed < cmd_open < released
+    assert 0 < v_hover < v_released < 10
+    assert d_z[1] < 0 < d_a6[1]
 
 
 @pytest.mark.parametrize("pinch", ["banana"], indirect=True)

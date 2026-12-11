@@ -84,6 +84,8 @@ class GraspReleaseMDP(KukaMDP):
 class FreeObjectMDP(GraspReleaseMDP):
     """Fields, costs and success hold come from KukaMDP; each task owns its geometry."""
 
+    placed_weight = 0.2
+
     def _pose(self, s, c):
         return (
             self.state.get(s, "object_position"),
@@ -178,5 +180,7 @@ class FreeObjectMDP(GraspReleaseMDP):
         release = self._release_progress(opening, placed)
 
         return POLICY_DT * (
-            0.2 * (reach + carry + placed_grad + release) - self._command_cost_before(s, a, c)
+            0.2 * (reach + carry + release)
+            + self.placed_weight * placed_grad
+            - self._command_cost_before(s, a, c)
         )

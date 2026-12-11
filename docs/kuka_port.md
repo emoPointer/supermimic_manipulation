@@ -204,6 +204,9 @@ reward and success"); apply all of it from the start, not after the failure reap
 6. `action_bound_weight` (0.05 / s): squared cost of raw pose axes beyond +-1 (the relative-input clip) and of the raw
    gripper beyond +-3, where the clip has no derivative.
 
+Banana uses an imagined landing gap of at most 15 mm with a 10 mm sigmoid width for the landing margins.
+Its early release penalty is 0.5/s, the placed closed-command cost is 0.2/s, and placement pays 0.5/s.
+
 Real collection and every evaluation use the native terms only.
 
 ### Domain randomization (training)

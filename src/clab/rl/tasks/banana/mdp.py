@@ -25,6 +25,9 @@ class BananaMDP(FreeObjectMDP):
     contacts = staticmethod(banana_contact_margins)
     strict_margins = ("xy", "above", "below", "released")
     gate_widths = {"xy": 0.01, "linear_slow": 0.01, "angular_slow": 0.1}
+    early_release_penalty = 0.5
+    hold_cost = 0.2
+    placed_weight = 0.5
     # Eight seeded expert snapshots per grasped phase span 44.49 to 45.38 mm.
     held_band = (0.039, 0.051)
 
@@ -64,9 +67,8 @@ class BananaMDP(FreeObjectMDP):
         xy = banana.XY_TOLERANCE - (obj[:, :2] - fixture[:, :2]).norm(dim=-1)
         dz = obj[:, 2] - fixture[:, 2]
         above, below = dz - banana.HEIGHT_RANGE[0], banana.HEIGHT_RANGE[1] - dz
-        # The expert requests a 5 mm minimum clearance at a 3 mm servo tolerance.
-        gap = banana.PLACE_GAP + 0.003 - banana_surface_gap(*pose)
+        gap = 0.015 - banana_surface_gap(*pose)
         margins = torch.stack((xy, above, below, gap), -1)
-        soft = torch.sigmoid(margins / 0.005).prod(-1)
+        soft = torch.sigmoid(margins / 0.01).prod(-1)
         hard = (xy > 0) & (above > 0) & (below > 0) & (gap >= 0)
         return hard.to(obj.dtype) + (soft - soft.detach())
