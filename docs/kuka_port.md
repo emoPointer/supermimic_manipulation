@@ -197,15 +197,19 @@ reward and success"); apply all of it from the start, not after the failure reap
    fitted lower opening gate. The other tasks reject empty closures below 2 mm, or 1 mm for mug hang. At and
    above the floor the lower opening gate contributes no gradient. The upper gate still supplies a release
    gradient. Banana's landing XY threshold uses the plate root, and transport uses the footprint-centred goal.
-4. Once placed, reaching stops paying and `release_weight` (0.2) x pad opening progress is added; holding a placed
-   object earns nothing.
-5. Opening a held object away from the goal costs `early_release_penalty` (2) on the raw gripper command, with the
-   hinge derivative of `main` (constant until past the decision boundary by `gripper_margin` 1, zero beyond).
+4. Except for Drawer, placement replaces grasp reaching and preserves transport credit.
+   Pad opening adds up to 0.2/s.
+5. Charge premature opening and continued closing on the **pre-action** state with a one-unit raw command
+   hinge margin. Box in bin keeps both costs at 2/s. All other tasks charge 0.5/s for premature opening
+   and 0.2/s for continued closing at the goal.
 6. `action_bound_weight` (0.05 / s): squared cost of raw pose axes beyond +-1 (the relative-input clip) and of the raw
    gripper beyond +-3, where the clip has no derivative.
 
-Banana uses an imagined landing gap of at most 15 mm with a 10 mm sigmoid width for the landing margins.
-Its early release penalty is 0.5/s, the placed closed-command cost is 0.2/s, and placement pays 0.5/s.
+Banana, shelf place, knob turn, door open and mug hang pay 0.5/s for placement at the predicted endpoint.
+Banana and shelf place allow a 15 mm landing gap with a 10 mm sigmoid width. Support still requires the
+1 mm contact proxy. Mug hang requires branch engagement. Square pays 0.45/s for threading and 0.5/s for
+an open command in the drop zone. Drawer pays 0.25/s while alive from seating in stage 1 through stages 2–3.
+These credits keep a closed grasp rewarding across the boundary while the fingers take time to open.
 
 Real collection and every evaluation use the native terms only.
 

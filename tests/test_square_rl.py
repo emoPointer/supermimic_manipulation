@@ -227,9 +227,9 @@ def _context(mdp, s, relative):
 @pytest.mark.parametrize(
     ("offset", "reward_difference", "slope"),
     [
-        ((0.03, 0.0, 0.07), -0.1, (0, -0.05, -0.05, -0.05)),
-        ((0.005, 0.0, 0.07), 0.1, (0.05, 0.05, 0.05, 0)),
-        ((0.0, 0.0, 0.00), 0.1, (0.05, 0.05, 0.05, 0)),
+        ((0.03, 0.0, 0.07), -0.025, (0, -0.0125, -0.0125, -0.0125)),
+        ((0.005, 0.0, 0.07), 0.025, (0.0125, 0.0125, 0.0125, 0)),
+        ((0.0, 0.0, 0.00), 0.01, (0.005, 0.005, 0.005, 0)),
     ],
 )
 def test_gripper_decision_gradients(mdp, offset, reward_difference, slope):
@@ -447,7 +447,7 @@ def test_terminal_actor_scale_and_saturated_action_cost(mdp):
 
 
 def test_threading_and_release_reward(mdp):
-    from test_reward_gradients import command_slopes
+    from test_reward_gradients import check_placement_rewards, command_slopes
 
     from clab.algorithms.supermimic.config import SuperMimicConfig
 
@@ -469,6 +469,7 @@ def test_threading_and_release_reward(mdp):
     assert not geometry.square_threaded(geometry.square_success_margins(*mdp._pose(pre, entry_c))).any()
     assert geometry.square_threaded(geometry.square_success_margins(*mdp._pose(post, entry_c))).all()
     assert mdp._grasp(pre, mdp._pose(pre, entry_c))[0].item() == 1
+    check_placement_rewards(mdp, pre, state, opened, entry_c, entry_c, entry_c)
     threaded, done = mdp.reward(pre, action, post, entry_c)
     assert not done.any()
     (gradient,) = torch.autograd.grad(threaded.sum(), post)
@@ -479,8 +480,8 @@ def test_threading_and_release_reward(mdp):
     gain = (release - hover).item()
     value = hover.item() / (1 - SuperMimicConfig().gamma)
     assert threaded.item() >= hover.item() and vertical < 0 and gain >= 0.008 and 0 < value <= 4.5
-    assert early_slope.tolist() == pytest.approx([-0.05] * 2)
-    assert hold_slope.tolist() == pytest.approx([0.05] * 2)
+    assert early_slope.tolist() == pytest.approx([-0.0125] * 2)
+    assert hold_slope.tolist() == pytest.approx([0.005] * 2)
     print(f"square hover={hover.item():.12g} entry={threaded.item():.12g} release={release.item():.12g} "
           f"gain={gain:.12g} dR/dnut_z={vertical:.12g} V_hover={value:.12g} "
           f"grip={early_slope[0].item():.12g}/{hold_slope[0].item():.12g}")

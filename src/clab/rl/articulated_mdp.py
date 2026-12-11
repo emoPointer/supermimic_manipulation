@@ -25,6 +25,9 @@ class ArticulatedMDP(GraspReleaseMDP):
     delta_dim = delta.size
     grip_tolerance = 0.002
     contact_band = 0.001
+    early_release_penalty = 0.5
+    hold_cost = 0.2
+    placed_weight = 0.5
 
     def targets(self, s, s1):
         # Reversals can lose the small endpoint when the increment is rounded to float32.
@@ -136,7 +139,8 @@ class ArticulatedMDP(GraspReleaseMDP):
             pre_grasp, _ = self.grasp_pose(*pre_fixture)
             pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
         reward = POLICY_DT * (
-            0.2 * (reaching + transport + placed_grad + placed * opened)
+            0.2 * (reaching + transport + placed * opened)
+            + self.placed_weight * placed_grad
             + 0.05 * placed * retreat
             - self._gripper_command_cost(a, pre_held, pre_placed, pre_distance)
         )

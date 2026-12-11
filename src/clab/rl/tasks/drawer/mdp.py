@@ -117,8 +117,8 @@ class DrawerMDP(KukaMDP):
         max_steps=_HORIZON,
         required_steps=10,
         action_cfg=None,
-        outside_release_penalty=2.0,
-        inside_hold_cost=2.0,
+        outside_release_penalty=0.5,
+        inside_hold_cost=0.2,
         action_bound_weight=0.05,
         grasp_radius=0.03,
         far_reaching_scale=0.5,
@@ -311,6 +311,9 @@ class DrawerMDP(KukaMDP):
         )
         alive = ~self.state.get(s1, "failed").squeeze(-1).bool()
 
+        # Credit the endpoint as soon as the pod seats, and keep it through the push.
+        placed_pod = torch.where(stage >= 2, 1.0, (stage == 1) * end.inside)
+
         # Command costs depend on the PRE-step grasp and landing geometry: a model
         # that drops the pod on an open command cannot erase the cost of that action.
         with torch.no_grad():
@@ -344,6 +347,7 @@ class DrawerMDP(KukaMDP):
         release = torch.where(stage >= 2, 1.0, inside * (fraction.detach() + (soft - soft.detach())))
         return POLICY_DT * (
             0.2 * ((reach + progress + release) * alive)
+            + 0.25 * placed_pod * alive
             - self.outside_release_penalty * outside * self._commands_open(a)
             - self.inside_hold_cost * inside * self._commands_closed(a)
             - 0.2 * approach * self._commands_closed(a)

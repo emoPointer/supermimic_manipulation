@@ -25,6 +25,8 @@ class MugHangMDP(FreeObjectMDP):
     task = "mug_hang"
     frame_dim = 54
     obs_dim = 5 * frame_dim
+    hold_cost = 0.2
+    placed_weight = 0.5
     # Native expert widths at loaded phase entries span 4.210–4.306 mm on seeds 0 and 3.
     held_band = (0.002, 0.007)
     strict_margins = ("x", "y", "height", "released")
@@ -44,7 +46,7 @@ class MugHangMDP(FreeObjectMDP):
         max_steps=480,
         carry_weight=0.2,
         release_weight=0.2,
-        early_release_penalty=2.0,
+        early_release_penalty=0.5,
         gripper_margin=1.0,
         action_bound_weight=0.05,
         **settings,
@@ -116,7 +118,8 @@ class MugHangMDP(FreeObjectMDP):
         release = self._release_progress(opening, placed)
 
         return POLICY_DT * (
-            0.2 * (reaching + transport + placed_grad)
+            0.2 * (reaching + transport)
+            + self.placed_weight * placed_grad
             + self.carry_weight * carry
             + self.release_weight * release
             - self._command_cost_before(s, a, c)

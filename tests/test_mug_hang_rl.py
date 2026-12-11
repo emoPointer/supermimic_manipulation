@@ -426,7 +426,7 @@ def test_one_finger_blocks_release_at_one_millimetre(mdp):
 
 
 def test_hanging_and_release_reward(mdp):
-    from test_reward_gradients import command_slopes
+    from test_reward_gradients import check_placement_rewards, command_slopes
 
     from clab.algorithms.supermimic.config import SuperMimicConfig
 
@@ -456,13 +456,14 @@ def test_hanging_and_release_reward(mdp):
     hung, _ = mdp.reward(pre, action, state, c)
     opened = state.clone()
     g(opened, "gripper_q").zero_()
+    check_placement_rewards(mdp, state, state, opened, hover_c, c, c)
     release, _ = mdp.reward(state, -action, opened, c)
     _, early_slope = command_slopes(mdp, state, state, hover_c, (-0.5, 0.5))
     _, hold_slope = command_slopes(mdp, state, state, c, (-0.5, 0.5))
     gain = (release - hover).item()
     value = hover.item() / (1 - SuperMimicConfig().gamma)
     assert hung.item() >= hover.item() and gain >= 0.008 and 0 < value <= 4.5
-    assert early_slope.tolist() == pytest.approx([-0.05] * 2)
-    assert hold_slope.tolist() == pytest.approx([0.05] * 2)
+    assert early_slope.tolist() == pytest.approx([-0.0125] * 2)
+    assert hold_slope.tolist() == pytest.approx([0.005] * 2)
     print(f"mug_hang hover={hover.item():.12g} entry={hung.item():.12g} release={release.item():.12g} "
           f"gain={gain:.12g} V_hover={value:.12g} grip={early_slope[0].item():.12g}/{hold_slope[0].item():.12g}")

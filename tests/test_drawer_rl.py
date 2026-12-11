@@ -629,7 +629,7 @@ def test_reset_hold_advances_native_process_once_per_step(monkeypatch):
 
 
 def test_stage_crossing_and_release_reward(mdp):
-    from test_reward_gradients import command_slopes
+    from test_reward_gradients import check_placement_rewards, command_slopes
 
     from clab.algorithms.supermimic.config import SuperMimicConfig
 
@@ -666,6 +666,36 @@ def test_stage_crossing_and_release_reward(mdp):
     action = state.new_zeros(1, 7)
     action[:, 6] = -0.5
     g(state, "previous_action").copy_(action)
+
+    # Move the pinched pod from 61 to 59 mm across the strict 60 mm seat boundary.
+    below_c = seated_c.clone()
+    h(below_c, "fixture_position")[:, 2] += seat_height - 0.059
+    above = lifted.clone()
+    g(above, "object_position")[:, 2] += 0.002
+    poses = torch.cat((above, lifted, released))
+    end = mdp._endpoint(poses, below_c, IiwaKinematics.frames(g(poses, "arm_q")))
+    assert end.held.tolist() == [1, 1, 0]
+    assert end.inside.tolist() == [0, 1, 1]
+    check_placement_rewards(mdp, above, lifted, released, below_c, below_c, below_c)
+
+    # The endpoint earns placement immediately. The command cost starts one tick later.
+    entry = mdp._task_reward(above, action, lifted, below_c)
+    held = mdp._task_reward(lifted, action, lifted, below_c)
+    assert (entry - held).item() == pytest.approx(POLICY_DT * mdp.inside_hold_cost)
+    waiting = released.clone()
+    g(waiting, "stage").fill_(1)
+    assert mdp._task_reward(waiting, -action, released, below_c) > mdp._task_reward(
+        waiting, -action, waiting, below_c
+    )
+    shut = closed.clone()
+    g(shut, "slide_q").zero_()
+    g(shut, "object_position")[:, 0] -= native.CLOSED
+    g(shut, "previous_action").copy_(-action)
+    full, done = mdp.reward(shut, -action, shut, seated_c)
+    v_full = full.item() / (1 - SuperMimicConfig().gamma)
+    assert not done.any() and 0 < v_full < 10
+    print(f"drawer V_full={v_full:.9g}")
+
     before_lift, _ = mdp.reward(state, action, state, approach_c)
     hover, _ = mdp.reward(state, action, lifted, approach_c)
     before_release, _ = mdp.reward(lifted, -action, lifted, seated_c)
@@ -687,8 +717,8 @@ def test_stage_crossing_and_release_reward(mdp):
     value = hover.item() / (1 - SuperMimicConfig().gamma)
     assert hover >= before_lift and release >= before_release and close >= before_close
     assert gain >= 0.008 and 0 < value <= 4.5 and d_open > 0
-    assert early_slope.tolist() == pytest.approx([-0.05] * 2)
-    assert hold_slope.tolist() == pytest.approx([0.05, 0.05])
+    assert early_slope.tolist() == pytest.approx([-0.0125] * 2)
+    assert hold_slope.tolist() == pytest.approx([0.005] * 2)
     print(f"drawer 0->1={before_lift.item():.12g}/{hover.item():.12g} "
           f"1->2={before_release.item():.12g}/{release.item():.12g} "
           f"2->3={before_close.item():.12g}/{close.item():.12g} "

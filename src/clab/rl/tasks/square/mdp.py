@@ -45,9 +45,10 @@ class SquareShaping:
     carry_weight: float = 0.2
     centring_weight: float = 0.1
     release_radius: float = 0.01
-    early_release_penalty: float = 2.0
-    peg_hold_cost: float = 2.0
-    drop_release_bonus: float = 2.0
+    early_release_penalty: float = 0.5
+    peg_hold_cost: float = 0.2
+    drop_release_bonus: float = 0.5
+    threaded_weight: float = 0.45
     gripper_margin: float = 1.0
     action_bound_weight: float = 0.05
 
@@ -234,7 +235,7 @@ class SquareMDP(FreeObjectMDP):
                 0.2 * (reach + carried * distance_reward((obj - goal).norm(dim=-1)))
                 + self.shaping.carry_weight * carry * carried
                 + carried * (0.1 + 0.1 * alignment + self.shaping.centring_weight * centring)
-                + 0.25 * threaded_grad
+                + self.shaping.threaded_weight * threaded_grad
                 + 0.2 * (threaded * insertion + self._release_progress(opening, threaded))
             )
             + self._release_command_reward(s, a, c)

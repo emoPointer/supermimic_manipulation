@@ -24,6 +24,9 @@ class ShelfPlaceMDP(FreeObjectMDP):
     contacts = staticmethod(shelf_contact_margins)
     strict_margins = ("x", "y", "released")
     gate_widths = {"x": 0.01, "y": 0.01, "upright": 0.01, "linear_slow": 0.01, "angular_slow": 0.1}
+    early_release_penalty = 0.5
+    hold_cost = 0.2
+    placed_weight = 0.5
     # Thin wall gripped between tilted pads: the observed openings were
     # 9.35–10.87 mm on the table and 6.25–7.85 mm during carry.
     held_band = (0.004, 0.014)
@@ -85,9 +88,9 @@ class ShelfPlaceMDP(FreeObjectMDP):
         # goal's vertical position already compensates tilt at the 24 foot samples.
         foot_gap = obj[:, 2] - goal[:, 2] + shelf.PLACE_GAP
         x, y = cls._board_margins(pose)
-        above, below = foot_gap + shelf.HEIGHT_TOL, shelf.PLACE_GAP + 0.003 - foot_gap
+        above, below = foot_gap + shelf.HEIGHT_TOL, 0.015 - foot_gap
         upright = quat_matrix(quat)[:, 2, 2]
         margins = torch.stack((x, y, above, below), -1)
-        soft = torch.sigmoid(margins / 0.005).prod(-1) * torch.sigmoid(upright / 0.01)
+        soft = torch.sigmoid(margins / 0.01).prod(-1) * torch.sigmoid(upright / 0.01)
         hard = (x > 0) & (y > 0) & (above >= 0) & (below >= 0) & (upright > 0)
         return hard.to(obj.dtype) + (soft - soft.detach())

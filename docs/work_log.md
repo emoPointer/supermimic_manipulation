@@ -2485,3 +2485,27 @@ stubs. `torch.cuda.is_initialized()` was `False` at pytest exit.
 `uv run pytest -q -m "not gpu"` passed 362 tests with 21 deselected and
 24 warnings in 398.97 s using the same CPU isolation and one thread for
 OpenMP and OpenBLAS. `torch.cuda.is_initialized()` was `False` at exit.
+
+## 2026-12-12 · Closed-grasp placement rewards for six tasks
+
+The new boundary tests against `383304b` found that shelf place rejected a
+12 mm gap and the other five tasks lost reward on the first stationary
+closed command at the goal. Updated only imagined shaping for shelf place,
+knob turn, door open, mug hang, square and drawer. Drawer uses the endpoint
+seat test for placement credit and the previous state for command costs.
+
+With CUDA hidden, a private device tree, CUDA/NVML stubs and one OpenMP
+and OpenBLAS thread, the focused `uv run pytest -q -s -m "not gpu"` selection
+on placement and command gradients passed 12 tests. At 50 ms per step,
+all six had strictly increasing rewards for hovering closed, placed closed,
+commanding open and fully open. The placed closed action slope was +0.005015.
+Stationary returns at gamma 0.99 ranged from 1.2602 to 4.0149 for hovering
+and 4.0127 to 6.4805 for release. Drawer reached 7.7742 with the slide shut.
+A seeded CPU comparison (383304, 64 rows per task and dtype) against
+`383304b` gave zero maximum absolute change in BoxInBin and Banana rewards
+and pre-state, action and post-state gradients in float32 and float64.
+
+`uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"`
+passed 363 tests with 21 deselected and 24 warnings in 398.44 s.
+`torch.cuda.is_initialized()` was false at pytest shutdown and Python exit.
+No training or policy evaluation was run.
