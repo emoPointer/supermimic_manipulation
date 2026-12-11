@@ -182,14 +182,13 @@ def _category_ok(env, obj, category, contacts, start):
 
         return category_ok(env, category, contacts, start)
     entity = env.scene[obj].data
-    between = _between_pads(env, obj, contacts.pad_ids)
     if obj in ("knob", "cabinet"):
         stationary = _hinge_ok(env, obj, category, start)
     else:
         delta = entity.root_link_pos_w - start
         stationary = (
             delta.norm(dim=-1) < DRIFT_LIMIT
-            if category.condition == "pregrasp"
+            if category.condition in ("pregrasp", "approach")
             else delta[:, 2] > -DRIFT_LIMIT
         )
     if obj == "nut":
@@ -200,6 +199,9 @@ def _category_ok(env, obj, category, contacts, start):
         from clab.rl.tasks.mug_hang.binding import handle_threaded
 
         stationary &= handle_threaded(env)
+    if category.condition == "approach":
+        return stationary & (arm_term(env)._gripper_goal[:, 0] == 0) & ~robot_touches(env, obj)
+    between = _between_pads(env, obj, contacts.pad_ids)
     if category.condition == "pregrasp":
         return between & stationary & (arm_term(env)._gripper_goal[:, 0] == 0)
     return between & stationary & (contacts.touches == 3) & robot_touches(env, obj)

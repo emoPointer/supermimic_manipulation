@@ -44,7 +44,7 @@ def test_reset_cli_and_bank_categories(capsys):
         args = parser.parse_args(["--task", task, "--per-category", "1", "--out", "bank.pt"])
         assert args.task == task
         categories = categories_for(task)
-        assert len(categories) == (6 if task == "drawer" else 4)
+        assert len(categories) == {"box_in_bin": 5, "drawer": 6}.get(task, 4)
         assert all(category.phase for category in categories.values())
 
 
@@ -102,6 +102,18 @@ def test_environment_and_imagination(task, play, latency_steps):
         mdp = adapter.mdp
         state, context = adapter.read(obs)
         assert env.observation_manager.group_obs_dim["critic"] == (mdp.critic_dim,)
+        critic = mdp.critic_features(state, context, obs["actor"])
+        torch.testing.assert_close(obs["critic"], critic, rtol=0, atol=0)
+        edited = state.clone()
+        mdp.state.get(edited, "clock").add_(90)
+        torch.testing.assert_close(mdp.critic_features(edited, context, obs["actor"]), critic, rtol=0, atol=0)
+        if task != "drawer":
+            mdp.state.get(edited, "success_count").add_(1)
+            change = mdp.critic_features(edited, context, obs["actor"]) - critic
+            assert change.ne(0).sum(dim=-1).tolist() == [1, 1]
+            assert change.sum(dim=-1).tolist() == [1.0, 1.0]
+        print(f"{task} play={play} latency={latency_steps} critic_width={mdp.critic_dim} "
+              "env_critic_delta_max=0 clock_delta_max=0")
         error = adapter.validate_observation(state, context, obs["actor"])
         if 1 in latency_steps:
             latency = mdp.context.get(context, "latency")[:, 0].bool()
@@ -117,7 +129,7 @@ def test_environment_and_imagination(task, play, latency_steps):
             assert torch.isfinite(reward).all() and not (terminated | truncated).any()
             assert not adapter.step_overflow.any()
             state, context = adapter.read(obs)
-            torch.testing.assert_close(mdp.critic_features(state, context, obs["actor"]), obs["critic"])
+            torch.testing.assert_close(mdp.critic_features(state, context, obs["actor"]), obs["critic"], rtol=0, atol=0)
             error = max(error, adapter.validate_observation(state, context, obs["actor"]))
             if play:
                 rebuilt = mdp.advance_obs(history, state, issued, context)

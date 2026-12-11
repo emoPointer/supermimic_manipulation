@@ -83,7 +83,7 @@ def test_held_out_policy(task, monkeypatch, tmp_path):
     ])
     held = [
         (1, category, data["meta"]["seeds"][i] if category == 0 else i)
-        for i in range(2) for category in range(5)
+        for i in range(2) for category in range(1 + len(data["categories"]))
     ]
     protocol = [(horizon, 0, 10_000_000 + i) for horizon in (1, 2) for i in range(2)]
     assert starts == held + protocol

@@ -58,7 +58,7 @@ def test_easy_task_training_binding(task, state_dim, context_dim, delta_dim):
         post = adapter.post_step()
         assert not (terminated | truncated).any() and reward.isfinite().all()
         assert (mdp.state_dim, mdp.context_dim, mdp.delta_dim) == (state_dim, context_dim, delta_dim)
-        assert observed["critic"].shape == (2, state_dim + context_dim + 255)
+        assert observed["critic"].shape == (2, state_dim - 1 + context_dim + 255)
         assert adapter.validate_observation(post, context, observed["actor"]) <= 1e-5
         rebuilt = mdp.integrate(state, mdp.targets(state, post), action, context)
         torch.testing.assert_close(rebuilt, post, atol=1e-5, rtol=0)
@@ -103,7 +103,7 @@ def test_training_boundary(cell):
     observations = env.get_observations()
     assert arm.controller.dtype == (torch.float64 if play else torch.float32)
     assert observations["actor"].shape == (4, 255)
-    assert observations["critic"].shape[-1] == 506
+    assert observations["critic"].shape[-1] == 505
     assert torch.equal(observations["critic"][:, -255:], observations["actor"])
     clean = actor_observation(env, "box_in_bin")
     newest = observations["actor"][:, -51:]

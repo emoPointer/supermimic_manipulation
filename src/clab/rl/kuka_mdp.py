@@ -187,7 +187,8 @@ class KukaMDP:
         model_fields = tuple(self.state.widths.items())[: -len(_BOOKKEEPING)]
         self.input = Fields((*model_fields, *COMMAND_FIELDS, *context_fields.widths.items()))
         self.input_dim = self.input.size
-        self.critic_dim = self.state_dim + self.context_dim + self.obs_dim
+        self._clock = self.state.slices["clock"]
+        self.critic_dim = self.critic_width(self.context_dim)
         self.error_floor = torch.full((self.delta_dim,), 1e-2)
         for name in self.delta.slices.keys() & {"object_position", "object_rotation", "hinge_q"}:
             self.error_floor[self.delta.slices[name]] = 1e-3
@@ -333,8 +334,12 @@ class KukaMDP:
     def advance_obs(self, obs, s1, a, c):
         return torch.cat((obs[..., self.frame_dim:], self.observe(s1, c)), -1)
 
+    @classmethod
+    def critic_width(cls, context_dim):
+        return cls.state_dim - 1 + context_dim + cls.obs_dim
+
     def critic_features(self, s, c, obs):
-        return torch.cat((s, c, obs), -1)
+        return torch.cat((s[..., :self._clock.start], s[..., self._clock.stop:], c, obs), -1)
 
     @staticmethod
     def _gate(margin, scale=0.01):

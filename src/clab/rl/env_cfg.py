@@ -84,14 +84,6 @@ def _workspace_cost(env):
     return torch.relu(1 - margins / 0.03).square().sum(-1)
 
 
-def _latency_critic_observation(env, task_name):
-    features = terms.critic_observation(env, task_name)
-    if not hasattr(env, "termination_manager"):
-        # The manager probes the width before episode context can be captured.
-        return torch.nn.functional.pad(features, (0, 1))
-    return features
-
-
 def make_train_env_cfg(
     task_name: str,
     num_envs: int = 1,
@@ -151,7 +143,6 @@ def make_train_env_cfg(
         )
     events["prepare_layout_pool"] = EventTermCfg(func=prepare_layout_pool, mode="startup")
     events["maintain_layout_pool"] = EventTermCfg(func=maintain_layout_pool, mode="step")
-    critic = _latency_critic_observation if 1 in latency_steps else terms.critic_observation
     amplitude = measurements.noise
     frame = ObservationTermCfg(
         func=terms.actor_observation,
@@ -169,7 +160,7 @@ def make_train_env_cfg(
             "critic": ObservationGroupCfg(
                 terms={
                     "features": ObservationTermCfg(
-                        func=critic, params={"task_name": task.name}
+                        func=terms.critic_observation, params={"task_name": task.name}
                     )
                 }
             ),

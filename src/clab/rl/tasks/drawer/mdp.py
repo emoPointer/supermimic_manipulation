@@ -130,7 +130,6 @@ class DrawerMDP(KukaMDP):
         )
         self.input = Fields((*_MODEL, *COMMAND_FIELDS, *self.context.widths.items()))
         self.input_dim = self.input.size
-        self.critic_dim = self.critic_state_dim + self.context_dim + self.obs_dim
         self.error_floor[self.delta.slices["slide_q"]] = 1e-3
         self.outside_release_penalty = outside_release_penalty
         self.inside_hold_cost = inside_hold_cost
@@ -152,6 +151,10 @@ class DrawerMDP(KukaMDP):
             ),
             dim=-1,
         )
+
+    @classmethod
+    def critic_width(cls, context_dim):
+        return cls.critic_state_dim + context_dim + cls.obs_dim
 
     def critic_features(self, s, c, obs):
         return torch.cat((s[..., : self.critic_state_dim], c, obs), dim=-1)

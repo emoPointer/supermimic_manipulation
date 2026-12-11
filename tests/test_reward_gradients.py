@@ -93,7 +93,10 @@ def test_hold_before_placement(pinch):
     reward, slope = command_slopes(mdp, s, s, c, (-0.5, 0.5))
     assert slope.tolist() == pytest.approx([-0.05, -0.05])
     assert (reward[0] - reward[1]).item() == pytest.approx(0.10)
-    assert 0 < reward[0] / (1 - SuperMimicConfig().gamma) < 10
+    v_hover = reward[0].item() / (1 - SuperMimicConfig().gamma)
+    if mdp.task == "box_in_bin":
+        print(f"box_in_bin stationary pinch V_hover={v_hover:.12g}")
+    assert 0 < v_hover < 10
 
 
 @pytest.mark.parametrize("slipped", [False, True], ids=["held", "slipped"])
@@ -157,3 +160,60 @@ def test_pre_grasp_is_free_to_close(pinch):
     reward, slope = command_slopes(mdp, s, s, c, (-0.5, 0.5))
     torch.testing.assert_close(reward[0], reward[1], atol=0, rtol=0)
     assert slope.tolist() == pytest.approx([0.0, 0.0], abs=1e-8)
+
+
+@pytest.mark.parametrize(("dx", "dz", "angle_deg", "z_sign"), [
+    (0.15, 0.0, 0.0, 1),
+    (0.0, 0.08, 0.0, -1),
+    (0.20, 0.0, 50.0, 0),
+], ids=["lift-before-traverse", "descend-when-aligned", "turn-from-afar"])
+def test_box_reaching_gradients(gripper, dx, dz, angle_deg, z_sign):
+    binding = TASK_BINDINGS["box_in_bin"]
+    mdp = binding.mdp(gripper, Fields(binding.context_fields))
+    s = torch.zeros(1, mdp.state_dim, dtype=torch.float64)
+    c = torch.zeros(1, mdp.context_dim, dtype=s.dtype)
+    mdp.state.get(s, "arm_q").copy_(s.new_tensor(HOME_POSE_DEG).deg2rad())
+    mdp.state.get(s, "object_position").copy_(s.new_tensor((0.5, 0.0, 0.0505)))
+    mdp.state.get(s, "object_rotation").copy_(matrix_to_six(torch.eye(3, dtype=s.dtype)))
+    mdp.context.get(c, "fixture_position").copy_(s.new_tensor((0.5, 0.3, 0.0)))
+    mdp.context.get(c, "fixture_rotation").copy_(matrix_to_six(torch.eye(3, dtype=s.dtype)))
+    grasp, grasp_R = mdp._grasp_pose(s)
+    z = s.new_tensor(dz, requires_grad=True)
+    angle = s.new_tensor([angle_deg]).deg2rad().requires_grad_()
+    tcp = grasp + torch.stack((z.new_tensor(dx), z.new_zeros(()), z))
+    tcp_R = rotation_z(angle) @ grasp_R
+    action = s.new_tensor([[0, 0, 0, 0, 0, 0, 1]])
+    reward = mdp._reward_at_pose(s, action, s, c, (tcp, tcp_R), mdp._geometry(s), mdp._placed(s, c))
+    d_z, d_angle = torch.autograd.grad(reward.sum(), (z, angle))
+    print(f"dx={dx} dz={dz} angle_deg={angle_deg} dR_dz={d_z.item():.12g} "
+          f"dR_dangle={d_angle.item():.12g}")
+    if z_sign:
+        assert z_sign * d_z > 0
+    else:
+        # The full rotational action is 0.1 rad. Compare with the shared
+        # action and action-rate gradients for half a unit of correction from zero.
+        assert -0.1 * d_angle > 2 * 0.5 * POLICY_DT * (1e-4 + 1e-3)
+
+
+@pytest.mark.parametrize("pinch", ["box_in_bin"], indirect=True)
+def test_box_grasp_distinguishes_an_edge_pinch_from_a_top_touch(pinch):
+    mdp, state, _ = pinch
+    centred, high, top, empty, open_hand = state.repeat(5, 1).split(1)
+    mdp.state.get(high, "object_position")[:, 2] -= 0.038
+    mdp.state.get(empty, "object_position")[:, 0] += 0.2
+    mdp.state.get(open_hand, "gripper_q").zero_()
+
+    # The distal pads enter the top by 0.25 mm without pinching the sides.
+    pads, rotation, half = mdp._pads(mdp._geometry(top))
+    distal_low = pads[:, ::2, 2] - (rotation[:, ::2, 2].abs() * half[::2]).sum(-1)
+    box_height = mdp.state.get(top, "object_position")[:, 2]
+    box_height.copy_(distal_low.amax(-1) - 0.0505 + 0.00025)
+
+    batch = torch.cat((centred, high, top, empty, open_hand)).requires_grad_()
+    held, opening = mdp._grasp(batch)
+    assert held.tolist() == [1, 1, 0, 0, 0]
+    assert (opening[:4] > 0.043).all() and (opening[:4] < 0.047).all()
+    assert opening[-1] > 0.047
+    (grad,) = torch.autograd.grad(held[1], batch)
+    assert torch.isfinite(grad).all()
+    assert mdp.state.get(grad, "object_position")[1, 2].abs() > 0

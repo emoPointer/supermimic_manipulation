@@ -54,7 +54,7 @@ def test_latency_off_matches_native_command_and_dimensions():
         env.reset()
         adapter, arm = KukaAdapter(env), arm_term(env)
         mdp = adapter.mdp
-        assert (mdp.state_dim, mdp.context_dim, mdp.input_dim, mdp.critic_dim) == (91, 160, 262, 506)
+        assert (mdp.state_dim, mdp.context_dim, mdp.input_dim, mdp.critic_dim) == (91, 160, 262, 505)
         assert (mdp.obs_dim, mdp.delta_dim) == (255, 63)
         assert "latency" not in mdp.context.slices and "latency_steps" not in mdp.contract()
         for action in (torch.linspace(-2, 2, 14).reshape(2, 7), torch.ones(2, 7)):
@@ -90,7 +90,7 @@ def test_latency_real_and_imagined_commands(grasp_bank, latency_steps, play):
         state, context = adapter.read(obs)
         obs_error = adapter.validate_observation(state, context, obs["actor"])
         torch.testing.assert_close(mdp.context.get(context, "latency")[:, 0], flags.float())
-        assert (mdp.state_dim, mdp.context_dim, mdp.input_dim, mdp.critic_dim) == (91, 161, 263, 507)
+        assert (mdp.state_dim, mdp.context_dim, mdp.input_dim, mdp.critic_dim) == (91, 161, 263, 506)
         pending = torch.zeros(4, 7)
         pending[:, 6] = -torch.tensor(categories)
         generator = torch.Generator().manual_seed(629)

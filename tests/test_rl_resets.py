@@ -105,8 +105,9 @@ def test_live_bank_and_partial_resets(tmp_path):
         for _ in range(1000):
             event(env, torch.arange(env.num_envs), **params)
             counts += torch.bincount(categories, minlength=event.num_categories)
-        # 3,000 independently drawn rows; 5 binomial standard deviations around 600.
-        assert ((counts - 600).abs() < 110).all()
+        # 3,000 independently drawn rows across six categories, including the live reset.
+        assert len(counts) == 6
+        assert ((counts - 500).abs() < 105).all()
     finally:
         env.close()
 

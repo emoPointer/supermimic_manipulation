@@ -29,11 +29,13 @@ def critic_observation(env, task_name):
     # mjlab infers the dimension before assigning the observation and termination managers.
     if not hasattr(env, "termination_manager"):
         task = TASK_BINDINGS[task_name]
-        width = task.mdp.state.size + sum(w for _, w in task.context_fields) + task.mdp.obs_dim
+        context_dim = sum(w for _, w in task.context_fields)
+        context_dim += int(1 in env.cfg.actions["arm"].latency_steps)
+        width = task.mdp.critic_width(context_dim)
         return torch.zeros(env.num_envs, width, device=env.device)
     state, context = capture_state(env)
     history = env.observation_manager._group_obs_term_history_buffer["actor"]["frame"].buffer
-    return torch.cat((state, context, history.flatten(1)), -1)
+    return env._kuka_mdp_capture.mdp.critic_features(state, context, history.flatten(1))
 
 
 class TrainingSuccess(NativeSuccessHold):

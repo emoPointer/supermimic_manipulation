@@ -199,11 +199,14 @@ class KukaAdapter:
 
     def read(self, observations=None):
         if observations is not None:
-            # mjlab packed these exact measurements after the last step/reset.
+            # Keep the exact measurements from the last step/reset. The
+            # clock is needed for replay but is absent from the critic.
             state, context, _ = observations["critic"].split(
-                (self.mdp.state_dim, self.mdp.context_dim, self.mdp.obs_dim), -1
+                (self.mdp.state_dim - 1, self.mdp.context_dim, self.mdp.obs_dim), -1
             )
-            return state, context
+            clock = self.env.episode_length_buf[:, None].to(state)
+            i = self.mdp.state.slices["clock"].start
+            return torch.cat((state[..., :i], clock, state[..., i:]), -1), context
         return capture_state(self.env)
 
     @property

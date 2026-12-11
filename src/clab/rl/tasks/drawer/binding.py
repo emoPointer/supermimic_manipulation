@@ -21,7 +21,7 @@ from clab.rl.reset_validation import DRIFT_LIMIT, HoldContacts
 from clab.rl.resets import ResetFromBank
 from clab.rl.tasks.drawer import TASK_BINDING
 from clab.rl.tasks.drawer.geometry import PROCESS_FIELDS, PROCESS_OBS_DIM
-from clab.rl.tasks.drawer.mdp import DrawerMDP, advance_process
+from clab.rl.tasks.drawer.mdp import advance_process
 from clab.tasks.drawer import task as native
 
 # End-of-phase boundaries. Order preserves the original Drawer curriculum.
@@ -195,9 +195,7 @@ def _process_frame(env):
 
 def _critic_observation(env, task_name):
     if not hasattr(env, "termination_manager"):
-        width = DrawerMDP.critic_state_dim + sum(w for _, w in TASK_BINDING.context_fields)
-        width += int(1 in env.cfg.actions["arm"].latency_steps)
-        return torch.zeros(env.num_envs, width + DrawerMDP.obs_dim, device=env.device)
+        return terms.critic_observation(env, task_name)
     state, context = capture_state(env)
     history = env.observation_manager._group_obs_term_history_buffer["actor"]["frame"].buffer
     actor = torch.cat((history.flatten(1), _process_frame(env)), -1)
