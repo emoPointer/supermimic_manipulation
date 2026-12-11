@@ -12,12 +12,15 @@ from clab.cell.control import POLICY_DT
 from clab.cell.names import HOME_POSE_DEG
 from clab.cell.robot import robot_spec
 from clab.env.task import rotation_z
+from clab.rl import task_geometry as geometry
 from clab.rl.articulated_mdp import ArticulatedMDP
 from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.task_geometry import imagined_grasp_angle
 from clab.rl.tasks import TASK_BINDINGS
 from clab.rl.tasks.banana.geometry import banana_success_margins, banana_surface_gap
+from clab.rl.tasks.box_in_bin import geometry as box_geometry
+from clab.rl.tasks.box_in_bin import mdp as box_mdp
 from clab.rl.tasks.box_in_bin.mdp import _BOX_WIDTH, BoxInBinMDP
 from clab.rl.tasks.knob_turn.geometry import knob_goal
 from clab.tasks.banana import task as banana
@@ -83,6 +86,120 @@ def make_pinch(task, gripper):
         body.add_(tcp - grasp_position(mdp, s, c))
     torch.testing.assert_close(grasp_position(mdp, s, c), tcp, atol=1e-6, rtol=0)
     return mdp, s, c
+
+
+def _dense_pad_gaps(pads, pose, boxes, mesh_face_gaps=None, *, aligned=False):
+    """Pre-chunking reference, with every probe/piece pair on the backward tape."""
+    pos, rotation, extents = pads
+    obj, rot = pose
+    centre, half, local = boxes
+    centres = obj[:, None] + centre @ rot.mT
+    axes = rot[:, None] if aligned else rot[:, None] @ local
+    inv = rotation.mT[:, :, None]
+    delta = (inv @ (centres[:, None] - pos[:, :, None]).unsqueeze(-1)).squeeze(-1)
+    gap = geometry._obb_pair_gap(delta, inv @ axes[:, None], extents[:, None], half)
+    if mesh_face_gaps is not None:
+        gap = torch.maximum(gap, mesh_face_gaps)
+    return gap.amin(-1)
+
+
+def _check_pad_results(label, actual, expected, atol):
+    errors = []
+    for value, reference in zip(actual, expected, strict=True):
+        assert value.isfinite().all()
+        torch.testing.assert_close(value, reference, rtol=0, atol=atol)
+        errors.append((value - reference).abs().max().item())
+    print(label, "max absolute errors", errors)
+
+
+def test_pad_sat_tape(monkeypatch):
+    """Only the winning piece should enter the backward pass above 32 pairs."""
+    calls = []
+    sat = geometry._obb_pair_gap
+
+    def record(delta, *args):
+        calls.append((torch.is_grad_enabled(), tuple(delta.shape)))
+        return sat(delta, *args)
+
+    monkeypatch.setattr(geometry, "_obb_pair_gap", record)
+    pads = torch.zeros(2, 4, 3), torch.eye(3).expand(2, 4, 3, 3), torch.ones(4, 3) * 0.01
+    pose = torch.zeros(2, 3, requires_grad=True), torch.eye(3).expand(2, 3, 3)
+    geometry.pad_gaps_at_pose(pads, pose, geometry.part_boxes("banana", "banana"))
+    assert calls == [(True, (2, 4, 8, 3))]
+    calls.clear()
+    geometry.pad_gaps_at_pose(pads, pose, geometry.part_boxes("shelf_place", "bowl"))
+    assert calls == [(False, (2, 4, n, 3)) for n in (8, 8, 8, 8, 5)] + [(True, (2, 4, 3))]
+
+
+@pytest.mark.parametrize("scene", ["bowl", "rotated", "aligned"])
+@pytest.mark.parametrize("mesh", [False, True])
+def test_pad_piece_gradients(scene, mesh):
+    rng = torch.Generator().manual_seed(148)
+
+    def random(*shape):
+        return torch.randn(*shape, generator=rng)
+
+    aligned = scene == "aligned"
+    if scene == "bowl":
+        boxes = geometry.part_boxes("shelf_place", "bowl")
+        assert len(boxes[0]) == 37
+    else:
+        axes = torch.eye(3).expand(11, 3, 3) if aligned else geometry.quat_matrix(random(11, 4))
+        boxes = 0.04 * random(11, 3), 0.01 * random(11, 3).abs(), axes
+    obj = 0.02 * random(5, 3)
+    rot = geometry.quat_matrix(random(5, 4))
+    pos = 0.05 * random(5, 4, 3)
+    rotation = geometry.quat_matrix(random(5, 4, 4))
+    pads = pos, rotation, 0.01 * random(4, 3).abs()
+    faces = 0.05 * random(5, 4, len(boxes[0])) if mesh else None
+    inputs = (obj, rot, pos, rotation) + ((faces,) if mesh else ())
+    for t in inputs:
+        t.requires_grad_()
+
+    def evaluate(fn):
+        gap = fn(pads, (obj, rot), boxes, faces, aligned=aligned)
+        return gap.detach(), *torch.autograd.grad(gap.sum(), inputs)
+
+    reference = evaluate(_dense_pad_gaps)
+    compiled = torch.compile(
+        geometry.pad_gaps_at_pose, backend="aot_eager", fullgraph=True, dynamic=False
+    )
+    _check_pad_results(f"{scene} {mesh=} eager", evaluate(geometry.pad_gaps_at_pose), reference, 1e-6)
+    _check_pad_results(f"{scene} {mesh=} compiled", evaluate(compiled), reference, 1e-6)
+
+
+@pytest.mark.parametrize("task", ["shelf_place", "box_in_bin", "banana"])
+def test_pad_imagination_gradients(task, gripper, monkeypatch):
+    mdp, initial, context = make_pinch(task, gripper)
+    tcp, rot = IiwaKinematics.tcp_pose(mdp.state.get(initial, "arm_q"))
+    mdp.state.get(initial, "setpoint_position").copy_(tcp)
+    mdp.state.get(initial, "setpoint_rotation").copy_(matrix_to_six(rot))
+    rng = torch.Generator().manual_seed(4096)
+    weight = 0.0001 * torch.randn(mdp.input_dim, mdp.delta_dim, generator=rng)
+    steps = 16 if task == "shelf_place" else 1
+    actions = torch.randn(steps, 2, 7, generator=rng, requires_grad=True)
+    initial = initial.repeat(2, 1).requires_grad_()
+    context = context.repeat(2, 1)
+
+    def rollout():
+        s = initial
+        obs = mdp.observe(s, context).repeat(1, 5)
+        rewards = []
+        for action in actions:
+            features, command, tendon = mdp.command_inputs(s, action, context)
+            s, reward, done, obs = mdp.imagine_endpoint(
+                s, action, context, obs, features @ weight, command, tendon
+            )
+            assert not done.any()
+            rewards.append(reward)
+        assert obs.isfinite().all() and s.isfinite().all()
+        rewards = torch.stack(rewards)
+        return rewards.detach(), *torch.autograd.grad(rewards.sum(), (initial, actions))
+
+    actual = rollout()
+    for module in (geometry, box_geometry, box_mdp):
+        monkeypatch.setattr(module, "pad_gaps_at_pose", _dense_pad_gaps)
+    _check_pad_results(task, actual, rollout(), 1e-6 if task == "shelf_place" else 0)
 
 
 def command_slopes(mdp, pre, post, c, commands):

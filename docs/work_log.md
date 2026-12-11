@@ -2509,3 +2509,27 @@ and pre-state, action and post-state gradients in float32 and float64.
 passed 363 tests with 21 deselected and 24 warnings in 398.44 s.
 `torch.cuda.is_initialized()` was false at pytest shutdown and Python exit.
 No training or policy evaluation was run.
+
+## 2026-12-12 · Bound SAT autograd storage for imagined pad gaps
+
+Above 32 probe/piece pairs, `pad_gaps_at_pose` searches eight pieces at a time
+without gradients, including mesh refinements, then differentiates one pair per
+probe. At most 32 pairs retain dense `amin`. In a symmetric tie at 36 pairs,
+`argmin` selected the first piece, preserving the gap but changing the probe's
+x derivative from 0 (shared gradient) to -1. At 32 pairs both gave 0.
+
+On 64 CPU rows of four pads against 37 bowl pieces, a
+`saved_tensors_hooks` probe against `d7c1089` measured unique saved storage of
+7,181,280 → 190,688 bytes eager and 5,684,704 → 162,016 bytes with AOT eager.
+Neither optimized run saved a tensor starting with (64, 4, 37).
+
+`uv run pytest -q -s tests/test_reward_gradients.py -k 'pad_sat or pad_piece or pad_imagination'`
+passed 10 tests. Eager and static fullgraph AOT eager matched dense gaps exactly
+and gradients within 2.99e-8 on the bowl and synthetic unions. Reward, initial
+state gradient and action gradient errors were zero for 16 shelf steps and one
+step each of BoxInBin and Banana. No GPU memory or training run was measured.
+
+With CUDA hidden, a private device tree and one OpenMP and OpenBLAS thread,
+`uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"` passed
+373 tests with 21 deselected and 25 warnings in 489.35 s.
+`torch.cuda.is_initialized()` was false at pytest shutdown and Python exit.

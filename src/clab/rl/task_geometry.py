@@ -167,6 +167,31 @@ def pad_gaps_at_pose(pads, pose, boxes, mesh_face_gaps=None, *, aligned=False):
     obj_pos, rot = pose
     centre, half, local_rot = boxes
     centres = obj_pos[:, None] + centre @ rot.transpose(-1, -2)
+    if pad_pos.shape[1] * half.shape[0] > 32:
+        # Keep the 15-axis SAT tape for just one piece per probe across the rollout.
+        with torch.no_grad():
+            distances = []
+            inv = pad_rot.mT[:, :, None]
+            for k in range(0, half.shape[0], 8):
+                chunk = slice(k, k + 8)
+                axes = rot[:, None] if aligned else rot[:, None] @ local_rot[chunk]
+                offset = centres[:, None, chunk] - pad_pos[:, :, None]
+                delta = (inv @ offset.unsqueeze(-1)).squeeze(-1)
+                gap = _obb_pair_gap(delta, inv @ axes[:, None], pad_half[:, None], half[chunk])
+                if mesh_face_gaps is not None:
+                    gap = torch.maximum(gap, mesh_face_gaps[..., chunk])
+                distances.append(gap)
+            piece = torch.cat(distances, dim=-1).argmin(-1)
+
+        row = torch.arange(obj_pos.shape[0], device=obj_pos.device)[:, None]
+        selected = centres[row, piece]
+        axes = rot[:, None] if aligned else rot[:, None] @ local_rot[piece]
+        delta = (pad_rot.mT @ (selected - pad_pos).unsqueeze(-1)).squeeze(-1)
+        gap = _obb_pair_gap(delta, pad_rot.mT @ axes, pad_half, half[piece])
+        if mesh_face_gaps is not None:
+            gap = torch.maximum(gap, mesh_face_gaps.gather(-1, piece[..., None]).squeeze(-1))
+        return gap
+
     # With identity local rotations, all pieces share the same 15 SAT axes.
     part_rot = rot[:, None] if aligned else rot[:, None] @ local_rot
     # Work in each probe frame: its three face normals are the coordinate axes.
