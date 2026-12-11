@@ -5,15 +5,18 @@ Run with CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 and
 in iiwa_link_0, rotations use radians, and a tick is 50 ms.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.utils.lab_api.math import matrix_from_quat
 
 from clab.cell import names
-from clab.cell.control import imp_action_cfg
+from clab.cell.control import POLICY_DT, imp_action_cfg
 from clab.cell.robot import robot_spec
 from clab.env.make import reset_episodes
+from clab.env.task import rotation_z
 from clab.expert import top_down
 from clab.rl.control import TrainImpActionCfg
 from clab.rl.env_cfg import make_train_env_cfg
@@ -121,21 +124,24 @@ def test_pod_opening_boundaries_and_grasp_gradient():
     # Four pad centres as two opposed jaws, 2 mm tall either side of their midplane.
     pads = torch.tensor(
         [(0, -0.025, 0.002), (0, -0.025, -0.002), (0, 0.025, 0.002), (0, 0.025, -0.002)]
-    ).expand(4, -1, -1)
+    ).expand(5, -1, -1)
     low, high = geometry.HELD_BAND
     opening = torch.tensor(
-        [high - 0.0001, high + 0.004, low - 0.004, (low + high) / 2], requires_grad=True
+        [high - 0.0001, high + 0.004, 0.030, 0, (low + high) / 2], requires_grad=True
     )
-    pod = torch.zeros(4, 3)
+    pod = torch.zeros(5, 3)
     # Still between the jaws and within grasp_radius, but only one jaw reaches the pod.
     pod[-1, 1] = 0.012
-    pad_rot = torch.eye(3).expand(4, 4, 3, 3)
+    pad_rot = torch.eye(3).expand(5, 4, 3, 3)
     pad_half = torch.tensor((0.008, 0.003, 0.005)).expand(4, -1)
-    grasp = geometry.pod_grasp(pod, torch.eye(3).expand(4, -1, -1), (pads, pad_rot, pad_half), opening)
-    assert grasp.tolist() == [1, 0, 0, 0]
+    grasp, between = geometry.pod_grasp(
+        pod, torch.eye(3).expand(5, -1, -1), (pads, pad_rot, pad_half), opening
+    )
+    assert grasp.tolist() == [1, 0, 1, 0, 0]
+    assert between.all()
     (grad,) = torch.autograd.grad(grasp.sum(), opening)
     assert torch.isfinite(grad).all()
-    assert grad[0] < 0 and grad[1] < 0 and grad[2] > 0
+    assert grad[0] < 0 and grad[1] < 0 and grad[2] == 0 and grad[3] > 0
 
 
 def test_native_final_candidate_and_consecutive_hold(mdp):
@@ -688,3 +694,47 @@ def test_stage_crossing_and_release_reward(mdp):
           f"2->3={before_close.item():.12g}/{close.item():.12g} "
           f"gain={gain:.12g} V_hover={value:.12g} "
           f"dR/d_open={d_open.item():.12g} grip={early_slope[0].item():.12g}/{hold_slope[0].item():.12g}")
+
+
+def test_held_and_aligned_drawer_reach(mdp):
+    s, c = _states(mdp, 1)
+    g = mdp.state.get
+    q, hinges = g(s, "arm_q"), g(s, "gripper_q")
+    hinges.copy_(s.new_tensor((0.37, 0, 0.37, -0.37) * 2))
+    hand = mdp.gripper(q, hinges)
+    pod = g(s, "object_position")
+    pod.copy_(hand.geom_position[:, list(mdp.gripper.pad_box_indices)].mean(1))
+    g(s, "pod_z0").copy_(pod[:, 2:])
+    end = mdp._endpoint(s, c, IiwaKinematics.frames(q))
+    assert end.held.item() == 1 and end.between.item()
+    grasp, rot = geometry.drawer_grasp_pose(end.pod, end.fixture_rotation)
+    a = s.new_tensor([[0, 0, 0, 0, 0, 0, -0.5]])
+
+    # Stage zero has no lift credit in this pose. The pre-state close command is free.
+    def reach(tcp, endpoint):
+        return mdp._shaping(s, a, s, tcp, endpoint) / (s.new_tensor(0.2) * POLICY_DT)
+
+    offset = s.new_tensor([0.003, 0, 0.004], requires_grad=True)
+    yaw = s.new_tensor([0.04], requires_grad=True)
+    value = reach((grasp + offset, rotation_z(yaw) @ rot), end)
+    torch.testing.assert_close(value, torch.ones_like(value), atol=0, rtol=0)
+    dz, dyaw = torch.autograd.grad(value.sum(), (offset, yaw))
+    assert (dz == 0).all() and (dyaw == 0).all()
+
+    near_z = s.new_tensor(0.002, requires_grad=True)
+    aligned = grasp + near_z * s.new_tensor((0, 0, 1)), rot
+    for width in (geometry.HELD_BAND[1] + 0.001, geometry.HELD_BAND[1] - 0.003):
+        opening = s.new_tensor([width], requires_grad=True)
+        empty = replace(end, opening=opening, held=torch.zeros_like(end.held))
+        ready = reach(aligned, empty)
+        expected = 0.5 + 0.25 * (
+            2 - torch.tanh(s.new_tensor(0.002 / 0.10))
+            - torch.tanh(s.new_tensor(0.002 / mdp.far_reaching_scale))
+        )
+        torch.testing.assert_close(ready, expected.expand_as(ready))
+        (slope,) = torch.autograd.grad(
+            ready.sum(), opening, allow_unused=True, materialize_grads=True
+        )
+        assert slope.item() == 0
+        closed_beside = replace(empty, opening=torch.zeros_like(opening), between=~end.between)
+        torch.testing.assert_close(reach(aligned, closed_beside), ready * 0.25)

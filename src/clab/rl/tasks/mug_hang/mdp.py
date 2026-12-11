@@ -80,12 +80,9 @@ class MugHangMDP(FreeObjectMDP):
 
     def _grasp_from_hand(self, pose, hand):
         opening = self.gripper.opening(hand)
-        low, high = self.held_band
-        # Recover a fully squeezed hand from below the band. Once it holds material,
-        # only the upper edge supplies a width derivative: opening can lose the grip.
-        above_low = torch.where(opening < low, self._gate(opening - low, 0.002), 1.0)
-        closed = above_low * self._gate(high - opening, 0.002)
-        return closed * mug_pad_grasp(self._pads(hand), *pose[:2]), opening
+        closed = self._closed_on_object(opening, self.held_band[1], floor=0.001)
+        material = mug_pad_grasp(self._pads(hand), *pose[:2])
+        return closed * material, opening, material
 
     def candidate_margins(self, s, c):
         pose = self._pose(s, c)
@@ -104,10 +101,11 @@ class MugHangMDP(FreeObjectMDP):
         goal, _ = self._goal(pose)
         placed_grad = self._landing(pose, goal)
         placed = placed_grad.detach()
-        holding, opening = self._grasp_from_hand(pose, hand)
+        holding, opening, material = self._grasp_from_hand(pose, hand)
         open_hand = self._gate(opening - self.held_band[1], 0.002)
+        closing = ((tcp - grasp).norm(dim=-1) < 0.025) & (material > 0.5)
         reaching = self._approach_reaching(
-            tcp, tcp_rotation, grasp, grasp_rotation, open_hand, holding, placed
+            tcp, tcp_rotation, grasp, grasp_rotation, open_hand, holding, placed, closing=closing
         )
         # Threading preserves transport and carry credit through the release. Only the
         # opening term should depend on the fingers once the branch is through the handle.

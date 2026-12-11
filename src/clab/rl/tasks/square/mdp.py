@@ -111,12 +111,12 @@ class SquareMDP(FreeObjectMDP):
         return terms["threaded"] & terms["height"] & terms["tilt"]
 
     def _grasp(self, s, pose):
-        return self._grasp_from_hand(pose, self._hand(s))
+        return self._grasp_from_hand(pose, self._hand(s))[:2]
 
     def _grasp_from_hand(self, pose, hand):
         opening = self.gripper.opening(hand)
         material = square_pad_grasp(self._pads(hand), *pose[:2])
-        return material * self._band(opening, *self.held_band, 0.002), opening
+        return material * self._closed_on_object(opening, self.held_band[1]), opening, material
 
     def candidate_margins(self, s, c):
         return self._margins_at_pose(s, self._pose(s, c), self._hand(s))
@@ -153,7 +153,7 @@ class SquareMDP(FreeObjectMDP):
         with torch.no_grad():
             pose = self._pose(s, c)
             (tcp, _), hand = self._tcp_and_hand(s)
-            held, _ = self._grasp_from_hand(pose, hand)
+            held, _, _ = self._grasp_from_hand(pose, hand)
             threaded = square_threaded(square_success_margins(*pose))
             relative = quat_apply_inverse(pose[3], pose[0] - pose[2])
             over_peg = relative[:, :2].norm(dim=-1) < self.shaping.release_radius
@@ -201,9 +201,12 @@ class SquareMDP(FreeObjectMDP):
             * torch.sigmoid(margins["thread_hole"] / 0.002)
         )
         threaded_grad = threaded + (soft - soft.detach())
-        held, opening = self._grasp_from_hand(pose, hand)
+        held, opening, material = self._grasp_from_hand(pose, hand)
         open_hand = self._gate(opening - self.held_band[1], 0.002)
-        reach = self._approach_reaching(tcp, tcp_rot, grasp, grasp_rot, open_hand, held, threaded)
+        closing = ((tcp - grasp).norm(dim=-1) < 0.025) & (material > 0.5)
+        reach = self._approach_reaching(
+            tcp, tcp_rot, grasp, grasp_rot, open_hand, held, threaded, closing=closing
+        )
 
         relative = quat_apply_inverse(peg_quat, obj - peg)
         axis = relative[:, :2].norm(dim=-1)

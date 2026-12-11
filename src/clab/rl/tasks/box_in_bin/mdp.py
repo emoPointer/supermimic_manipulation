@@ -92,9 +92,12 @@ class BoxInBinMDP(GraspReleaseMDP):
 
     def _grasp(self, s, geom=None):
         """Grasp proxy: a pinch across the box, at the box width, with material between the pads."""
-        g = self.state.get
         if geom is None:
             geom = self._geometry(s)
+        return self._grasp_terms(s, geom)[:2]
+
+    def _grasp_terms(self, s, geom):
+        g = self.state.get
         opening = self.gripper.opening(geom)
         pads = self._pads(geom)
         centres, rotations, half_sizes = pads
@@ -140,7 +143,7 @@ class BoxInBinMDP(GraspReleaseMDP):
                 opening, _BOX_WIDTH - self.grip_tolerance, _BOX_WIDTH + self.grip_tolerance, 0.002
             )
         )
-        return holding, opening
+        return holding, opening, inside * overlap * opposed
 
     def _task_reward(self, s, a, s1, c):
         tcp, hand = self._tcp_and_hand(s1)
@@ -168,11 +171,14 @@ class BoxInBinMDP(GraspReleaseMDP):
         tcp, tcp_R = tcp_pose
         obj = g(s1, "object_position")
         grasp, grasp_R = self._grasp_pose(s1)
-        holding, opening = self._grasp(s1, hand)
+        holding, opening, between = self._grasp_terms(s1, hand)
         open_hand = self._gate(opening - (_BOX_WIDTH + self.grip_tolerance), 0.002)
         placed_grad = placed
         placed = placed.detach()
-        reaching = self._approach_reaching(tcp, tcp_R, grasp, grasp_R, open_hand, holding, placed)
+        closing = ((tcp - grasp).norm(dim=-1) < 0.025) & (between > 0.5)
+        reaching = self._approach_reaching(
+            tcp, tcp_R, grasp, grasp_R, open_hand, holding, placed, closing=closing
+        )
 
         fixture = self.context.get(c, "fixture_position")
         # The expert lets go 4 mm above the floor. Transport aims at the resting centre.

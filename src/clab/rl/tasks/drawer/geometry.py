@@ -33,8 +33,8 @@ PROCESS_FIELDS = (
     "failed",
 )
 PROCESS_OBS_DIM = 13
-# The tapered pod collider spans 41.1 to 48.6 mm. Allow 2 mm either side
-# for compliant pads and finite tilt; this measures the full inner-face gap.
+# The tapered pod collider spans 41.1 to 48.6 mm. Keep the loaded lower
+# width for release shaping and allow 2 mm above nominal for finite tilt.
 POD_WIDTH = 0.001 * task.PARTS["pod"]["extents_mm"][0]
 HELD_BAND = (0.039, POD_WIDTH + 0.002)
 
@@ -101,7 +101,7 @@ def pod_regions(local, slide):
 
 
 def pod_grasp(pod_p, pod_R, pads, opening, grasp_radius=0.03):
-    """Require finite pad reach, a loaded width and nearby pod material on both jaws."""
+    """Return the loaded grasp and the spatial alignment for closing the hand."""
     centres = pads[0]
     right, left = centres.reshape(-1, 2, 2, 3).mean(-2).unbind(1)
     span = left - right
@@ -118,20 +118,14 @@ def pod_grasp(pod_p, pod_R, pads, opening, grasp_radius=0.03):
     gaps = pad_gaps_at_pose(pads, pose, boxes)
     gap = gaps.reshape(-1, 2, 2).amin(-1).amax(-1)
     depth = pad_segment_overlap(start, end, pose, boxes)
-    margins = torch.stack(
-        (
-            0.5 * span.norm(dim=-1) - lateral,
-            grasp_radius - distance,
-            0.004 - gap,
-            depth - 0.001,
-            opening - HELD_BAND[0],
-            HELD_BAND[1] - opening,
-        ),
-        -1,
-    )
+    between = torch.stack(
+        (0.5 * span.norm(dim=-1) - lateral, grasp_radius - distance, depth - 0.001), -1
+    ).amin(-1)
+    floor = torch.where(opening < 0.002, opening - 0.002, torch.inf)
+    margins = torch.stack((between, 0.004 - gap, floor, HELD_BAND[1] - opening), -1)
     # Take the intersection before applying the straight-through sigmoid.
     margin = margins.amin(-1)
-    return straight_through_gate(margin >= 0, margin, 0.002)
+    return straight_through_gate(margin >= 0, margin, 0.002), between >= 0
 
 
 def push_contact(tcp, fixture_p, fixture_R, slide, hand_boxes):

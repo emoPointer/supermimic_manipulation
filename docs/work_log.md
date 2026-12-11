@@ -2371,3 +2371,60 @@ results came from reruns with both stub names and a separate device namespace
 containing no NVIDIA/DRI nodes. The traced collection opened no such nodes
 and ended with Torch CUDA uninitialized. The separate five-task held-out CPU
 evaluation passed for the existing WP4 banks.
+
+## 2026-12-11 · CPU grasp and reach correction
+
+Adjusted imagined rewards on the eight KUKA training tasks. The seven
+non-box tasks reject empty closure at 0 mm and keep their original upper
+opening thresholds. The floor is 2 mm, or 1 mm for mug hang. Box in bin
+shares its existing pinch geometry with the close-readiness check. A CPU
+comparison against `9528b0c` on 64 seeded perturbations produced identical
+box grasp flags, openings and grasp gradients. The release-progress slopes
+still use the original loaded widths.
+
+The open-hand and close-readiness flags are detached. The holding selector
+is also detached inside reaching so the straight-through grasp derivative
+cannot leak into reaching through the blend. Carry and release still use
+their grasp or opening gradients. A straddled hand within 25 mm can close at
+full approach weight. The hold credit is exactly one until placement or
+Drawer's panel stage. Banana's landing uses root-to-root plate XY distance,
+and its transport still centres the fruit's rotated footprint.
+
+The low-width probes returned `held=1` at 30.8, 4, 12, 2, 15 and 4 mm for
+banana, shelf place, square, mug hang, knob turn and door open, respectively.
+Drawer returned `held=1` and zero opening slope at 30 mm. The other probes
+isolate the lower gate by differentiating opening with the pads fixed.
+The lower gate contributes zero slope at each width. The requested smooth
+upper gate can still contribute a negative slope there, including
+−0.020563/m for banana and −35.0519/m for mug hang. Empty closure and displaced
+material failed the grasp tests.
+
+At 2 mm from the banana and box grasp points, approach weight was one and its
+opening slope was zero on both sides of the opening threshold. Drawer passed
+the same readiness check. The closed empty-hand approach retained quarter
+weight and the +0.005 raw-gripper slope. The eight tasks passed held reach and
+milestone tests, with zero TCP height and wrist-angle gradients in held reach.
+Banana's two opposing XY boundary probes matched the native margin.
+
+| Existing reward probe | Baseline hover/first boundary | Updated hover/first boundary | Release after change |
+| --- | ---: | ---: | ---: |
+| Box in bin | 0.01808129 / 0.01859855 | 0.01819268 / 0.01859855 | 0.02859855 |
+| Square | 0.03883829 / 0.04480860 | 0.03883974 / 0.04480860 | 0.06649883 |
+| Mug hang | 0.02615890 / 0.02928982 | 0.02632258 / 0.02928982 | 0.03923982 |
+| Drawer | 0.02476661 / 0.04357350 | 0.02500780 / 0.04357350 | 0.04357350 |
+
+The baseline and updated probes ran with CUDA devices hidden, a private
+device namespace, and CUDA and NVML stubs. No training was part of the CPU
+check.
+
+The baseline suite passed 332 CPU tests with 21 GPU tests deselected.
+The focused reward run passed 68 tests, including the low-width, readiness,
+held reach and landing probes. In the box placement test, the hover
+vertical reward gradient changed from −0.401396/m to −0.346479/m.
+Drawer's in-band release slope stayed at +0.0800032 per radian.
+
+Final acceptance used `CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1
+OPENBLAS_NUM_THREADS=1`. `uv run ruff check src tests` passed.
+`uv run pytest -q -m "not gpu"` passed 355 tests with 21 deselected in
+443.98 s. The pytest process reported `torch.cuda.is_initialized() == False`
+at exit. No CPU test required a relaxed reward bound.

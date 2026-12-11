@@ -68,16 +68,11 @@ class ArticulatedMDP(GraspReleaseMDP):
         lateral = ((key[0] - (left + right) * 0.5) * direction).sum(-1).abs()
         between = self._gate(0.5 * span.norm(dim=-1) - lateral, self.grip_tolerance)
         opening = self.gripper.opening(hand)
-        band = self._band(
-            opening,
-            self.grip_width - self.grip_tolerance,
-            self.grip_width + self.grip_tolerance,
-            self.grip_tolerance,
-        )
-        return contact * between * band, opening
+        closed = self._closed_on_object(opening, self.grip_width + self.grip_tolerance)
+        return contact * between * closed, opening, between
 
     def _grasp(self, s, c):
-        return self._grasp_from_hand(self._fixture(s, c), self._hand(s))
+        return self._grasp_from_hand(self._fixture(s, c), self._hand(s))[:2]
 
     def candidate_from_hand(self, s, c, hand):
         """Imagined hinge-success candidate using the supplied endpoint gripper geometry."""
@@ -108,7 +103,7 @@ class ArticulatedMDP(GraspReleaseMDP):
         hand = self.gripper.from_flange(
             *IiwaKinematics.flange_from_frames(frames), self.state.get(s1, "gripper_q")
         )
-        holding, opening = self._grasp_from_hand(fixture, hand)
+        holding, opening, between = self._grasp_from_hand(fixture, hand)
         margins = self.hinge_margins(fixture, self.state.get(s1, "hinge_dq").squeeze(-1))
         clear = self.release_margin(fixture, hand)
         candidate = self._candidate_from_margins({**margins, "released": clear})
@@ -117,9 +112,10 @@ class ArticulatedMDP(GraspReleaseMDP):
         tcp_pos, tcp_rot = tcp
         grasp, grasp_rot = self.grasp_pose(*fixture)
         open_hand = self._gate(opening - self.grip_width - self.grip_tolerance, self.grip_tolerance)
+        closing = ((tcp_pos - grasp).norm(dim=-1) < 0.025) & (between > 0.5)
         reaching = self._approach_reaching(
             tcp_pos, tcp_rot, grasp, grasp_rot, open_hand, holding, placed,
-            angle_fn=self.wrist_angle,
+            angle_fn=self.wrist_angle, closing=closing,
         )
         transport = self.transport(fixture) * (placed + (1 - placed) * holding)
 
@@ -134,7 +130,7 @@ class ArticulatedMDP(GraspReleaseMDP):
         with torch.no_grad():
             pre_fixture = self._fixture(s, c)
             (pre_tcp, _), pre_hand = self._tcp_and_hand(s)
-            pre_held, _ = self._grasp_from_hand(pre_fixture, pre_hand)
+            pre_held, _, _ = self._grasp_from_hand(pre_fixture, pre_hand)
             pre_margins = self.hinge_margins(pre_fixture, self.state.get(s, "hinge_dq").squeeze(-1))
             pre_placed = (pre_margins[self.angle_condition] >= 0).to(s.dtype)
             pre_grasp, _ = self.grasp_pose(*pre_fixture)

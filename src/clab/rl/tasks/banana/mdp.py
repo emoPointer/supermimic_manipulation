@@ -61,7 +61,7 @@ class BananaMDP(FreeObjectMDP):
     @staticmethod
     def _landing(pose, goal):
         obj, _, fixture, _ = pose
-        xy = banana.XY_TOLERANCE - (obj[:, :2] - goal[:, :2]).norm(dim=-1)
+        xy = banana.XY_TOLERANCE - (obj[:, :2] - fixture[:, :2]).norm(dim=-1)
         dz = obj[:, 2] - fixture[:, 2]
         above, below = dz - banana.HEIGHT_RANGE[0], banana.HEIGHT_RANGE[1] - dz
         # The expert requests a 5 mm minimum clearance at a 3 mm servo tolerance.

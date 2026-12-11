@@ -40,10 +40,14 @@ class GraspReleaseMDP(KukaMDP):
         hand_weight = 0.25 + 0.75 * torch.maximum(open_hand, holding)
         return distance_reward(distance) * hand_weight * (1 - placed)
 
+    def _closed_on_object(self, opening, high, floor=0.002):
+        above_floor = torch.where(opening < floor, self._gate(opening - floor, 0.002), 1.0)
+        return above_floor * self._gate(high - opening, 0.002)
+
     @staticmethod
     def _approach_reaching(
         tcp_pos, tcp_rot, grasp_pos, grasp_rot, open_hand, holding, placed,
-        *, angle_fn=imagined_grasp_angle, clearance=0.08,
+        *, angle_fn=imagined_grasp_angle, clearance=0.08, closing=None,
     ):
         """Lift before traversing or turning, then descend as the grasp aligns."""
         xy_err = (tcp_pos[:, :2] - grasp_pos[:, :2]).norm(dim=-1)
@@ -54,8 +58,14 @@ class GraspReleaseMDP(KukaMDP):
         target = grasp_pos + torch.stack((zero, zero, lift), -1)
         pos_rew = distance_reward((tcp_pos - target).norm(dim=-1))
         ori_rew = distance_reward(0.15 * ang_err)
-        hand_weight = 0.25 + 0.75 * torch.maximum(open_hand, holding)
-        return 0.5 * (pos_rew + ori_rew) * hand_weight * (1 - placed)
+        ready = open_hand.detach()
+        if closing is not None:
+            ready = torch.maximum(ready, closing.detach().to(ready.dtype))
+        hand_weight = 0.25 + 0.75 * ready
+        empty_reach = 0.5 * (pos_rew + ori_rew) * hand_weight
+        # Reach scores the arm. Carry and release supply the grasp gradients.
+        holding = holding.detach()
+        return (holding + (1 - holding) * empty_reach) * (1 - placed)
 
     def _gripper_command_cost(self, a, pre_held, pre_placed, pre_distance):
         """Cost per second, gated by the grasp before the command takes effect."""
@@ -108,7 +118,7 @@ class FreeObjectMDP(GraspReleaseMDP):
         return result
 
     def _grasp(self, s, pose):
-        return self._grasp_from_hand(pose, self._hand(s))
+        return self._grasp_from_hand(pose, self._hand(s))[:2]
 
     def _grasp_from_hand(self, pose, hand):
         opening = self.gripper.opening(hand)
@@ -121,12 +131,10 @@ class FreeObjectMDP(GraspReleaseMDP):
         obj, quat = pose[:2]
         gaps = pad_gaps(pads, obj, quat, part_boxes_on(self.task, self.grasp_part, obj))
         gap = gaps.reshape(-1, 2, 2).amin(-1).amax(-1)
-        holding = (
-            self._between(jaws, proximal, distal, pose)
-            * self._gate(0.004 - gap, 0.002)
-            * self._band(opening, *self.held_band, 0.002)
-        )
-        return holding, opening
+        between = self._between(jaws, proximal, distal, pose)
+        closed = self._closed_on_object(opening, self.held_band[1])
+        holding = between * self._gate(0.004 - gap, 0.002) * closed
+        return holding, opening, between
 
     @staticmethod
     def _transport_distance(pose, goal, tcp):
@@ -145,7 +153,7 @@ class FreeObjectMDP(GraspReleaseMDP):
         with torch.no_grad():
             pose = self._pose(s, c)
             (tcp, _), hand = self._tcp_and_hand(s)
-            held, _ = self._grasp_from_hand(pose, hand)
+            held, _, _ = self._grasp_from_hand(pose, hand)
             placed = self._landing(pose, self._goal(pose)[0])
             grasp, _ = self._grasp_target(pose)
             distance = (tcp - grasp).norm(dim=-1)
@@ -158,9 +166,12 @@ class FreeObjectMDP(GraspReleaseMDP):
         goal, _ = self._goal(pose)
         placed_grad = self._landing(pose, goal)
         placed = placed_grad.detach()
-        holding, opening = self._grasp_from_hand(pose, hand)
+        holding, opening, between = self._grasp_from_hand(pose, hand)
         open_hand = self._gate(opening - self.held_band[1], 0.002)
-        reach = self._approach_reaching(tcp, tcp_R, grasp, grasp_R, open_hand, holding, placed)
+        closing = ((tcp - grasp).norm(dim=-1) < 0.025) & (between > 0.5)
+        reach = self._approach_reaching(
+            tcp, tcp_R, grasp, grasp_R, open_hand, holding, placed, closing=closing
+        )
         carry = (placed + (1 - placed) * holding) * distance_reward(
             self._transport_distance(pose, goal, tcp)
         )

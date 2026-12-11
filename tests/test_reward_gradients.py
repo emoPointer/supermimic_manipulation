@@ -17,7 +17,12 @@ from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.task_geometry import imagined_grasp_angle
 from clab.rl.tasks import TASK_BINDINGS
-from clab.rl.tasks.box_in_bin.mdp import BoxInBinMDP
+from clab.rl.tasks.banana.geometry import banana_success_margins
+from clab.rl.tasks.box_in_bin.mdp import _BOX_WIDTH, BoxInBinMDP
+from clab.rl.tasks.knob_turn.geometry import knob_goal
+from clab.tasks.banana import task as banana
+from clab.tasks.door_open.task import SUCCESS_ANGLE
+from clab.tasks.knob_turn.task import TOLERANCE
 
 
 @pytest.fixture(scope="module")
@@ -52,14 +57,18 @@ _PINCH = {
 
 @pytest.fixture(params=_PINCH)
 def pinch(request, gripper):
-    task = request.param
+    return make_pinch(request.param, gripper)
+
+
+def make_pinch(task, gripper):
     binding = TASK_BINDINGS[task]
     mdp = binding.mdp(gripper, Fields(binding.context_fields))
     s, c = torch.zeros(1, mdp.state_dim), torch.zeros(1, mdp.context_dim)
     g, h = mdp.state.get, mdp.context.get
     g(s, "arm_q").copy_(s.new_tensor(HOME_POSE_DEG).deg2rad())
     g(s, "q_des").copy_(g(s, "arm_q"))
-    g(s, "gripper_q").copy_(_PINCH[task] * s.new_tensor((1, 0, 1, -1) * 2))
+    driver = 0.52 if task == "square" else _PINCH[task]
+    g(s, "gripper_q").copy_(driver * s.new_tensor((1, 0, 1, -1) * 2))
     identity = matrix_to_six(torch.eye(3))
     h(c, "fixture_rotation").copy_(identity)
     if not isinstance(mdp, ArticulatedMDP):
@@ -95,8 +104,7 @@ def test_hold_before_placement(pinch):
     assert slope.tolist() == pytest.approx([-0.05, -0.05])
     assert (reward[0] - reward[1]).item() == pytest.approx(0.10)
     v_hover = reward[0].item() / (1 - SuperMimicConfig().gamma)
-    if mdp.task == "box_in_bin":
-        print(f"box_in_bin stationary pinch V_hover={v_hover:.12g}")
+    print(f"{mdp.task} stationary pinch V_hover={v_hover:.12g}")
     assert 0 < v_hover < 10
 
 
@@ -350,3 +358,178 @@ def test_wp5_approach_gradients(task, gripper, monkeypatch):
         f"dR/dz_descend={d_tcp[1, 2].item():.12g} dR/dangle={d_angle[2].item():.12g} "
         f"dR/da6={d_action[0, 6].item():.12g}"
     )
+
+
+@pytest.mark.parametrize(("task", "low_opening"), [
+    ("banana", 0.0308),
+    ("shelf_place", 0.004),
+    ("square", 0.012),
+    ("mug_hang", 0.002),
+    ("knob_turn", 0.015),
+    ("door_open", 0.004),
+])
+def test_grasp_floor_has_no_tail(task, low_opening, gripper, monkeypatch):
+    mdp, s, c = make_pinch(task, gripper)
+    s, c = s.repeat(4, 1), c.repeat(4, 1)
+    if isinstance(mdp, ArticulatedMDP):
+        high = mdp.grip_width + mdp.grip_tolerance
+        grasp_input = mdp._fixture
+    else:
+        high = mdp.held_band[1]
+        grasp_input = mdp._pose
+    grasped_body_position(mdp, s, c)[3, 2] += 0.25
+
+    # Freeze the pads to isolate the width gate from spatial contact derivatives.
+    opening = s.new_tensor([low_opening, 0, high + 0.001, low_opening], requires_grad=True)
+    hand = mdp._hand(s)
+    monkeypatch.setattr(gripper, "opening", lambda geometry: opening)
+    held, _, _ = mdp._grasp_from_hand(grasp_input(s, c), hand)
+    assert held.tolist() == [1, 0, 0, 0]
+    (slope,) = torch.autograd.grad(held.sum(), opening)
+    upper = torch.sigmoid((high - opening.detach()) / 0.002)
+    # Below the loaded width, the only remaining width derivative comes from release.
+    torch.testing.assert_close(slope[0], -upper[0] * (1 - upper[0]) / 0.002, atol=1e-5, rtol=1e-4)
+    assert slope[1] > 0 and slope[2] < 0
+    print(f"{task}: opening={low_opening * 1000:g} mm, held={held[0].item():g}, dheld/dopening={slope[0].item():g}")
+
+
+@pytest.mark.parametrize("pinch", ["banana", "box_in_bin"], indirect=True)
+@pytest.mark.parametrize("near", [True, False], ids=["pre-grasp", "far-closed"])
+def test_reaching_readiness(pinch, near, monkeypatch):
+    mdp, s, c = pinch
+    s, c = s.repeat(2, 1), c.repeat(2, 1)
+    distance = 0.002 if near else 0.250
+    grasped_body_position(mdp, s, c)[:, 2] += distance
+    high = _BOX_WIDTH + mdp.grip_tolerance if isinstance(mdp, BoxInBinMDP) else mdp.held_band[1]
+    openings = [high + 0.001, high - 0.003] if near else [0, 0]
+    opening = s.new_tensor(openings, requires_grad=True)
+    monkeypatch.setattr(mdp.gripper, "opening", lambda hand: opening)
+    original = mdp._approach_reaching
+
+    shift = s.new_tensor(0, requires_grad=True)
+
+    def check_reach(tcp, rotation, target, target_rotation, opened, held, placed, *, closing):
+        torch.testing.assert_close((tcp - target).norm(dim=-1), torch.full_like(held, distance))
+        assert closing.tolist() == [near, near]
+        tcp = tcp + shift * s.new_tensor((0, 0, 1))
+        reach = original(tcp, rotation, target, target_rotation, opened, held, placed, closing=closing)
+        arm_only = original(
+            tcp, rotation, target, target_rotation, torch.ones_like(opened), torch.zeros_like(held), placed
+        )
+        weight = 1.0 if near else 0.25
+        torch.testing.assert_close(reach, held + (1 - held) * weight * arm_only)
+        width_slope, arm_slope = torch.autograd.grad(
+            reach.sum(), (opening, shift), allow_unused=True, materialize_grads=True, retain_graph=True
+        )
+        assert (width_slope == 0).all()
+        if not near:
+            assert arm_slope > 0
+        return reach
+
+    monkeypatch.setattr(mdp, "_approach_reaching", check_reach)
+    mdp._task_reward(s, s.new_zeros(2, 7), s, c)
+
+
+@pytest.mark.parametrize("task", [*_PINCH, "square"])
+def test_held_reach_is_constant(task, gripper, monkeypatch):
+    mdp, s, c = make_pinch(task, gripper)
+    original = mdp._approach_reaching
+    z = s.new_tensor(0.004, requires_grad=True)
+    tilt = s.new_tensor([0.04], requires_grad=True)
+    axes = s.new_tensor([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
+
+    def perturbed_reach(tcp, rotation, target, target_rotation, opened, held, placed, **kwargs):
+        assert (held == 1).all() and (placed == 0).all()
+        offset = torch.stack((z.new_tensor(0.003), z.new_zeros(()), z))
+        value = original(
+            tcp + offset, axes @ rotation_z(tilt) @ axes.mT @ rotation,
+            target, target_rotation, opened, held, placed, **kwargs,
+        )
+        assert (value == 1).all()
+        dz, dtilt = torch.autograd.grad(value.sum(), (z, tilt), retain_graph=True)
+        assert dz.item() == dtilt.item() == 0
+        return value
+
+    monkeypatch.setattr(mdp, "_approach_reaching", perturbed_reach)
+    _, slopes = command_slopes(mdp, s, s, c, (-0.5, 0.5))
+    assert slopes[0] == pytest.approx(-0.05)
+    action = s.new_zeros(1, 7)
+    action[:, 6] = -0.5
+    reward, _ = mdp.reward(s, action, s, c)
+    value = reward.item() / (1 - SuperMimicConfig().gamma)
+    assert 0 < value < 10
+    print(f"{task}: held reach=1, d(reach)/dz=0, d(reach)/dtilt=0, V_hover={value:.9g}")
+
+
+@pytest.mark.parametrize("pinch", ["banana", "shelf_place", "knob_turn", "door_open"], indirect=True)
+def test_landing_and_release_are_monotonic(pinch):
+    mdp, held, c = pinch
+    g, h = mdp.state.get, mdp.context.get
+    pre, placed = held.clone(), held.clone()
+    pre_c = c.clone()
+    if isinstance(mdp, ArticulatedMDP):
+        if mdp.task == "knob_turn":
+            goal, _ = knob_goal(*mdp._fixture(held, c))
+            boundary, delta = goal.item() + TOLERANCE, 0.001
+        else:
+            boundary, delta = SUCCESS_ANGLE, -0.001
+        g(pre, "hinge_q").fill_(boundary + delta)
+        g(placed, "hinge_q").fill_(boundary - delta)
+        if mdp.task == "door_open":
+            # Rotate the fixture and compensate its translation to keep the pull in the pinch.
+            tcp, _ = IiwaKinematics.tcp_pose(g(held, "arm_q"))
+            for state, context in ((pre, pre_c), (placed, c)):
+                rotation = rotation_z(g(state, "hinge_q")[:, 0])
+                h(context, "fixture_rotation").copy_(matrix_to_six(rotation))
+                h(context, "fixture_position").add_(tcp - grasp_position(mdp, state, context))
+        for state, context, landed in ((pre, pre_c, False), (placed, c, True)):
+            margin = mdp.hinge_margins(mdp._fixture(state, context), state.new_zeros(1))[mdp.angle_condition]
+            assert (margin >= 0).item() == landed
+            assert mdp._grasp(state, context)[0].item() == 1
+    else:
+        pose = mdp._pose(placed, c)
+        h(c, "fixture_position").add_(pose[0] - mdp._goal(pose)[0])
+        pre_c.copy_(c)
+        # Lower the support in the hover sample, holding the same object and pad pose.
+        h(pre_c, "fixture_position")[:, 2] -= 0.010
+        for state, context, landed in ((pre, pre_c, 0), (placed, c, 1)):
+            pose = mdp._pose(state, context)
+            assert mdp._landing(pose, mdp._goal(pose)[0]).item() == landed
+            assert mdp._grasp(state, pose)[0].item() == 1
+
+    opened = placed.clone()
+    g(opened, "gripper_q").zero_()
+    action = held.new_zeros(1, 7)
+    action[:, 6] = -0.5
+    hover = mdp._task_reward(pre, action, pre, pre_c)
+    # Use the pre-landing close command to measure the entry before the next tick's hold cost.
+    if not isinstance(mdp, ArticulatedMDP):
+        g(pre, "object_position")[:, 2] += 0.010
+    else:
+        assert (mdp.hinge_margins(mdp._fixture(pre, c), pre.new_zeros(1))[mdp.angle_condition] < 0).all()
+    entry = mdp._task_reward(pre, action, placed, c)
+    release = mdp._task_reward(placed, -action, opened, c)
+    assert hover <= entry <= release + 1e-8
+    print(f"{mdp.task}: hover/entry/release={hover.item():.9g}/{entry.item():.9g}/{release.item():.9g}")
+
+
+@pytest.mark.parametrize("pinch", ["banana"], indirect=True)
+def test_banana_landing_uses_fixture_xy(pinch):
+    mdp, s, c = pinch
+    pose = mdp._pose(s, c)
+    goal, _ = mdp._goal(pose)
+    fixture = pose[2]
+    offset = goal[:, :2] - fixture[:, :2]
+    direction = offset / offset.norm(dim=-1, keepdim=True)
+    radius = banana.XY_TOLERANCE
+    xy = torch.cat((fixture[:, :2] - radius * direction, goal[:, :2] + radius * direction))
+    xy = xy + torch.cat((0.25 * offset, -0.25 * offset))
+    distance_goal = (xy - goal[:, :2]).norm(dim=-1)
+    assert (distance_goal < radius).tolist() == [False, True]
+    # Use the lower part of the native height band so the plate gap passes in both rows.
+    z = fixture[:, 2:] + banana.HEIGHT_RANGE[0] + 0.001
+    obj = torch.cat((xy, z.expand(2, -1)), dim=-1)
+    margins = banana_success_margins(obj, fixture, torch.zeros_like(obj), torch.zeros_like(obj))
+    assert (margins["xy"] > 0).tolist() == [True, False]
+    placed = mdp._landing((obj, *pose[1:]), goal)
+    assert placed.bool().tolist() == (margins["xy"] > 0).tolist()

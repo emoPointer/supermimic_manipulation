@@ -189,10 +189,14 @@ reward and success"); apply all of it from the start, not after the failure reap
    collision geoms must clear the box by more than 1 mm. Use the four pad boxes and all eight moving meshes.
    Test the mesh enclosures and the support of their true convex hulls along the box face normals. Estimate bin support by proximity (at most 1 mm) to the
    floor or a wall. The other tasks' contact proxies are listed in `docs/kuka_tasks.md`.
-2. Reaching pays only an open hand or a grasp (a closed hand beside the object otherwise earns reaching and the
-   policy never opens).
-3. Grasp proxies (object between the pads, pads in the closed-on-object band) are straight-through, so losing the
-   grasp by opening has a derivative.
+2. Imagined reaching pays quarter weight to an empty closed hand and full weight to an open hand or a hand
+   aligned to close within 25 mm of the grasp pose. The readiness and holding weights are detached. A held
+   object earns full reach credit until placement, when release shaping takes over. Drawer retains full
+   grasp credit once the grasp is confirmed and adds panel approach credit after release.
+3. Imagined grasp proxies use straight-through geometry and an upper opening gate. Box in bin also keeps its
+   fitted lower opening gate. The other tasks reject empty closures below 2 mm, or 1 mm for mug hang. At and
+   above the floor the lower opening gate contributes no gradient. The upper gate still supplies a release
+   gradient. Banana's landing XY threshold uses the plate root, and transport uses the footprint-centred goal.
 4. Once placed, reaching stops paying and `release_weight` (0.2) x pad opening progress is added; holding a placed
    object earns nothing.
 5. Opening a held object away from the goal costs `early_release_penalty` (2) on the raw gripper command, with the
