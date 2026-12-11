@@ -196,6 +196,35 @@ def test_box_reaching_gradients(gripper, dx, dz, angle_deg, z_sign):
 
 
 @pytest.mark.parametrize("pinch", ["box_in_bin"], indirect=True)
+def test_box_reward_guides_placement_and_release(pinch):
+    mdp, s, c = pinch
+    s, c = s.double(), c.double()
+    obj = mdp.state.get(s, "object_position")
+    mdp.context.get(c, "fixture_position").copy_(obj - s.new_tensor((0, 0, 0.075)))
+    post = s.repeat(3, 1)
+    mdp.state.get(post, "object_position")[:, 2] += s.new_tensor((0.002, -0.002, -0.002))
+    mdp.state.get(post, "gripper_q")[2].zero_()
+    post.requires_grad_()
+    assert mdp._placed(post, c).tolist() == [0, 1, 1]
+    held, opening = mdp._grasp(post)
+    assert held.tolist() == [1, 1, 0]
+    assert mdp._release_progress(opening).tolist() == [0, 0, 1]
+
+    # Use a common open pre-state above the bin so the open command is unpenalized.
+    pre = post[:1].detach().repeat(3, 1)
+    mdp.state.get(pre, "gripper_q").zero_()
+    reward = mdp._task_reward(pre, s.new_zeros(3, 7), post, c)
+    hover, placed, released = reward.unbind()
+    (grad,) = torch.autograd.grad(reward.sum(), post)
+    vertical = mdp.state.get(grad, "object_position")[:2, 2]
+    gain = (released - hover).item()
+    print(f"box placement rewards={reward.tolist()} dR_dz={vertical.tolist()} release_gain={gain:.16g}")
+    assert placed >= hover
+    assert vertical.lt(0).all()
+    assert gain >= 0.008
+
+
+@pytest.mark.parametrize("pinch", ["box_in_bin"], indirect=True)
 def test_box_grasp_distinguishes_an_edge_pinch_from_a_top_touch(pinch):
     mdp, state, _ = pinch
     centred, high, top, empty, open_hand = state.repeat(5, 1).split(1)

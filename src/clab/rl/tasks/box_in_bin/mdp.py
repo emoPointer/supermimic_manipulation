@@ -179,6 +179,7 @@ class BoxInBinMDP(GraspReleaseMDP):
         ori_rew = distance_reward(0.15 * ang_err)
         holding, opening = self._grasp(s1, hand)
         open_hand = self._gate(opening - (_BOX_WIDTH + self.grip_tolerance), 0.002)
+        placed_grad = placed
         placed = placed.detach()
         hand_weight = 0.25 + 0.75 * torch.maximum(open_hand, holding)
         reaching = 0.5 * (pos_rew + ori_rew) * hand_weight * (1 - placed)
@@ -197,8 +198,7 @@ class BoxInBinMDP(GraspReleaseMDP):
             pre_grasp, _ = self._grasp_pose(s)
             pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
         return POLICY_DT * (
-            0.2 * (reaching + transport)
-            + 0.1 * holding * (1 - placed)
+            0.2 * (reaching + transport + placed_grad)
             + self.release_weight * placed * progress
             - self._gripper_command_cost(a, pre_held, pre_placed, pre_distance)
         )
