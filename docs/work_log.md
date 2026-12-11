@@ -2428,3 +2428,31 @@ OPENBLAS_NUM_THREADS=1`. `uv run ruff check src tests` passed.
 `uv run pytest -q -m "not gpu"` passed 355 tests with 21 deselected in
 443.98 s. The pytest process reported `torch.cuda.is_initialized() == False`
 at exit. No CPU test required a relaxed reward bound.
+
+## 2026-12-11 · Staggered resets and exploration CLI
+
+SuperMimic can randomize each world's initial episode clock after the first
+reset. Staggered timeouts feed new episode starts into replay when the ring is
+shorter than the episode. The default leaves the initial clocks and Torch RNG
+unchanged. The training CLI exposes reset staggering, replay start sampling,
+gripper exploration fraction and duration, and replay pinning. Omitted flags
+inherit checkpoint values and the two boolean flags accept explicit disabling.
+
+The four-world CPU box test used an eight-step horizon and a seven-row ring.
+It verified new episode starts across three wraps and finished one world-model,
+actor and critic update before saving and another after resuming. Both
+iterations reported three completed policy-group episodes and a termination
+rate of 0. The CLI tests covered new runs, inherited settings, explicit
+disabling and a checkpoint without `stagger_resets`.
+
+`uv sync --extra dev` prepared the checkout. `uv run ruff check src tests`
+reported `All checks passed!`. `uv run pytest -q tests/test_stagger_explore_cli.py`
+reported 6 passed and 1 warning in 25.73 s. The tests set
+`CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1` and ran
+with a private `/dev` and CUDA and NVML driver stubs. The Torch driver probe
+reported stub error 34, and Torch CUDA remained uninitialized at pytest exit.
+
+`uv run pytest -q -m "not gpu"` exited with 361 passed, 21 deselected and
+24 warnings in 386.36 s. The warnings came from the driver stub, MuJoCo
+attachment settings and Dynamo's cache tracing. The full pytest process
+also reported `torch.cuda.is_initialized() == False` at exit.

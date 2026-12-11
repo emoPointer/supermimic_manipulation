@@ -48,6 +48,7 @@ class RunConfig:
     action_noise_after_model_phase: float | None = None
     compile_world_model: bool = True
     compile_policy_update: bool = True
+    stagger_resets: bool = False
     # At the first policy-update iteration keep the replay as a fixed segment
     # (WM-only data from the unchanged initial policy) and continue collection
     # in a new ring of streaming_buffer_steps; sampling is uniform over both.
@@ -82,7 +83,7 @@ class RunConfig:
     trim_phase_memory: bool = False
 
     def validate(self, algorithm: SuperMimicConfig) -> None:
-        for name in ("compile_world_model", "compile_policy_update", "pin_replay"):
+        for name in ("compile_world_model", "compile_policy_update", "pin_replay", "stagger_resets"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be an explicit boolean")
         streaming = self.streaming_buffer_steps
@@ -239,6 +240,12 @@ class SuperMimicRunner:
         )
         self.logger = MetricsLogger(self.output / "tensorboard", logger)
         self.observations, _ = env.reset()
+        if run_config.stagger_resets and env.max_episode_length > 1:
+            # Spread the first timeouts so new episode starts enter replay at different steps.
+            env.episode_length_buf.copy_(torch.randint(
+                0, env.max_episode_length, env.episode_length_buf.shape,
+                dtype=env.episode_length_buf.dtype, device=env.episode_length_buf.device,
+            ))
         self.iteration = self.sim_steps = self.real_transitions = 0
         self.collection_fraction = 0.0
         self.episode_records: list[torch.Tensor] = []

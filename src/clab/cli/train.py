@@ -14,6 +14,7 @@ refills replay and trains for 20 additional iterations.
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +45,15 @@ def add_arguments(parser):
     parser.add_argument("--log-interval", type=int)
     parser.add_argument("--buffer-transitions", type=int,
                         help="replay capacity in transitions, rounded down to complete world batches")
+    parser.add_argument("--stagger-resets", action=argparse.BooleanOptionalAction, default=None,
+                        help="randomize each world's initial episode step")
+    parser.add_argument("--reset-start-fraction", type=float,
+                        help="fraction of imagined rollouts sampled from replay episode starts")
+    parser.add_argument("--exploration-fraction", type=float,
+                        help="fraction of worlds with random gripper flips during collection")
+    parser.add_argument("--exploration-steps", type=int, help="collection steps to hold each gripper flip")
+    parser.add_argument("--pin-replay", action=argparse.BooleanOptionalAction, default=None,
+                        help="retain the world-model warmup replay as a fixed segment")
     parser.add_argument("--wm-hidden", type=_parse_widths,
                         help="comma-separated world-model hidden widths (default: 2048,2048,2048,2048,2048)")
     parser.add_argument("--policy-hidden", type=_parse_widths,
@@ -112,7 +122,10 @@ def run(args):
             replay_worlds = worlds
     algo_overrides = {
         key: getattr(args, key)
-        for key in ("wm_hidden", "policy_hidden", "wm_batch_size", "policy_batch_size", "optimizer", "policy_learning_rate")
+        for key in (
+            "wm_hidden", "policy_hidden", "wm_batch_size", "policy_batch_size", "optimizer",
+            "policy_learning_rate", "reset_start_fraction",
+        )
         if getattr(args, key) is not None
     }
     if algo_overrides:
@@ -123,7 +136,8 @@ def run(args):
             "iterations", "learning_rate_decay_iterations", "log_interval",
             "world_model_only_iterations", "world_model_epochs",
             "policy_updates_per_iter", "async_overlap", "critic_warmup_iterations",
-            "action_noise", "action_noise_after_model_phase",
+            "action_noise", "action_noise_after_model_phase", "stagger_resets",
+            "exploration_fraction", "exploration_steps", "pin_replay",
         )
         if getattr(args, key) is not None
     }
