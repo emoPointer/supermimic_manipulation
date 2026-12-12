@@ -38,6 +38,7 @@ from clab.rl.tasks.gear_mesh import binding as gear_mesh_binding
 from clab.rl.tasks.hook_pull import binding as hook_pull_binding
 from clab.rl.tasks.mug_hang import binding as mug_hang_binding
 from clab.rl.tasks.square import binding as square_binding
+from clab.rl.tasks.sweep import binding as sweep_binding
 from clab.rl.tasks.tee_place import binding as tee_place_binding
 from clab.tasks import load_task
 
@@ -49,6 +50,7 @@ _CONTACT_CAPACITY = {
     "shelf_place": (112, 360),
     "knob_turn": (28, 120),
     "square": square_binding.CONTACT_CAPACITY,
+    "sweep": sweep_binding.CONTACT_CAPACITY,
     "mug_hang": mug_hang_binding.CONTACT_CAPACITY,
     "drawer": drawer_binding.CONTACT_CAPACITY,
     "hook_pull": hook_pull_binding.CONTACT_CAPACITY,
@@ -70,6 +72,16 @@ def collection_sim_cfg(task):
 def collection_startup_scene(task, scene):
     """Separate props whose overlapping origins exceed the rollout budget before reset."""
     fixture_z, movable_z = TABLE_Z, TABLE_Z + 0.0005
+    if task.name == "sweep":
+        from clab.tasks.sweep.task import CUBE_HALF
+
+        def separate(spec):
+            scene.spec_fn(spec)
+            spec.body("broom/broom").pos = (0.55, -0.20, movable_z)
+            for i, name in enumerate(task.objects):
+                spec.body(f"{name}/{name}").pos = (0.55, 0.10 * i, movable_z + CUBE_HALF)
+
+        return replace(scene, spec_fn=separate)
     if task.name == "banana":
         fixture, movable = "plate", "banana"
     elif task.name == "shelf_place":
@@ -121,7 +133,7 @@ def make_train_env_cfg(
         num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
     )
     sim = collection_sim_cfg(task)
-    if play and task.name in ("square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull"):
+    if play and task.name in ("square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull", "sweep"):
         # Keep the native startup poses and the budgets that accommodate them.
         sim.nconmax, sim.njmax = task.nconmax, task.njmax
     else:
@@ -222,6 +234,11 @@ def make_train_env_cfg(
         cfg.terminations["object_fell"] = TerminationTermCfg(
             func=terms.object_fell, params={"entity_name": entity}, time_out=True
         )
+        if task.name == "sweep":
+            for name in task.objects:
+                cfg.terminations[f"{name}_fell"] = TerminationTermCfg(
+                    func=terms.object_fell, params={"entity_name": name}, time_out=True
+                )
     install_capture(cfg)
     if task.name == "drawer":
         drawer_binding.configure_drawer(cfg)

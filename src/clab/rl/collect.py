@@ -65,6 +65,9 @@ class _Captures:
         self.saved = {name: [] for name in categories}
         self.crossed = hinge_midpoint_trigger(env, task_name)
         for name, spec in categories.items():
+            if isinstance(spec.phase, tuple):
+                self.source[name] = torch.tensor([self.names.index(p) for p in spec.phase])[None]
+                continue
             phase = torch.full_like(self.seeds, self.names.index(spec.phase))
             if spec.alternate_midpoint:
                 odd = self.seeds % 2 == 1
@@ -92,7 +95,10 @@ class _Captures:
                     seen |= take
                 continue
 
-            end = active & (previous <= source) & (current > source)
+            if source.ndim == 2:
+                end = active & ((previous[:, None] <= source) & (current[:, None] > source)).any(1)
+            else:
+                end = active & (previous <= source) & (current > source)
             if name in self.mid_carry:
                 odd, history = self.mid_carry[name]
                 ids = (active & odd & (current == source)).nonzero().flatten()
@@ -115,7 +121,12 @@ class _Captures:
         for name, chunks in self.saved.items():
             if chunks:
                 rows = _join(chunks)
-                mask = won[rows.pop("world")]
+                worlds = rows.pop("world")
+                mask = won[worlds]
+                if self.source[name].ndim == 2:
+                    latest = torch.full_like(self.seeds, -1)
+                    latest.scatter_reduce_(0, worlds, rows["step"], "amax")
+                    mask &= rows["step"] == latest[worlds]
                 result[name] = _rows(rows, mask)
         return result
 

@@ -2805,3 +2805,41 @@ only from pulled (1/8), with three guard stops and zero nonfinite events.
 This checks integration only. `uv run ruff check src tests` passed and
 `uv run pytest -q -m "not gpu"` passed 430 tests in 1496.61 s (21 deselected,
 29 warnings). Both pytest sessions asserted CUDA was uninitialized at exit.
+
+## 2026-12-13 02:00 JST · Sweep RL and SuperMimic
+
+Added broom and three-cube dynamics, six relative cube poses per frame
+(105 × 5) and fall timeouts for all four bodies. Imagination rewards each
+entry, guides the broom behind the farthest remaining cube and then lifts
+to 50 mm. A closed grip stays valid after placement. At gamma 0.99 the
+stationary values for zero through three cubes inside were 1.376, 2.469,
+3.684 and 7.451. Native success and the vendored task are unchanged.
+
+In a private CPU device tree, `clab resets collect --task sweep --num-envs 4
+--per-category 4 --device cpu --out runs/sweep.pt` accepted 28/28 holds
+without stops or excess penetration. Seeds 2 and 3 finished after two
+strokes, so a fixed third stroke missed them. Tuple phases select the last
+completed lower and free per world. Seeds 0–3 reached native success from
+the last free with closed jaws in 10, 17, 10 and 10 stationary steps or
+10 steps each lifting. Seed 1 briefly exceeded the native angular limit.
+
+At 1 ms resolution the contact and constraint peaks were (16, 64) in
+32 random steps at both 16 and 64 worlds and (30, 106) on the four experts.
+Separating startup bodies reduced qpos0 from (85, 269) to (0, 14).
+Training uses (48, 176), play (384, 1536). No overflows were observed.
+
+`uv run pytest -q tests/test_sweep_rl.py tests/test_reward_gradients.py`
+passed 84 tests in 738.40 s. Across 2,780 expert frames the candidate
+recalled 303/303 positives with 0/816 contact false positives and no
+other extras. Actor history error peaked at 2.98e-7 and critic error was
+zero. The CPU runner collected 12 transitions, updated model and policy
+once, restored iteration 1 and matched the exported actor.
+
+`clab eval policy --task sweep` ran one CPU episode per start with this
+smoke checkpoint, graph mode auto and zero protocol seeds. Only all_swept
+succeeded. Six starts hit guard stops and the full task timed out, with no
+nonfinite events. This checks integration only. No full training or GPU run.
+
+`uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"`
+passed 439 tests in 2,027.31 s with 21 deselected and 30 warnings.
+Both pytest runs asserted that PyTorch CUDA stayed uninitialized.

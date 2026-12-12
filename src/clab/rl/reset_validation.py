@@ -27,6 +27,7 @@ from clab.tasks.knob_turn import task as knob
 from clab.tasks.mug_hang.task import GRASP as MUG_GRASP
 from clab.tasks.shelf_place import task as shelf
 from clab.tasks.square.task import HANDLE_X
+from clab.tasks.sweep import task as sweep
 from clab.tasks.tee_place import task as tee
 
 PENETRATION_LIMIT = 0.002
@@ -52,10 +53,14 @@ def _contact_extrema(
     a = kind[g[0]]
     b = kind[g[1]]
     # 4 is the graspable part, 8 the rest of the moving object; 1/2 are pads.
-    if (a >= 4) != (b >= 4) or (a != b and (a >= 16 or b >= 16)):
+    if (a >= 16 or b >= 16) and (a != b or a == 16):
+        # Extra objects: hook/cube/arch pairs, and sweep cubes against anything.
+        wp.atomic_min(minimum, world[i], dist[i])
+    elif (a >= 4) != (b >= 4):
         wp.atomic_min(minimum, world[i], dist[i])
         if dist[i] <= 0.0 and (a == 4 or b == 4):
-            wp.atomic_or(touches, world[i], (a | b) & 3)
+            bit = 4 if a == 3 or b == 3 else (a | b) & 3
+            wp.atomic_or(touches, world[i], bit)
 
 
 class HoldContacts:
@@ -79,6 +84,14 @@ class HoldContacts:
             # Only the vertical pull bar is pinched by the expert.
             part = "handle" if obj == "cabinet" else "knob"
             kind[model.geom(f"{obj}/{part}_collision_0").id] = 4
+        elif obj == "broom":
+            # No native robot_broom sensor. Record other robot contacts separately
+            # from pad contacts, and count only handle pinches as a grasp.
+            kind[env.scene["robot"].indexing.geom_ids.long()] = 3
+            kind[env.scene[obj].indexing.geom_ids.long()] = 8
+            kind[model.geom("broom/broom_collision_2").id] = 4
+            for name in sweep.CUBES:
+                kind[env.scene[name].indexing.geom_ids.long()] = 16
         else:
             kind[env.scene[obj].indexing.geom_ids.long()] = 4
         if obj == "hook":
@@ -138,6 +151,7 @@ def _between_pads(env, obj, pad_ids):
             anchor = {
                 "box": (0, 0, GRASP_HEIGHT),
                 "banana": GRASP_POINT,
+                "broom": (0, 0, sweep.HANDLE_TOP - sweep.GRASP_BELOW_TOP),
                 "gear": (0, 0, GEAR_GRASP_Z),
                 "nut": (HANDLE_X, 0, 0),
                 "hook": (0, 0, 0.0125),
@@ -222,15 +236,16 @@ def _category_ok(env, obj, category, contacts, start):
         from clab.rl.tasks.mug_hang.binding import handle_threaded
 
         stationary &= handle_threaded(env)
-    # The native hook_pull robot sensor covers only the cube. Read hook pads directly.
+    # Native sensors cover cubes, not the hook or broom handles; read pad contacts directly.
     if category.condition == "approach":
-        touching = contacts.touches != 0 if obj == "hook" else robot_touches(env, obj)
+        touching = contacts.touches != 0 if obj in ("hook", "broom") else robot_touches(env, obj)
         return stationary & (arm_term(env)._gripper_goal[:, 0] == 0) & ~touching
     between = _between_pads(env, obj, contacts.pad_ids)
     if category.condition == "pregrasp":
         return between & stationary & (arm_term(env)._gripper_goal[:, 0] == 0)
-    grasped = between & stationary & (contacts.touches == 3)
-    return grasped if obj == "hook" else grasped & robot_touches(env, obj)
+    if obj in ("hook", "broom"):
+        return between & stationary & ((contacts.touches & 3) == 3)
+    return between & stationary & (contacts.touches == 3) & robot_touches(env, obj)
 
 
 def _hold(env, contacts, obj, category):
@@ -285,7 +300,7 @@ def _validate_rows(env, rows, category):
     task = env.cfg.events["reset"].params["task"]
     if not isinstance(category, Category):
         category = categories_for(task.name)[category]
-    obj = "hook" if task.name == "hook_pull" else task.objects[0]
+    obj = {"hook_pull": "hook", "sweep": "broom"}.get(task.name, task.objects[0])
     if obj == "pod":
         from clab.rl.tasks.drawer.binding import DrawerHoldContacts
 

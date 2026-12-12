@@ -25,6 +25,7 @@ from clab.rl.tasks.shelf_place.capture import SHELF_CONTEXT_FIELDS, ShelfPlaceCa
 from clab.rl.tasks.shelf_place.mdp import ShelfPlaceMDP
 from clab.rl.tasks.shelf_place.native import ShelfPlaceMeasurements
 from clab.rl.tasks.square.binding import TASK_BINDING as SQUARE
+from clab.rl.tasks.sweep.binding import TASK_BINDING as SWEEP
 from clab.rl.tasks.tee_place.binding import TASK_BINDING as TEE_PLACE
 
 TASK_BINDINGS = {
@@ -36,6 +37,7 @@ TASK_BINDINGS = {
     "knob_turn": TaskBinding(KnobTurnMDP, KNOB_CONTEXT_FIELDS, KnobTurnCapture, KnobTurnMeasurements),
     "door_open": TaskBinding(DoorOpenMDP, DOOR_CONTEXT_FIELDS, DoorOpenCapture, DoorOpenMeasurements),
     "square": SQUARE,
+    "sweep": SWEEP,
     "mug_hang": MUG_HANG,
     "drawer": DRAWER,
     "hook_pull": HOOK_PULL,
