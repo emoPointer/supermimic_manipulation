@@ -317,6 +317,13 @@ place = carry, hover, lower, release, retreat; map to each expert's real phase n
 | `door_open` | full task | pre-grasp at the pull bar, open | pull bar grasped, door closed | door partly open (~20 deg, mid swing) | door at 45 deg, still grasped (end of swing) |
 
 Category 0 is always the real task: home pose, open gripper, layout from the task's own `randomize`.
+
+Square banks store `approach`, `pre_grasp`, `grasped_on_table`, `grasped_in_air`, `over_peg`
+(end of `place_hover`) and `threaded` (end of `place_lower`, before `open`), in that order.
+During the 0.5 s hold, `threaded` requires both pads on the handle, native threading geometry
+and a nut centre within 5 mm of the expert release height (−17 mm in the peg frame).
+Evaluation uses the categories stored in the bank, so older five-category banks remain valid.
+
 Grasp points and goals for `reaching` / `transport` come from each task's expert (`grasp(ctx)`, `goal(ctx)`), so
 the dense rewards point where the scripted expert goes. For the articulated tasks `transport` becomes progress of
 the hinge toward its goal (knob: angle to the goal direction; door: opening angle toward 45 deg), with the same far

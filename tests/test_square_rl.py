@@ -6,6 +6,7 @@ Fixtures use the native task and its two-world simulation or controlled tensor p
 """
 
 import math
+from contextlib import closing
 
 import mujoco
 import numpy as np
@@ -22,13 +23,15 @@ from clab.cell import names
 from clab.cell.robot import robot_spec
 from clab.cell.workspace import TABLE_Z
 from clab.control.arm import rotation_from_vector, rotation_vector
-from clab.env.make import reset_episodes
+from clab.env.make import make_env, reset_episodes
 from clab.env.task import rotation_z, write_state, yaw_quaternion
 from clab.expert import top_down
 from clab.rl.adapter import KukaAdapter
 from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six
+from clab.rl.reset_validation import validate_detailed
+from clab.rl.resets import snapshot
 from clab.rl.task_geometry import distance_reward, grasp_angle, grasp_symmetries
 from clab.rl.tasks.square import geometry
 from clab.rl.tasks.square.binding import (
@@ -61,8 +64,9 @@ def test_bank_phases(square_env):
         ("close", "pick_lift"),
         ("pick_lift", "align"),
         ("place_hover", "place_lower"),
+        ("place_lower", "open"),
     ]
-    assert [e.condition for e in categories] == ["approach", "pregrasp", "grasped", "grasped", "grasped"]
+    assert [e.condition for e in categories] == ["approach", "pregrasp"] + ["grasped"] * 4
 
 
 def test_native_geometry_grid():
@@ -393,11 +397,48 @@ def test_reset_regions(square_env):
         ("grasped_in_air", ((0.08, 0, 0.05), (0.08, 0, -0.05))),
         ("over_peg", ((0.001, 0, 0.06), (0.08, 0, 0.06))),
         ("over_peg", ((0.001, 0, 0.06), (0.001, 0, 0.0))),
+        ("threaded", ((0, 0, -0.017), (0, 0, 0.06))),
+        ("threaded", ((0, 0, -0.017), (0.08, 0, -0.017))),
+        ("threaded", ((0, 0, -0.017), (0, 0, -0.011))),
     ):
         write_state(env, "nut", ids, peg + peg.new_tensor(offset), quat)
         env.sim.forward()
         mask = reset_region_ok(env, RESET_CATEGORIES[name], drift_limit=0.005)
         assert mask.tolist() == [True, False], name
+
+
+def test_threaded_hold_and_bank_restore(tmp_path):
+    """Replay one CPU expert endpoint without running the full pick and carry in every test."""
+    with closing(make_env(task.TASK, num_envs=1, device="cpu")) as env:
+        reset_episodes(env, [0])
+        layout = snapshot(env, torch.arange(1))
+        # Seed 0, Expert.vary(1.0), step 263 at entry to open. Restore zeros all velocities.
+        threaded = layout | {
+            "qpos": torch.tensor([[
+                0.30121750, 0.79328185, -0.17327647, -1.48520851, 0.16081597, 0.87690032, 1.06370759,
+                0.52981377, 0.00064029, 0.52697575, -0.52123886,
+                0.52981383, 0.00064024, 0.52699316, -0.52113980,
+                0.54402107, 0.16090375, 0.03663882, 0.87986583, -0.01698858, -0.03175231, -0.47385588,
+            ]]),
+            "gripper_goal": torch.tensor([[0.8]]),
+            "gripper_target": torch.tensor([[0.8]]),
+        }
+        result = validate_detailed(env, threaded, "threaded")
+        assert result["accepted"].item(), result
+        meta = dict(controller="imp", physics_dt=env.physics_dt, policy_dt=env.step_dt)
+
+    # Stand in for older rows with a distinct layout to catch a misindexed threaded reset.
+    legacy = {name: layout for name in RESET_CATEGORIES if name != "threaded"}
+    for states, expected in ((legacy, layout), (legacy | {"threaded": threaded}, threaded)):
+        count = len(states)
+        path = tmp_path / f"square_{count}.pt"
+        torch.save(dict(task="square", categories=list(states), states=states, meta=meta), path)
+        cfg = make_train_env_cfg("square", 1, bank=path, play=True, forced_category=count)
+        with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+            env.reset()
+            assert env.event_manager.get_term_cfg("reset_from_bank").func.num_categories == count + 1
+            assert env.extras["reset_category"].item() == count
+            assert torch.equal(env.sim.data.qpos[:], expected["qpos"])
 
 
 def test_moving_collider_release(square_env):

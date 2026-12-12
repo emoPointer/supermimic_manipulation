@@ -2627,3 +2627,33 @@ earns more for withdrawing. At 30 mm the stage 2 to 3 reward rose from
 tests` passed, `uv run pytest -q tests/test_drawer_rl.py tests/test_reward_gradients.py`
 passed 97 tests and `uv run pytest -q -m "not gpu"` passed 410 in 373.02 s.
 CUDA stayed uninitialized. No training was run.
+
+## 2026-12-12 23:59 JST · Square reset before release
+
+Appended `threaded` after `over_peg` to sample grasped states near the seat.
+The expert enters `open` at the end of `place_lower`. The new region uses
+native threading geometry and ±5 mm around the −17 mm release target in the
+peg frame. The loader still takes its category order from each bank.
+
+On CPU, `_episode_batch` with seeds 0–3 produced four successful trajectories.
+All four restored endpoints passed `validate_detailed` for 0.5 s with both
+pad sides touching at all 11 samples, zero stops and zero penetration
+violations (minimum signed distance −0.582 mm, limit −2 mm). Final peg-frame
+heights were −13.399, −15.510, −16.198 and −14.559 mm. Maximum absolute
+drift was 0.413 mm and maximum target error was 3.639 mm.
+
+Running `collect("square", categories_for("square"), range(4), 4, "cpu")`
+independently accepted 24/24 snapshots, four per category. The temporary
+six-category bank restored all 24 and reproduced the release timings below.
+In CPU play mode, all 1,280 rows of the five-category held-out bank
+restored with matching poses and gripper settings and zero velocities.
+From fresh `threaded` resets, repeated zero pose deltas with gripper +1
+ended robot contact on step 9 in all four worlds. The native predicate
+first passed at steps 12, 12, 11 and 11. The ten-step
+streak completed at 21, 21, 20 and 20 versus 23, 22, 22 and 23 from
+`over_peg` on the same seeds. All four terminations exceeded 16 steps.
+
+In a private CPU device tree, `uv run ruff check src tests` passed,
+`uv run pytest -q tests/test_square_rl.py` passed 44 tests in 12.62 s and
+`uv run pytest -q -m "not gpu"` passed 411 in 494.79 s with 21 deselected
+and 26 warnings. CUDA stayed uninitialized. No policy training was run.
