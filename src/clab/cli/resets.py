@@ -18,7 +18,7 @@ def add_arguments(parser):
         "--task", required=True,
         choices=(
             *TIERS["easy"], "square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull",
-            "sweep", "color_sort",
+            "sweep", "color_sort", "cup_stack",
         ),
     )
     parser.add_argument("--per-category", type=int, required=True)

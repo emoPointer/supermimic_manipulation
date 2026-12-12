@@ -2900,3 +2900,50 @@ At 03:36 JST, `uv run ruff check src tests` had passed, followed by
 reported `torch.cuda.is_initialized() == False` at exit under bwrap with a
 private /dev, hidden driver libraries, no visible GPUs and one OpenMP and
 OpenBLAS thread each.
+
+## 2026-12-13 02:45 JST · Cup stack RL and SuperMimic
+
+Added three free joints with base-frame twists and left rotation increments.
+The 78 × 5 actor uses all cup pairs and all three TCP-relative poses. Context
+has no fixture. For seeds 0–3 the three mass, inertia and CoM records and 84
+friction triples matched the training EVD2 samples exactly. The delta round
+trip peaked at 1.19e-7, actor history at 2.98e-7 and critic error at zero.
+
+In a private CPU device tree, `clab resets collect --task cup_stack --num-envs 4
+--per-category 4 --device cpu --out runs/bank.pt` accepted 32/32 holds in
+408.2 s. Lift, hover and lower openings measured 65.12–65.46 mm for middle
+and 56.12–56.31 mm for small. Release was 15.5–18.7 and 18.2–22.2 mm above
+the respective seats. Opening from release_small took 25 steps for each seed,
+also with a 1 mm upward command after step 14. Both expert releases are named
+open. Sampling 15 steps after place_small_lower catches first landing and
+gave four 10-step successes from small_released.
+
+At 1 ms resolution (contacts, constraints) peaked at (0, 14) at qpos0,
+(48, 160) on four experts, and (18, 70) in 16 random steps from live resets
+at both 16 and 64 worlds. Mixing all nine starts gave (51, 168) and (48, 160)
+respectively. No overflow occurred. Training uses (128, 448), play (384, 1536)
+and sensor matching retains 384 slots for dense rim contacts.
+
+Across 2,095 active expert frames, the surrogate recalled 40/40 positives
+with no extras, including 0/1,227 robot contacts. Raising the stationary
+stack in 0.5 mm steps rejected 137/137 contacts and accepted 19/27 clear
+poses. The enclosing frusta and 1 mm release margin are conservative.
+At 4,096 CPU rows, the clearance backward pass retained 67.74 MiB of unique
+tensor storage. This does not measure GPU memory. At gamma 0.99 the eight
+stationary values including action L2 were 1.388, 2.125, 3.125, 5.059,
+5.888, 6.577, 7.577 and 8.929 before the one-time +10 event.
+
+The CPU runner collected 12 transitions, updated model and policy once,
+restored identical weights and matched the five-frame actor from
+`clab export policy`. With one episode per start, `clab eval policy --task
+cup_stack --checkpoint runs/smoke/test_runner_restore_and_export0/model_000001.pt
+--bank runs/bank.pt --episodes-per-category 1 --clab-seeds 0 --num-envs 9
+--device cpu --cuda-graph-mode auto` succeeded from over_middle,
+release_small and small_released. Six starts timed out. There were no stops
+or nonfinite events. This checks integration only. No full training or GPU run.
+
+At 04:17 JST, `uv run ruff check src tests` had passed, `uv run pytest -q
+tests/test_cup_stack_rl.py tests/test_reward_gradients.py` passed 86 tests
+in 1,721.41 s (2 warnings) and `uv run pytest -q -m "not gpu"` passed 453
+in 4,275.11 s (21 deselected, 32 warnings). Both pytest runs asserted that
+PyTorch CUDA was uninitialized at exit.

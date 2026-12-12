@@ -28,14 +28,14 @@ def collider_names(task_name, entity_parts):
     )
 
 
-def context_layout(task_geoms, *, hinge=False):
-    """Body order is moving object then iiwa links 1..7; geom order is hand, task, table."""
-    widths = (
-        ("fixture_position", 3),
-        ("fixture_rotation", 6),
-        ("body_mass", 8),
-        ("body_inertia", 24),
-        ("body_ipos", 24),
+def context_layout(task_geoms, *, hinge=False, fixture=True, objects=1):
+    """Body order is moving objects then iiwa links 1..7; geom order is hand, task, table."""
+    count = objects + 7
+    widths = (("fixture_position", 3), ("fixture_rotation", 6)) if fixture else ()
+    widths += (
+        ("body_mass", count),
+        ("body_inertia", 3 * count),
+        ("body_ipos", 3 * count),
         ("geom_friction", 3 * (12 + len(task_geoms) + 1)),
         ("arm_damping", 7),
         ("arm_armature", 7),
@@ -54,8 +54,9 @@ class PlantCapture:
     """Resolve model addresses once, then pack batched device tensors at the policy boundary."""
 
     layout = STATE
-    fixture_name: str
+    fixture_name: str | None
     moving_body: str
+    extra_bodies = ()
     task_geoms: tuple[str, ...]
     context_widths: tuple[tuple[str, int], ...]
 
@@ -66,9 +67,11 @@ class PlantCapture:
         self.gripper = GripperKinematics(model)
         self.success = success
         self.replay_hold = success
-        self.fixture = env.scene[self.fixture_name]
+        self.fixture = env.scene[self.fixture_name] if self.fixture_name else None
         self.context_fields = Fields(self.context_widths)
-        self.body_names = (self.moving_body, *(f"robot/{name}" for name in names.LINK_BODIES[1:]))
+        self.body_names = (
+            self.moving_body, *self.extra_bodies, *(f"robot/{name}" for name in names.LINK_BODIES[1:])
+        )
         surfaces = (*self.task_geoms, "fixtures/table_top")
 
         def index(values):
@@ -132,12 +135,17 @@ class PlantCapture:
 
     def context(self):
         physical = self.env.sim.model
-        fixture = self.fixture.data
+        poses = {}
+        if self.fixture is not None:
+            fixture = self.fixture.data
+            poses = dict(
+                fixture_position=fixture.root_link_pos_w,
+                fixture_rotation=matrix_to_six(matrix_from_quat(fixture.root_link_quat_w)),
+            )
         b, g, j = self.body_ids, self.geom_ids, self.arm_v
         return self.context_fields.pack(
             dict(
-                fixture_position=fixture.root_link_pos_w,
-                fixture_rotation=matrix_to_six(matrix_from_quat(fixture.root_link_quat_w)),
+                **poses,
                 body_mass=physical.body_mass[:, b],
                 body_inertia=physical.body_inertia[:, b].flatten(1),
                 body_ipos=physical.body_ipos[:, b].flatten(1),

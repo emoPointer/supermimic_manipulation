@@ -34,6 +34,7 @@ from clab.rl.randomization import randomize_dynamics
 from clab.rl.resets import ResetFromBank, maintain_layout_pool, prepare_layout_pool
 from clab.rl.tasks import TASK_BINDINGS
 from clab.rl.tasks.color_sort import binding as color_sort_binding
+from clab.rl.tasks.cup_stack import binding as cup_stack_binding
 from clab.rl.tasks.drawer import binding as drawer_binding
 from clab.rl.tasks.gear_mesh import binding as gear_mesh_binding
 from clab.rl.tasks.hook_pull import binding as hook_pull_binding
@@ -45,6 +46,7 @@ from clab.tasks import load_task
 
 # Per-world contact records and constraint rows during training.
 _CONTACT_CAPACITY = {
+    "cup_stack": cup_stack_binding.CONTACT_CAPACITY,
     "box_in_bin": (48, 168),
     "banana": (40, 160),
     "door_open": (48, 176),
@@ -65,7 +67,7 @@ def collection_sim_cfg(task):
     """Size the training contact/constraint workspaces, keeping the native physics preset."""
     contacts, constraints = _CONTACT_CAPACITY[task.name]
     cfg = sim_cfg(nconmax=contacts, njmax=constraints)
-    if task.name in ("shelf_place", "mug_hang", "gear_mesh"):
+    if task.name in ("shelf_place", "mug_hang", "gear_mesh", "cup_stack"):
         # Contacts with multi-piece mesh hulls need the full sensor-match budget.
         cfg.contact_sensor_maxmatch = task.nconmax
     return cfg
@@ -148,7 +150,7 @@ def make_train_env_cfg(
     sim = collection_sim_cfg(task)
     if play and task.name in (
         "square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull", "sweep",
-        "color_sort",
+        "color_sort", "cup_stack",
     ):
         # Keep the native startup poses and the budgets that accommodate them.
         sim.nconmax, sim.njmax = task.nconmax, task.njmax
@@ -247,7 +249,7 @@ def make_train_env_cfg(
     )
     if not play and issubclass(measurements, FreeObjectMeasurements):
         entity = ("hook", "cube") if task.name == "hook_pull" else measurements.entities[0]
-        if task.name == "color_sort":
+        if task.name in ("color_sort", "cup_stack"):
             entity = task.objects
         cfg.terminations["object_fell"] = TerminationTermCfg(
             func=terms.object_fell, params={"entity_name": entity}, time_out=True

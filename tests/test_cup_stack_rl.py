@@ -1,0 +1,440 @@
+"""Exercise cup_stack replay, imagination, expert holds and deployment on CPU.
+
+Run uv run pytest -qs tests/test_cup_stack_rl.py. Checkpoints and the bank stay
+in pytest's temporary directory. Poses are in iiwa_link_0, metres and wxyz.
+"""
+
+import json
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+import torch
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.utils.lab_api.math import quat_from_matrix
+from test_reward_gradients import command_slopes
+
+from clab.algorithms.supermimic import SuperMimicConfig
+from clab.algorithms.supermimic.runner import RunConfig, SuperMimicRunner
+from clab.cell.names import HOME_POSE_DEG
+from clab.cell.robot import robot_spec
+from clab.cli import main
+from clab.env.make import make_env
+from clab.env.task import robot_touches, rotation_z
+from clab.rl.adapter import KukaAdapter
+from clab.rl.collect import _episode_batch
+from clab.rl.env_cfg import make_train_env_cfg
+from clab.rl.export import DeployedKukaPolicy
+from clab.rl.kinematics import GripperKinematics, IiwaKinematics
+from clab.rl.kuka_mdp import Fields, matrix_to_six
+from clab.rl.reset_categories import Category, categories_for
+from clab.rl.reset_validation import validate_detailed
+from clab.rl.tasks.cup_stack import geometry as geo
+from clab.rl.tasks.cup_stack.binding import CONTACT_CAPACITY, TASK_BINDING
+from clab.rl.tasks.cup_stack.mdp import CupStackMDP
+from clab.tasks.cup_stack import task
+
+
+@pytest.fixture(scope="module")
+def mdp():
+    gripper = GripperKinematics(robot_spec().compile(), prefix="")
+    return CupStackMDP(gripper, Fields(TASK_BINDING.context_fields))
+
+
+def _chain(mdp):
+    """Stationary hover, aligned, open command and seated for each pick."""
+    s, c = torch.zeros(8, mdp.state_dim), torch.zeros(8, mdp.context_dim)
+    g = mdp.state.get
+    q = g(s, "arm_q")
+    q.copy_(s.new_tensor(HOME_POSE_DEG).deg2rad())
+    g(s, "q_des").copy_(q)
+    tcp, wrist = IiwaKinematics.tcp_pose(q)
+    g(s, "setpoint_position").copy_(tcp)
+    g(s, "setpoint_rotation").copy_(matrix_to_six(wrist))
+    drivers = s.new_tensor([0.21] * 3 + [0.0, 0.29, 0.29, 0.29, 0.0])
+    g(s, "gripper_q").copy_(drivers[:, None] * s.new_tensor((1, 0, 1, -1) * 2))
+    for name in task.CUPS:
+        g(s, name + "_rotation").copy_(matrix_to_six(rotation_z(torch.arange(8.0) * 0.4)))
+    large = g(s, "large_position")
+    large.copy_(tcp)
+    large[:, 2] -= geo.RIM
+    large[::4, 2] -= 0.08
+    middle = g(s, "middle_position")
+    middle.copy_(large)
+    middle[:, 2] += task.NEST_DEPTH
+    middle[:3, 2] = tcp[:3, 2] - 0.068
+    small = g(s, "small_position")
+    small.copy_(middle)
+    small[:, 2] += task.NEST_DEPTH
+    small[4:7, 2] = tcp[4:7, 2] - 0.062
+    small[:4, 0] += 0.25
+    small[:4, 2] = large[:4, 2]
+    action = g(s, "previous_action")
+    action[:, 6] = s.new_tensor([-1, -1, 1, 1] * 2)
+    return s, c, action
+
+
+def test_free_body_deltas(mdp):
+    s, c, _ = _chain(mdp)
+    delta = 0.2 * torch.randn(s.shape[0], mdp.delta_dim, generator=torch.Generator().manual_seed(1))
+    post = mdp.integrate(s, delta, torch.zeros(len(s), 7), c)
+    print("delta round trip", (mdp.targets(s, post) - delta).abs().max().item())
+    torch.testing.assert_close(mdp.targets(s, post), delta, atol=1e-6, rtol=0)
+    for name in task.CUPS:
+        assert mdp.state.widths[name + "_rotation"] == 6
+        assert mdp.delta.widths[name + "_rotation"] == 3
+        for suffix in ("_rotation", "_position"):
+            assert mdp.error_floor[mdp.delta.slices[name + suffix]].eq(1e-3).all()
+
+
+@torch.no_grad()
+def test_actor_history_and_critic():
+    cfg = make_train_env_cfg("cup_stack", 4, play=True)
+    assert (cfg.sim.nconmax, cfg.sim.njmax) == (384, 1536)
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        obs, _ = env.reset()
+        adapter = KukaAdapter(env)
+        mdp = adapter.mdp
+        assert (mdp.frame_dim, mdp.obs_dim) == (78, 390)
+        history = obs["actor"]
+        peak = 0
+        for i in range(6):
+            action = (torch.arange(28).reshape(4, 7) + i).sin() * 0.2
+            obs, _, term, trunc, _ = env.step(action)
+            assert not (term | trunc).any()
+            state, context = adapter.read()
+            history = mdp.advance_obs(history, state, action, context)
+            peak = max(peak, (history - obs["actor"]).abs().max().item())
+            assert torch.equal(obs["critic"], mdp.critic_features(state, context, obs["actor"]))
+        print("actor history max error", peak, "critic exact")
+    assert peak < 1e-5
+
+
+def test_both_rounds_and_gradients(mdp):
+    s, c, a = _chain(mdp)
+    g = mdp.state.get
+    post = s.clone().requires_grad_()
+    reward, done = mdp.reward(s, a, post, c)
+    values = reward.detach() / (1 - SuperMimicConfig().gamma)
+    print("stationary rewards", reward.tolist(), "values", values.tolist())
+    assert not done.any() and 0 < values[0] and values[-1] < 10 and (values.diff() > 0).all()
+    (grad,) = torch.autograd.grad(reward.sum(), post)
+    assert grad.isfinite().all()
+    pick = mdp._pick(s)
+    assert pick.held.tolist() == [1, 1, 1, 0] * 2
+    assert pick.placed.tolist() == [0, 1, 1, 0, 0, 1, 1, 1]
+    assert pick.second.tolist() == [False] * 3 + [True] * 5
+    for i in (0, 1, 4, 5):
+        r, slope = command_slopes(mdp, s[i : i + 1], s[i : i + 1], c[i : i + 1], (-0.5, 0.5))
+        diff = 0.01 if i % 4 else -0.025
+        assert (r[1] - r[0]).item() == pytest.approx(diff, abs=1e-7)
+        torch.testing.assert_close(slope, torch.full_like(slope, diff / 2))
+    for i, name in ((0, "middle"), (4, "small")):
+        assert g(grad, name + "_position")[i, 2] < 0
+        empty = s[i : i + 1].clone()
+        g(empty, "gripper_q").copy_(0.8 * s.new_tensor((1, 0, 1, -1) * 2))
+        assert not mdp._pick(empty).held.any()
+        g(empty, name + "_position")[:, 0] += 0.12
+        _, slope = command_slopes(mdp, empty, empty, c[:1], (-0.5,))
+        assert slope.item() == pytest.approx(0.005)
+        opened = empty.clone()
+        g(opened, "gripper_q").zero_()
+        pair = torch.cat((empty, opened)).requires_grad_()
+        score = mdp._task_reward(pair, a[2:4], pair, c[:2])
+        (derivative,) = torch.autograd.grad(score.sum(), pair)
+        dx = g(derivative, name + "_position")[:, 0]
+        assert dx[0] < 0 and dx[0].item() == pytest.approx(dx[1].item() / 4)
+
+
+def test_lift_before_crossing_and_free_fall(mdp):
+    s, c, _ = _chain(mdp)
+    g = mdp.state.get
+    for i, name in ((2, "middle"), (6, "small")):
+        low = s[i : i + 1].clone()
+        g(low, name + "_position")[:, 0] += 0.001
+        g(low, "large_position")[:, 0] -= 0.10
+        if name == "small":
+            g(low, "middle_position")[:, 0] -= 0.10
+        low.requires_grad_()
+        (grad,) = torch.autograd.grad(mdp._pick(low).score.sum(), low)
+        assert g(grad, name + "_position")[0, 2] > 0
+        falling = s[i].repeat(6, 1)
+        g(falling, "gripper_q").zero_()
+        z = g(falling, name + "_position")[:, 2]
+        z.copy_(torch.linspace(z[0], g(s, name + "_position")[i + 1, 2], 6))
+        g(falling, name + "_velocity")[:-1, 2] = -0.2
+        reward, _ = mdp.reward(falling, g(falling, "previous_action"), falling, c[:6])
+        assert (reward.diff() > 0).all()
+
+
+def test_candidate_and_streak(mdp):
+    s, c, a = _chain(mdp)
+    g = mdp.state.get
+    s, c, a = s[-1:].clone(), c[-1:], a[-1:]
+    for name in task.CUPS:
+        moving = s.repeat(2, 1)
+        v = g(moving, name + "_velocity")
+        v[0, 0], v[1, 3] = 0.031, 0.51
+        assert not mdp._candidate(moving, c).any()
+    rewards = []
+    for i in range(11):
+        post = mdp.integrate(s, torch.zeros(1, mdp.delta_dim), a, c)
+        reward, done = mdp.reward(s, a, post, c)
+        assert done.item() == (i >= 9) and g(post, "success_count").item() == i + 1
+        rewards.append(reward.item())
+        s = post
+    assert rewards[9] - rewards[8] == pytest.approx(10)
+    assert rewards[10] == pytest.approx(rewards[8])
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("smoke")
+    cfg = make_train_env_cfg("cup_stack", 4)
+    assert (cfg.sim.nconmax, cfg.sim.njmax) == CONTACT_CAPACITY
+    assert cfg.sim.contact_sensor_maxmatch == task.TASK.nconmax
+    assert cfg.terminations["object_fell"].params["entity_name"] == task.CUPS
+    config = SuperMimicConfig(
+        amp="none",
+        wm_hidden=(16,),
+        policy_hidden=(16,),
+        critic_hidden=(8,),
+        wm_batch_size=4,
+        policy_batch_size=4,
+        wm_window=2,
+        horizon=2,
+        critic_epochs=1,
+        critic_minibatches=1,
+    )
+    run = RunConfig(
+        buffer_steps=8,
+        warmup_steps=2,
+        iterations=1,
+        world_model_only_iterations=0,
+        world_model_schedule="batches",
+        world_model_batches=1,
+        updates_per_sim_step=1,
+        validation_fraction=0,
+        compile_world_model=False,
+        compile_policy_update=False,
+    )
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        assert (env.sim.mj_data.ncon, env.sim.mj_data.nefc) == (0, 14)
+        env.sim.reset()
+        env.sim.step()
+        assert not env.sim.wp_data.overflow.numpy().any()
+        adapter = KukaAdapter(env)
+
+        def build():
+            return SuperMimicRunner(
+                env=env,
+                adapter=adapter,
+                output=tmp_path,
+                task="cup_stack",
+                config=config,
+                run_config=run,
+                logger="none",
+            )
+
+        with closing(build()) as source:
+            s, c = adapter.read()
+            mdp = adapter.mdp
+            for field in ("body_mass", "body_inertia", "body_ipos"):
+                cups = mdp.context.get(c, field).reshape(4, 10, -1)[:, :3]
+                assert cups.std(0).gt(0).all()
+            friction = mdp.context.get(c, "geom_friction").reshape(4, 97, 3)[:, 12:-1]
+            assert friction.shape[1] == 84 and friction[..., 0].std(0).gt(0).all()
+            assert adapter.validate_observation(s, c, source.observations["actor"]) <= 1e-5
+            checkpoint, completed = source.run()
+            assert completed and source.iteration == 1
+            original = source.agent.state_dict()
+        with closing(build()) as restored:
+            restored.load(checkpoint)
+            assert restored.iteration == 1
+            loaded = restored.agent.state_dict()
+            assert loaded["world_model_updates"] == loaded["policy_updates"] == 1
+            for key in ("world_model", "policy", "critic"):
+                torch.testing.assert_close(loaded[key], original[key], rtol=0, atol=0)
+            bundle = tmp_path / "actor.pt"
+            main(["export", "policy", "--checkpoint", str(checkpoint), "--output", str(bundle)])
+            policy = DeployedKukaPolicy(bundle)
+            assert policy.config["frame_dim"] == 78 and policy.config.get("extra_dim", 0) == 0
+            obs = restored.observations
+            for _ in range(2):
+                s, c = adapter.read()
+                tcp, wrist = IiwaKinematics.tcp_pose(mdp.state.get(s, "arm_q"))
+                raw, _ = policy.act(obs["actor"][0, -78:], tcp[0], quat_from_matrix(wrist)[0])
+                torch.testing.assert_close(
+                    raw, restored.agent.policy(obs["actor"][:1])[0], atol=1e-6, rtol=0
+                )
+                obs = env.step(torch.zeros(4, 7))[0]
+
+    return checkpoint
+
+
+def test_runner_restore_and_export(checkpoint):
+    assert checkpoint.is_file()
+
+
+def _expert_trace(env, categories):
+    adapter = KukaAdapter(env)
+    mdp = adapter.mdp
+    frames = []
+
+    def observe(env):
+        # The recorder has already invoked the native predicate for this step.
+        native = adapter.native_candidate.clone()
+        touch = torch.stack([robot_touches(env, name) for name in task.CUPS]).any(0)
+        frames.append((native, touch, adapter.read()[0]))
+        return native
+
+    observed = categories | {"release_middle": Category("place_middle_lower", "grasped")}
+    rows, outcomes, retry, _ = _episode_batch(
+        env, replace(task.TASK, success=observe), observed, list(range(4))
+    )
+    assert not retry and outcomes["success"] == 4, outcomes
+    native, touch, states = (torch.stack(x) for x in zip(*frames, strict=True))
+    streak = native.unfold(0, 10, 1).all(-1)
+    assert streak.any(0).all()
+    end = streak.int().argmax(0) + 10
+    active = torch.arange(len(frames))[:, None] < end
+    candidate = mdp._candidate(states.flatten(0, 1), None).view_as(native).bool()
+    print(
+        "active frames, positives, recalled, contacts, contact FP, extras",
+        active.sum(),
+        native[active].sum(),
+        candidate[active & native].sum(),
+        touch[active].sum(),
+        candidate[active & touch].sum(),
+        candidate[active & ~native].sum(),
+    )
+    assert touch[active].any() and candidate[active & native].all() and not candidate[touch].any()
+    for name in ("middle", "small"):
+        row = rows[f"release_{name}"]
+        state = states[row["step"] - 1, row["seed"]]
+        pick = mdp._pick(state)
+        assert pick.held.all() and pick.placed.all()
+        assert (pick.second == (name == "small")).all()
+        print(name, "opening mm", mdp.gripper.opening(mdp._hand(state)) * 1000)
+    rows.pop("release_middle")
+    return rows
+
+
+@pytest.fixture(scope="module")
+@torch.no_grad()
+def bank(tmp_path_factory):
+    categories = categories_for("cup_stack")
+    assert list(categories) == [
+        "approach_middle",
+        "pre_grasp_middle",
+        "over_large",
+        "middle_nested",
+        "pre_grasp_small",
+        "over_middle",
+        "release_small",
+        "small_released",
+    ]
+    seeds = list(range(4))
+    with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
+        env.cfg.auto_reset = False
+        rows = _expert_trace(env, categories)
+        for name in categories:
+            fields = rows[name]
+            assert sorted(fields["seed"].tolist()) == seeds
+            report = validate_detailed(env, fields, name)
+            assert report["accepted"].all(), (name, report)
+        meta = dict(controller="imp", physics_dt=env.physics_dt, policy_dt=env.step_dt, seeds=seeds)
+    path = tmp_path_factory.mktemp("resets") / "bank.pt"
+    torch.save(dict(task="cup_stack", categories=list(categories), states=rows, meta=meta), path)
+    return path
+
+
+@torch.no_grad()
+def test_expert_holds_and_terminal_steps(bank):
+    seeds = list(range(4))
+    for category, limit in ((7, 26), (8, 16)):
+        cfg = make_train_env_cfg(
+            "cup_stack", 4, bank, play=True, forced_category=category, episode_seeds=seeds
+        )
+        with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+            env.reset()
+            steps = torch.zeros(4, dtype=torch.long)
+            action = torch.zeros(4, 7)
+            action[:, 6] = 1
+            for i in range(1, limit + 1):
+                _, r, term, trunc, _ = env.step(action)
+                win = env.termination_manager.get_term("success")
+                assert not ((term & ~win) | trunc).any()
+                assert (r[win] > 9).all()
+                steps[(steps == 0) & win] = i
+                if steps.all():
+                    break
+            print("category", category, "success steps", steps)
+            assert (steps >= 10).all()
+            if category == 8:
+                env.reset()
+                _scan_contacts(env)
+
+
+def _scan_contacts(env):
+    # Translate the seated, stationary stack up through both fingers. All
+    # non-contact success conditions must remain true throughout the scan.
+    adapter = KukaAdapter(env)
+    mdp = adapter.mdp
+    qpos = env.sim.data.qpos
+    base = qpos[:].clone()
+    cases = []
+    for k in range(41):
+        for name in task.CUPS:
+            j = adapter.binding.joints[name][0] + 2
+            qpos[:, j] = base[:, j] + k * 0.0005
+        env.sim.forward()
+        env.sim.sense()
+        for name in task.CUPS:
+            env.scene["robot_" + name].reset()
+        state, context = adapter.read()
+        margins = mdp.candidate_margins(state, context)
+        released = margins.pop("released")
+        assert all((x >= 0).all() for x in margins.values())
+        touch = torch.stack([robot_touches(env, n) for n in task.CUPS]).any(0)
+        cases.append((touch, released > 0))
+    contacts, accepted = (torch.cat(x) for x in zip(*cases, strict=True))
+    print(
+        "scan contacts, FP, clear, accepted",
+        contacts.sum(),
+        accepted[contacts].sum(),
+        (~contacts).sum(),
+        accepted[~contacts].sum(),
+    )
+    assert contacts.any() and accepted.any() and not accepted[contacts].any()
+
+
+def test_eval_policy(checkpoint, bank, tmp_path):
+    output = tmp_path / "eval.json"
+    main(
+        [
+            "eval",
+            "policy",
+            "--task",
+            "cup_stack",
+            "--checkpoint",
+            str(checkpoint),
+            "--bank",
+            str(bank),
+            "--episodes-per-category",
+            "1",
+            "--clab-seeds",
+            "0",
+            "--num-envs",
+            "9",
+            "--device",
+            "cpu",
+            "--cuda-graph-mode",
+            "auto",
+            "--output",
+            str(output),
+        ]
+    )
+    report = json.loads(output.read_text())["held_out"]
+    assert list(report) == ["full_task", *categories_for("cup_stack")]
+    assert all(row["episodes"] == 1 and not row["nonfinite"] for row in report.values())

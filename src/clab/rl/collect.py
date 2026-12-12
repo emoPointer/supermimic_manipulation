@@ -61,6 +61,7 @@ class _Captures:
         self.seeds = torch.tensor(seeds)
         self.source = {}
         self.mid_carry = {}
+        self.delayed = {}
         self.hinge_phases = {}
         self.saved = {name: [] for name in categories}
         self.crossed = hinge_midpoint_trigger(env, task_name)
@@ -69,6 +70,8 @@ class _Captures:
                 self.source[name] = torch.tensor([self.names.index(p) for p in spec.phase])[None]
                 continue
             phase = torch.full_like(self.seeds, self.names.index(spec.phase))
+            if spec.after_steps:
+                self.delayed[name] = spec.after_steps, torch.full_like(self.seeds, -1)
             if spec.midpoint:
                 self.mid_carry[name] = (torch.ones_like(self.seeds, dtype=torch.bool), {})
             elif spec.alternate_midpoint:
@@ -101,6 +104,10 @@ class _Captures:
                 end = active & ((previous[:, None] <= source) & (current[:, None] > source)).any(1)
             else:
                 end = active & (previous <= source) & (current > source)
+            if name in self.delayed:
+                delay, due = self.delayed[name]
+                due[end] = step + delay
+                end = active & (due == step)
             if name in self.mid_carry:
                 midpoint, history = self.mid_carry[name]
                 ids = (active & midpoint & (current == source)).nonzero().flatten()

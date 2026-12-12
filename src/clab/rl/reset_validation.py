@@ -22,6 +22,7 @@ from clab.rl.resets import restore
 from clab.tasks.banana.task import GRASP_POINT
 from clab.tasks.box_in_bin.task import GRASP_HEIGHT
 from clab.tasks.color_sort import task as sort
+from clab.tasks.cup_stack import task as cups
 from clab.tasks.door_open import task as door
 from clab.tasks.gear_mesh.task import GRASP_Z as GEAR_GRASP_Z
 from clab.tasks.knob_turn import task as knob
@@ -104,6 +105,10 @@ class HoldContacts:
             # Distinct labels include hook/cube, hook/arch and cube/arch penetrations.
             kind[env.scene["cube"].indexing.geom_ids.long()] = 16
             kind[env.scene["arch"].indexing.geom_ids.long()] = 32
+        if obj in cups.CUPS:
+            for name in cups.CUPS:
+                if name != obj:
+                    kind[env.scene[name].indexing.geom_ids.long()] = 16
         kind[self.pad_ids[:2]], kind[self.pad_ids[2:]] = 1, 2
         self.minimum = torch.zeros(env.num_envs, device=env.device)
         self.touches = torch.zeros_like(self.minimum, dtype=torch.int32)
@@ -247,6 +252,10 @@ def _sort_ok(env, category, contacts, start):
 def _category_ok(env, obj, category, contacts, start):
     if obj == "cube_red":
         return _sort_ok(env, category, contacts, start)
+    if obj in cups.CUPS:
+        from clab.rl.tasks.cup_stack import hold_ok
+
+        return hold_ok(env, obj, category, contacts, start, DRIFT_LIMIT)
     if obj == "pod":
         from clab.rl.tasks.drawer.binding import category_ok
 
@@ -306,6 +315,8 @@ def _hold(env, contacts, obj, category):
         start = _sort_positions(env)
     elif hinge:
         start = entity.joint_pos[:, 0].clone(), planar_yaw(rotation) - math.pi
+    elif obj in cups.CUPS:
+        start = {name: env.scene[name].data.root_link_pos_w.clone() for name in cups.CUPS}
     else:
         start = entity.root_link_pos_w.clone()
         if obj == "hook":
@@ -350,6 +361,8 @@ def _validate_rows(env, rows, category):
     if not isinstance(category, Category):
         category = categories_for(task.name)[category]
     obj = {"hook_pull": "hook", "sweep": "broom"}.get(task.name, task.objects[0])
+    if task.name == "cup_stack":
+        obj = "small" if "small" in category.phase else "middle"
     if obj == "pod":
         from clab.rl.tasks.drawer.binding import DrawerHoldContacts
 

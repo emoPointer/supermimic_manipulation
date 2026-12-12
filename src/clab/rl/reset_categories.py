@@ -19,6 +19,7 @@ class Category:
     """End phase, midpoint, or last completed phase in a tuple for variable-length experts.
 
     alternate_midpoint selects halfway through a phase for odd seeds.
+    after_steps delays a snapshot by that many completed policy steps.
     """
 
     phase: str | tuple[str, ...]
@@ -26,12 +27,17 @@ class Category:
     alternate_midpoint: str | None = None
     hinge_midpoint: bool = False
     midpoint: bool = False
+    after_steps: int = 0
 
 
 def categories_for(task_name: str) -> dict[str, Category]:
     """Bank names in training order. Category zero comes from a live reset."""
     if task_name == "color_sort":
         from clab.rl.tasks.color_sort import RESET_CATEGORIES
+
+        return RESET_CATEGORIES
+    if task_name == "cup_stack":
+        from clab.rl.tasks.cup_stack import RESET_CATEGORIES
 
         return RESET_CATEGORIES
     if task_name == "hook_pull":
