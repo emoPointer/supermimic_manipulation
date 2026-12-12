@@ -640,6 +640,15 @@ class SuperMimicAgent:
         self._check_policy_update(torch.cat((valid, in_range[None], checks)))
         return {"critic_loss": loss}
 
+    def _bootstrap_value(self, features):
+        """Bound extrapolated values at both consumers, leaving the fitted head unsaturated."""
+        value = self.critic(features)
+        limit = getattr(self.mdp, "bootstrap_limit", None)
+        if limit is None:
+            return value
+        # Preserve non-finite values for the existing update checks.
+        return torch.where(value.isfinite(), value.clamp(-limit, limit), value)
+
     def _update_actor(self, start, learning_rate=None):
         cfg = self.cfg
         with _fixed_parameters(self.wm, self.critic):
@@ -648,7 +657,7 @@ class SuperMimicAgent:
             )
             discount = cfg.gamma ** torch.arange(cfg.horizon, device=self.device)[:, None]
             objective = (discount * before * reward_tensor).sum(0)
-            objective = objective + cfg.gamma**cfg.horizon * final_survival * self.critic(features[-1])
+            objective = objective + cfg.gamma**cfg.horizon * final_survival * self._bootstrap_value(features[-1])
             policy_loss = -objective.mean()
             self.policy_optimizer.zero_grad(set_to_none=True)
             policy_loss.backward()
@@ -688,7 +697,7 @@ class SuperMimicAgent:
             # Give update_masked one block to preserve that cutoff.
             norm_ok = self.critic.norm.update_masked(xf[None], (weights > 0)[None])
             targets = lambda_returns(
-                reward_tensor, done_tensor, self.critic(x), cfg.gamma, cfg.lambda_return
+                reward_tensor, done_tensor, self._bootstrap_value(x), cfg.gamma, cfg.lambda_return
             ).flatten()
         loss_sum = torch.zeros((), device=self.device)
         grads_finite = torch.ones((), dtype=torch.bool, device=self.device)

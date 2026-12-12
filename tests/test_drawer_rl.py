@@ -511,6 +511,90 @@ def test_completed_stage_credit_and_panel_location(mdp):
     assert geometry.push_contact(point, fixture, rot, slide, boxes).tolist() == [1, 0, 0, 0]
 
 
+def test_partial_release_interpolates_only_the_critic(mdp):
+    n = native.RELEASE_STEPS + 1
+    s, c = _states(mdp, n)
+    g = mdp.state.get
+    g(s, "stage").fill_(1)
+    g(s, "stage")[-1] = 2
+    g(s, "release_count")[:, 0] = torch.arange(n)
+    g(s, "close_q")[-1] = native.INITIAL_SLIDE
+    frame = mdp.observe(s, c)
+    obs = torch.cat((frame[:, :mdp.physical_frame_dim].repeat(1, 4), frame), -1)
+    original = obs.clone()
+    critic = mdp.critic_features(s, c, obs)
+    assert torch.equal(obs, original)
+    fraction = torch.arange(n) / native.RELEASE_STEPS
+    torch.testing.assert_close(obs[:-1, -5], fraction[:-1])
+    assert obs[-1, -5] == 0
+    # Every intermediate count is distinguishable without a rare standalone spike.
+    expected = torch.lerp(obs[0, -13:], obs[-1, -13:], fraction[:, None])
+    torch.testing.assert_close(critic[:, -13:], expected)
+    assert torch.equal(critic[[0, -1], -mdp.obs_dim:], obs[[0, -1]])
+
+
+def test_descent_release_withdrawal_and_push_path(mdp):
+    # Move the housing around a fixed hand to sample consecutive expert poses.
+    # At the hover, the pod is over the footprint but still too high to release.
+    s, c = _states(mdp, 8)
+    g = mdp.state.get
+    g(s, "stage")[:, 0] = s.new_tensor([1, 1, 1, 2, 2, 2, 2, 3])
+    g(s, "slide_q")[-2:, 0] = s.new_tensor([0.07, 0.02])
+    hinges = g(s, "gripper_q")
+    hinges[:3] = s.new_tensor((0.37, 0, 0.37, -0.37) * 2)
+    hinges[5:] = s.new_tensor((0.8, 0, 0.8, -0.81) * 2)
+    q = g(s, "arm_q")
+    tcp, rot = IiwaKinematics.tcp_pose(q)
+    pod = g(s, "object_position")
+    pads = mdp.gripper(q, hinges).geom_position[:, list(mdp.gripper.pad_box_indices)]
+    pod.copy_(pads.mean(1))
+    fixture = mdp.context.get(c, "fixture_position")
+    fixture[:3] = pod[:3] - s.new_tensor((native.INITIAL_SLIDE + native.POD_PLACE_X, 0, 0.036))
+    fixture[0, 2] -= 0.072
+    front = native.PARTS["drawer"]["front_x"]
+    x = s.new_tensor([-0.068, -0.068, 0.05, 0.025, 0.03])
+    z = s.new_tensor([0.035, 0.113, 0.11, native.PUSH_Z, native.PUSH_Z])
+    slide = g(s, "slide_q")[3:, 0]
+    fixture[3:] = tcp[3:] - torch.stack((slide + front + x, torch.zeros_like(z), z), -1)
+    pod[3:] = fixture[3:] + s.new_tensor((native.POD_PLACE_X, 0, 0.028))
+    pod[3:, 0] += slide
+    a = s.new_zeros(8, 7)
+    a[:, 6] = s.new_tensor([-0.5, -0.5, 0.5, 0.5, 0.5, -0.5, -0.5, -0.5])
+    g(s, "previous_action").copy_(a)
+    reward, _ = mdp.reward(s, a, s, c)
+    assert torch.all(reward[1:] > reward[:-1]), reward
+
+    end = mdp._endpoint(s, c, IiwaKinematics.frames(q))
+    end = replace(end, slide=end.slide.requires_grad_())
+    tcp.requires_grad_()
+    a.requires_grad_()
+    shaped = mdp._shaping(s, a, s, (tcp, rot), end)
+    hand, grip, ds = torch.autograd.grad(shaped.sum(), (tcp, a, end.slide))
+    assert hand[0, 2] < 0 and grip[0, 6] < 0
+    assert torch.all(grip[1:4, 6] > 0)
+    assert hand[3, 2] > 0 and hand[4, 0] > 0
+    # Extend the local gradient to the panel. The fingers must pass above its top.
+    assert z[1] - x[1] * hand[4, 2] / hand[4, 0] > 0.10
+    assert hand[5, 2] < 0 and hand[6, 0] < 0 < hand[7, 0]
+    assert torch.all(ds[3:] < 0)
+
+
+def test_loaded_spring_discourages_only_further_pressure(mdp):
+    s, c = _states(mdp, 6)
+    g = mdp.state.get
+    g(s, "setpoint_position")[:, 0] += 0.006
+    # Joint 1 reaches its spring cap at 30 mrad. The first four rows are at 80% load.
+    g(s, "q_des")[:4, 0] += 0.024
+    a = s.new_zeros(6, 7)
+    a[:, 0] = s.new_tensor([1.37, 1.0, 0.5, -0.5, 0.5, -0.5])
+    shaped = mdp._task_reward(s, a.requires_grad_(), s, c)
+    (da,) = torch.autograd.grad(shaped.sum(), a)
+    assert shaped[0] == shaped[1] < shaped[2] < shaped[3]
+    assert da[0, 0] == 0 and da[2, 0] < 0
+    assert torch.equal(shaped[3:], shaped[3].expand(3))
+    assert torch.all(da[3:, 0] == 0)
+
+
 def test_panel_push_then_retreat_after_closing(mdp, record_property):
     # Hold the closed hand fixed and place the housing relative to the TCP.
     # Rows 0–1 straddle the stage change. Rows 2–3 retreat with 0 and 5 mm slide error.

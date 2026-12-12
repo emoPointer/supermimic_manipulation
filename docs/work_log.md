@@ -2947,3 +2947,53 @@ tests/test_cup_stack_rl.py tests/test_reward_gradients.py` passed 86 tests
 in 1,721.41 s (2 warnings) and `uv run pytest -q -m "not gpu"` passed 453
 in 4,275.11 s (21 deselected, 32 warnings). Both pytest runs asserted that
 PyTorch CUDA was uninitialized at exit.
+
+## 2026-12-13 04:50 JST · Drawer v3 release and bootstrap diagnosis
+
+Starting at ba03e45, used private CPU devices throughout. The v3 log records
+SIGTERM after 2500 and a checkpoint at 2501. No replay or 2200 weights were
+saved. The logged policy loss, undiscounted rewards and survival constrain
+the mean discounted bootstrap to [−9.152, −8.982] at 2200 and
+[−112.421, −112.255] at 2250. The exact 345.36 gradient cannot be recovered.
+
+With the diagnostic directory in `D`, ran `"$D/cpu" env
+PYTHONPATH="$D:$D/baseline/src" uv run python -u "$D/attrib.py" 2501
+window baseline` against the archived baseline, also for 2000. Before
+editing, eight starts per category in the reset batch gave pre-clip
+actor norms of 8.04 and 10.27. From steps 24–31 of eight held-out T3 expert
+traces, 16 free actor/WM steps gave 213.00 and 6608.98. Discounted rewards
+alone gave 1.324 and 1.130, terminal values alone 212.60 and 6636.96.
+The partial release witness reached 60.19 and 65.37 standard deviations.
+Zeroing it still left two extreme values in 2501. Drawer now interpolates
+the critic's stage and slide reference through release and projects finite
+actor and TD bootstrap values to ±12. The raw fit and actor inputs remain
+unchanged. In `final_metrics.py 2501 2000`, the paired release norms fell to
+16.90 and 13.00, minimum objectives from −1191.55 and −6266.17 to 1.59 and
+−9.62. The value change alone preserved both unaffected sub-batch gradients
+exactly (60 and 56 rows). The full patch preserved both T0 control rows
+exactly in `row.py`.
+
+In `real/replay.py` and `real/mujoco_cpu.py 3 4 5`, policy 2000 failed
+to lower while holding and missed the knob from T4. The double-precision
+MuJoCo plant completed 0/8, 0/8 and 5/8. In `stages/expert.py` all eight
+T3 experts succeeded with the existing bank. At 16 steps the WM missed
+all eight entries despite a 2 mm mean TCP height error. Share descent
+credit with the TCP, keep the hand open during withdrawal, guide it over
+the rim and detach the moving panel target from slide progress. In
+`stages/compete.py after` the seated open objective rose from −802.70 to
+4.01 vs 1.85 for holding. The old critic still favors waiting at T3 and T4.
+Of 1,549 warnings in 3,581 completed episodes at 1400–1700, 1,518 included
+infeasibility. In `stop.py after` a T5 push reached load 1.127 vs WM 0.772.
+Discourage further translation into existing spring load. Native rewards,
+process transitions and banks are unchanged. No retraining or claim of
+improved success or stop rates.
+
+In bwrap, `uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"
+tests/test_drawer_rl.py tests/test_kuka_mdp.py tests/test_opt_learner.py
+tests/test_reward_gradients.py tests/test_supermimic_resume.py` passed 142
+tests in 250.32 s (7 GPU cases deselected, 23 warnings). CUDA remained
+uninitialized at exit. CPU fullgraph eager-backend forward and actor
+gradients matched exactly. Both v3 snapshots restored matching network,
+normalizer and optimizer tensors in the CPU runner before its required
+CUDA RNG device-count check (one saved, zero visible). GPU resume remains
+untested.

@@ -162,6 +162,13 @@ therefore includes the controller state, split by whether it depends on the plan
   noise. Evaluation uses clean observations.
 - **Critic** combines rollout state, context and actor observation. The world model predicts
   shortest-turn rotation-vector increments.
+  For Drawer alone, the critic encodes the six-step release witness by interpolating
+  from release to push and from zero to the current slide reference. Its old standalone
+  fraction slot stays zero. This avoids a rare input exceeding 60 standard deviations
+  while keeping the actor observation and checkpoint dimensions unchanged.
+  Drawer limits finite bootstrap values to ±12 for both the actor and TD(λ) targets.
+  This engineering limit allows the +10 event and the dense credit in a 16-step window.
+  The critic still fits raw predictions and step costs retain their full magnitude.
 
 ### Rewards (native; imagination recomputes the same terms analytically from imagined states)
 
@@ -213,8 +220,17 @@ Banana and shelf place allow a 15 mm landing gap with a 10 mm sigmoid width. Sup
 an open command in the drop zone. Drawer pays 0.25/s while alive from seating in stage 1 through stages 2–3.
 These credits keep a closed grasp rewarding across the boundary while the fingers take time to open.
 
-Drawer's imagined TCP target moves from 20 mm in front of the panel during the stage 2 push
-to 70 mm in stage 3 so the closed hand retreats from the knob.
+Drawer splits stage 1 placement credit equally between the pod and TCP. The TCP target
+retains up to 60 mm carry height as lateral error grows. Charge opening while held
+until the pod is inside, then charge closing through the first 40 mm of withdrawal
+from the grasp pose. In stage 2 the TCP approaches a waypoint 110 mm above the housing
+origin before descending outside the rim. Its target moves from 20 mm in front of the
+panel during the push to 70 mm in stage 3 for retreat. Detach the slide in this moving
+target so only close progress supplies a slide gradient during the push.
+Above 60% peak spring load, charge continued translation towards the current setpoint
+at 0.5/s times the squared positive projection of the clipped command onto the TCP
+lag direction. Scale this linearly to full weight at 100% load. This uses the measured
+pre-step load in replay or the corresponding imagined state.
 The imagined final hold requires a positive gap between the hand and object or fixture boxes,
 pod speeds at most 0.03 m/s and 0.5 rad/s, and slide speed at most 0.03 m/s.
 

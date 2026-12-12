@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import torch
 
 from clab.cell.control import POLICY_DT
-from clab.rl.kinematics import IiwaKinematics
+from clab.rl.kinematics import IiwaKinematics, spring_load
 from clab.rl.kuka_mdp import (
     _ANALYTIC_FIELDS,
     _BOOKKEEPING,
@@ -33,6 +33,20 @@ _PREDICTED = _ROBOT_FIELDS + _OBJECT_FIELDS + (("slide_q", 1), ("slide_dq", 1)) 
 _MODEL = _PREDICTED + _ANALYTIC_FIELDS
 _PROCESS = tuple((key, 1) for key in geo.PROCESS_FIELDS)
 _HORIZON = round(native.TASK.horizon_s / POLICY_DT)
+
+
+def _panel_reach(tcp, end, stage):
+    # The hand must clear the 74 mm rim with its fingers before descending
+    # outside. The expert crosses at 110 mm. Only close progress should pay
+    # for moving the slide, never moving the target towards a stationary hand.
+    offset = torch.where(stage < 3, 0.02, 0.07)
+    panel = geo.panel_target(end.fixture, end.fixture_rotation, end.slide.detach(), offset)
+    x, y, z = geo.housing_local(tcp, panel, end.fixture_rotation).unbind(-1)
+    clearance = 0.11 - native.PUSH_Z
+    via_rim = torch.stack((x, y, z - clearance), -1).norm(dim=-1) + clearance
+    direct = (tcp - panel).norm(dim=-1)
+    distance = torch.where((stage == 2) & (x < 0), via_rim, direct)
+    return 1 - torch.tanh(10 * distance)
 
 
 def advance_process(fields, *, slide, pod_z, inside, grasped, contact):
@@ -97,6 +111,9 @@ class _Endpoint:
 
 class DrawerMDP(KukaMDP):
     task = "drawer"
+    # One +10 event and less than 2 dense units per 16-step window. Use the
+    # same scale for extrapolated losses, without clipping actual step costs.
+    bootstrap_limit = 12.0
     physical_frame_dim = 51 + 2
     frame_dim = physical_frame_dim + geo.PROCESS_OBS_DIM
     obs_dim = 5 * physical_frame_dim + geo.PROCESS_OBS_DIM
@@ -171,8 +188,14 @@ class DrawerMDP(KukaMDP):
 
     def critic_features(self, s, c, obs):
         previous = self.state.slices["previous_action"]
+        frames, process = obs.split((5 * self.physical_frame_dim, geo.PROCESS_OBS_DIM), -1)
+        slide = self.state.get(s, "slide_q").squeeze(-1)
         return torch.cat(
-            (s[..., : previous.start], geo.clip_action_history(s[..., previous]), c, obs), -1
+            (
+                s[..., : previous.start], geo.clip_action_history(s[..., previous]), c,
+                frames, geo.critic_process(process, slide),
+            ),
+            -1,
         )
 
     def _append_frame(self, obs, frame):
@@ -316,15 +339,19 @@ class DrawerMDP(KukaMDP):
         seen = self.state.get(s1, "confirmed").squeeze(-1).bool() | (stage >= 1)
         held = end.held.detach()
         grasp_stage_reach = torch.where(seen, 1.0, held + (1 - held) * grasp_reach * ready)
-        panel_offset = torch.where(stage < 3, 0.02, 0.07)
-        panel = geo.panel_target(end.fixture, end.fixture_rotation, end.slide, offset=panel_offset)
-        panel_reach = 1 - torch.tanh(10 * (tcp_p - panel).norm(dim=-1))
-        reach = torch.where(stage < 2, grasp_stage_reach, 1 + panel_reach)
+        reach = torch.where(stage < 2, grasp_stage_reach, 1 + _panel_reach(tcp_p, end, stage))
 
         goal = geo.drawer_goal(end.fixture, end.fixture_rotation, end.slide)
-        progress = stage + geo.stage_progress(
+        progress = geo.stage_progress(
             stage, end.pod[:, 2], self.state.get(s1, "pod_z0").squeeze(-1), end.pod, goal, end.slide
         )
+        # In a held descent the model tracks the TCP much better than the pod.
+        # Share the placement credit, keeping the expert hover height during carry.
+        lateral = (tcp_p[:, :2] - goal[:, :2]).norm(dim=-1)
+        hover = 0.06 * (1 - torch.exp(-(lateral / 0.04).square()))
+        dz = tcp_p[:, 2] - goal[:, 2] - native.GRASP_Z - hover
+        hand_progress = (-10 * torch.stack((lateral, dz), -1).norm(dim=-1)).exp()
+        progress = stage + torch.where(stage == 1, 0.5 * (progress + hand_progress), progress)
         alive = ~self.state.get(s1, "failed").squeeze(-1).bool()
 
         # Credit the endpoint as soon as the pod seats, and keep it through the push.
@@ -340,19 +367,31 @@ class DrawerMDP(KukaMDP):
                 *IiwaKinematics.flange_from_frames(frames), self.state.get(s, "gripper_q")
             )
             pre_held, _, _ = self._pod_grasp(pre_pod, pre_rotation, pre_hand)
-            over, seated = geo.pod_regions(
+            _, seated = geo.pod_regions(
                 geo.housing_local(pre_pod, end.fixture, end.fixture_rotation),
                 self.state.get(s, "slide_q").squeeze(-1),
             )
             previous = self.state.get(s, "stage").squeeze(-1)
             was_alive = ~self.state.get(s, "failed").squeeze(-1).bool()
-            outside = pre_held * was_alive * ((previous == 0) | ((previous == 1) & ~over.bool()))
+            outside = pre_held * was_alive * ((previous == 0) | ((previous == 1) & ~seated.bool()))
             inside = was_alive * (previous == 1) * seated
             pre_tcp, _ = IiwaKinematics.tcp_from_frames(frames)
             pre_grasp, _ = geo.drawer_grasp_pose(pre_pod, end.fixture_rotation)
             pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
             approach = was_alive & (previous == 0) & (pre_held == 0) & (pre_distance > 0.04)
+            withdrawing = was_alive & (previous == 2) & (pre_distance < 0.04)
 
+            # The predicted endpoint can miss the first contact spike. Charge
+            # continued motion into an already loaded spring, leaving retreat free.
+            load = spring_load(
+                self.state.get(s, "arm_q"), self.state.get(s, "q_des"), self.state.get(s, "qdot_des")
+            ).amax(-1)
+            pressure = ((load - 0.6) / 0.4).clamp(0, 1)
+            lag = self.state.get(s, "setpoint_position") - pre_tcp
+            direction = torch.nn.functional.normalize(lag, dim=-1)
+
+        # Only the clipped translation reaches the controller.
+        into_load = (direction * a[:, :3].clamp(-1, 1)).sum(-1).relu()
         # Pay opening beyond the loaded band, with a derivative from the first
         # decompression of the pads. Later stages retain the completed release credit.
         low, high = geo.HELD_BAND
@@ -365,8 +404,9 @@ class DrawerMDP(KukaMDP):
             0.2 * ((reach + progress + release) * alive)
             + 0.25 * placed_pod * alive
             - self.outside_release_penalty * outside * self._commands_open(a)
-            - self.inside_hold_cost * inside * self._commands_closed(a)
+            - self.inside_hold_cost * (inside + withdrawing) * self._commands_closed(a)
             - 0.2 * approach * self._commands_closed(a)
+            - 0.5 * pressure * into_load.square()
         )
 
     def action_bound_cost(self, a):

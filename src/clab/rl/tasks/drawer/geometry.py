@@ -69,6 +69,23 @@ def process_observation(proc, success_count, required_steps):
     )
 
 
+def critic_process(process, slide):
+    """Interpolate the release and push observations over the six-step witness."""
+    lift, release, push, hold, failed, z0, grasp, confirmed, free, ref, pushed, count, done = (
+        process.unbind(-1)
+    )
+    # A standalone nonzero release fraction occurs for at most five ticks. Its
+    # empirical z-score reached 65. Encode the same fraction on the two common
+    # stages instead, including the slide reference that a completed release sets.
+    return torch.stack(
+        (
+            lift, release - free, push + free, hold, failed, z0, grasp, confirmed,
+            torch.zeros_like(free), ref + free * slide, pushed, count, done,
+        ),
+        -1,
+    )
+
+
 def housing_local(p, fixture_p, fixture_R):
     """Express a base-frame point in the housing, preserving float32 geometry under TF32."""
     return (fixture_R * (p - fixture_p).unsqueeze(-1)).sum(-2)

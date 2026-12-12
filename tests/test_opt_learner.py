@@ -177,6 +177,53 @@ def test_critic_huber_preserves_mse_and_limits_one_outlier(cpu_only):
     print(f"MSE/Huber loss {mse:g}/{huber:g}, grad norm {grad.norm():g}/{robust_grad.norm():g}")
 
 
+def test_bootstrap_limits_actor_and_td_but_not_critic_fit(monkeypatch, cpu_only):
+    from clab.rl.tasks.drawer.mdp import DrawerMDP
+
+    mdp = SimpleNamespace(
+        input_dim=2, delta_dim=1, state_dim=1, obs_dim=1, action_dim=1,
+        context_dim=0, critic_dim=1, error_floor=[0.1],
+    )
+    cfg = SuperMimicConfig(
+        wm_hidden=(4,), policy_hidden=(4,), critic_hidden=(4,), amp="none", optimizer="adam",
+        horizon=1, policy_batch_size=4, critic_epochs=1, critic_minibatches=1,
+    )
+    agent = SuperMimicAgent(mdp, cfg, "cpu")
+    # The measured failure was a steep terminal value in a single row. Keep
+    # the raw critic differentiable outside the target range so it can recover.
+    bias = agent.critic.net[-1].bias
+    monkeypatch.setattr(agent.critic, "forward", lambda x: x[..., 0] + bias[0])
+    x = torch.tensor([[1.0], [-3.0], [10.0], [-7360.0]], requires_grad=True)
+    assert torch.equal(agent._bootstrap_value(x), agent.critic(x))
+    mdp.bootstrap_limit = DrawerMDP.bootstrap_limit
+    projected = agent._bootstrap_value(x)
+    assert torch.equal(projected[:3], agent.critic(x)[:3])
+    assert projected[-1] == -mdp.bootstrap_limit
+    (dx,) = torch.autograd.grad(projected.sum(), x)
+    assert dx[:, 0].tolist() == [1, 1, 1, 0]
+
+    # Exercise both consumers. Without projection the last row dominates the mean.
+    weight = agent.policy.net[-1].bias
+    terminal = x.detach() + weight * x.detach()
+    zeros = torch.zeros(1, 4)
+    feats = [torch.zeros_like(x), terminal]
+    rollout = (feats, zeros, zeros, zeros + 1, zeros[0] + 1, [], torch.ones(6, dtype=torch.bool),
+               torch.tensor(True))
+    monkeypatch.setattr(agent, "_imagine_rollout", lambda start: rollout)
+    _, metrics, flags = agent._update_actor({})
+    assert flags.all()
+    torch.testing.assert_close(metrics["policy_grad_norm"], cfg.gamma * x[:3].sum().detach() / 4)
+    # One terminal bootstrap contributes to each target. The fitted raw value
+    # starts above the cap, so clipping the prediction would erase its gradient.
+    features = torch.stack([torch.full_like(x, 20.0), x.detach()])
+    loss, checks = agent._update_critic(features, zeros, zeros, zeros + 1)
+    expected = 2 * torch.nn.functional.huber_loss(
+        features[0, :, 0], cfg.gamma * projected.detach(), delta=cfg.critic_huber_delta
+    )
+    torch.testing.assert_close(loss, expected)
+    assert checks.all() and bias.grad.item() > 0
+
+
 @pytest.mark.parametrize("early_done", [False, True])
 def test_masked_critic_matches_sliced_minibatches(early_done, monkeypatch, cpu_only):
     torch.manual_seed(1307)
