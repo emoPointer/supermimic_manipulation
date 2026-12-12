@@ -43,7 +43,7 @@ def run_mlp(net, x: torch.Tensor, amp: str) -> torch.Tensor:
 class RunningNorm(nn.Module):
     """Parallel running moments with explicit updates and checkpointed buffers."""
 
-    def __init__(self, dim: int, max_count: float = 2e8, eps: float = 1e-2):
+    def __init__(self, dim: int, max_count: float = 2e8, eps: float = 1e-2, *, std_floor=None):
         super().__init__()
         if dim < 1 or not math.isfinite(max_count) or max_count <= 0:
             raise ValueError("Normalizer dimension and max_count must be positive")
@@ -56,6 +56,8 @@ class RunningNorm(nn.Module):
         self.register_buffer("count", torch.zeros((), dtype=torch.int64))
         self.max_count = math.ceil(max_count)
         self.eps = eps
+        # Task-defined feature scales move with the network but are not learned moments.
+        self.register_buffer("std_floor", std_floor, persistent=False)
 
     @torch.no_grad()
     def update_masked(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
@@ -107,7 +109,8 @@ class RunningNorm(nn.Module):
         self.count.copy_(total)
 
     def std(self) -> torch.Tensor:
-        return torch.sqrt(self.var + self.eps**2)
+        std = torch.sqrt(self.var + self.eps**2)
+        return std if self.std_floor is None else torch.maximum(std, self.std_floor)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return (x - self.mean) / self.std()
@@ -233,13 +236,15 @@ class Policy(nn.Module):
 
 
 class Critic(nn.Module):
-    def __init__(self, input_dim: int, hidden=(256, 128), normalizer_max_count=2e8, *, amp="none"):
+    def __init__(
+        self, input_dim: int, hidden=(256, 128), normalizer_max_count=2e8, *, amp="none", std_floor=None
+    ):
         super().__init__()
         self.amp = amp
         self.net = mlp(input_dim, hidden, 1)
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
-        self.norm = RunningNorm(input_dim, normalizer_max_count)
+        self.norm = RunningNorm(input_dim, normalizer_max_count, std_floor=std_floor)
 
     def forward(self, features):
         return run_mlp(self.net, self.norm(features), self.amp).squeeze(-1)

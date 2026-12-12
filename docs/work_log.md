@@ -2997,3 +2997,36 @@ gradients matched exactly. Both v3 snapshots restored matching network,
 normalizer and optimizer tensors in the CPU runner before its required
 CUDA RNG device-count check (one saved, zero visible). GPU resume remains
 untested.
+
+## 2026-12-13 07:47 JST · tee_place v1 release and critic
+
+At 2a5a25f, the v1 log shows SIGTERM after iteration 2500 and a save at
+2501. At 2050 the critic loss was 157.602 and the pre-clip policy gradient
+norm was 598.052. No replay or 2050 weights survived to attribute that update.
+
+In a private CPU device tree, `"$D/cpu" uv run python "$D/real.py" cf 2000 2501`
+used the first 16 held-out starts per category with FP64 MuJoCo and impedance.
+Both actors carried the lowered T away without releasing, reaching mean XY
+errors of 220 and 103 mm at step 160. Fixed opening succeeded 16/16 at steps
+21–22. In `expert.py`, seeds 0–3 gave 40/40 native recall, 0/912 contact
+false positives and five extra clear frames. Both 1k and 2k WMs earned +10
+in all 16 full-expert windows at each of 15, 10 and 5 steps before success.
+
+In `probe.py`, changing only the release count scale moved the 2501 mean
+value on measured open endpoints from −139.74 to 4.36. Give this critic
+feature a one-step standard deviation floor. A 2k high drop also reached
+−354 with zero streak, so use the existing ±12 actor and TD bootstrap limit.
+With identical weights in `diag.py before` and `diag.py after`, 2501 lowered
+open minus hold J rose from −174.696 to 2.319. Mean first open-command
+gradients went from −0.00659 to 0.06898 at 2k and −5.177 to 0.07082 at 2501.
+The 2k critic still prefers holding high over a fixed descent. No retraining.
+
+`parity.py` matched the other 13 critics and their input gradients exactly.
+The new regression failed against the baseline. `uv run ruff check src tests`
+passed. With the CPU marker selection, `uv run pytest -q tests/test_tee_place_rl.py
+tests/test_reward_gradients.py tests/test_kuka_mdp.py` passed 106 tests
+(5 GPU cases deselected, 395.36 s). Learner, resume and two tee checks passed
+23 (2 deselected, 261.94 s). Both exited with CUDA uninitialized.
+`resume.py` loaded the original train bank and matched 1k's contract, learned
+tensors and optimizer state before the CUDA RNG count check (one saved, zero
+visible). The replay must refill. GPU resume and policy improvement are untested.

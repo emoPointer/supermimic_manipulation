@@ -166,7 +166,10 @@ therefore includes the controller state, split by whether it depends on the plan
   from release to push and from zero to the current slide reference. Its old standalone
   fraction slot stays zero. This avoids a rare input exceeding 60 standard deviations
   while keeping the actor observation and checkpoint dimensions unchanged.
-  Drawer limits finite bootstrap values to ±12 for both the actor and TD(λ) targets.
+  For tee_place, the critic uses a minimum standard deviation of one step for the
+  consecutive success count. Rare partial holds otherwise amplify the release signal.
+  Replay stores the raw count and the ten-step threshold stays unchanged.
+  Drawer and tee_place limit finite bootstrap values to ±12 for both the actor and TD(λ) targets.
   This engineering limit allows the +10 event and the dense credit in a 16-step window.
   The critic still fits raw predictions and step costs retain their full magnitude.
 

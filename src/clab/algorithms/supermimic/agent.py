@@ -263,7 +263,8 @@ class SuperMimicAgent:
             self.device
         )
         self.critic = Critic(
-            mdp.critic_dim, cfg.critic_hidden, cfg.normalizer_max_count, amp=cfg.amp
+            mdp.critic_dim, cfg.critic_hidden, cfg.normalizer_max_count, amp=cfg.amp,
+            std_floor=getattr(mdp, "critic_std_floor", None),
         ).to(self.device)
 
         def optimizer(model, betas=(0.9, 0.999)):

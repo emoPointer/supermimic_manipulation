@@ -177,6 +177,41 @@ def test_placement_rewards_and_commands(mdp):
     torch.testing.assert_close(slope[:, 6], s.new_full((4,), 0.005))
 
 
+def test_rare_release_streak_critic(mdp):
+    """A nearly absent streak must still have a one-tick scale in the critic."""
+    cfg = SuperMimicConfig(
+        wm_hidden=(8,), policy_hidden=(8,), critic_hidden=(8,), amp="none", optimizer="adam"
+    )
+    agent = SuperMimicAgent(mdp, cfg, "cpu")
+    norm = agent.critic.norm
+    # Match the late run's rare positives without altering the empirical moments.
+    s = pinch(mdp, 3).float()
+    counts = torch.tensor([0.0, 4.0, 9.0], requires_grad=True)
+    mdp.state.get(s, "success_count")[:, 0] = counts
+    c = context(mdp, s, 0.0)
+    features = mdp.critic_features(s, c, mdp.observe(s, c).repeat(1, 5))
+    column = mdp.state_dim - 2  # Last state column after omitting the clock.
+    torch.testing.assert_close(features[:, column], counts)
+    norm.mean[column] = 0.0022
+    norm.var.fill_(0.0114)
+    raw = (features - norm.mean) / (norm.var + norm.eps**2).sqrt()
+    assert raw[-1, column] > 80
+    expected = raw.detach().clone()
+    expected[:, column] = counts.detach() - norm.mean[column]
+    scaled = norm(features)
+    torch.testing.assert_close(scaled, expected, rtol=0, atol=0)
+    (grad,) = torch.autograd.grad(scaled[:, column].sum(), counts)
+    torch.testing.assert_close(grad, torch.ones_like(counts))
+    assert set(norm.state_dict()) == {"mean", "var", "count"}
+
+    # A large estimate can also occur without a streak. Only bootstrap consumers
+    # should see the limit, so the unsaturated critic can still fit its target.
+    with torch.no_grad():
+        agent.critic.net[-1].bias.fill_(-354.0)
+    torch.testing.assert_close(agent.critic(features), counts.new_full((3,), -354))
+    torch.testing.assert_close(agent._bootstrap_value(features), counts.new_full((3,), -12))
+
+
 def test_candidate_streak_and_limits(mdp):
     s = pinch(mdp, 7).float()
     g = mdp.state.get
@@ -317,6 +352,7 @@ def test_expert_collection_and_release(tmp_path, monkeypatch):
             contacts[active].sum().item(),
         )
         assert candidates[last].sum() == 40
+        assert candidates[active & wins].all()
         assert contacts[active].any() and not candidates[active & contacts].any()
         return result
 
