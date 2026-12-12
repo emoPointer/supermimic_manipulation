@@ -213,7 +213,9 @@ These credits keep a closed grasp rewarding across the boundary while the finger
 
 Square uses lateral offset, two-sided tilt and `sin²(2 yaw)` in the peg frame to score alignment
 (up to 0.2/s). As alignment rises from zero to one, the single transport target moves from 65 mm
-above the peg centre to the seat at −20 mm. The hard threading test is unchanged. Its surrogate
+above the peg centre to the seat at −20 mm. To tolerate world-model error at the seat, imagination
+allows 8 mm each for lower axial overrun, height error and penetration, and 10° of two-sided tilt.
+The upper peg end, support and hand clearance retain their 1 mm thresholds. The threading surrogate
 uses sigmoid widths of 2 mm for the axis and 10 mm each for the axial and hole margins. Only aligned
 entry needs its downward pull, so the backward pass scales it by alignment until threading and
 leaves further descent to transport and insertion.

@@ -42,6 +42,10 @@ class SquareShaping:
 
     rest_linear: float = FreeObjectMDP.rest_linear
     rest_angular: float = FreeObjectMDP.rest_angular
+    imagined_axial_tolerance: float = 0.008
+    imagined_height_tolerance: float = 0.008
+    imagined_penetration_tolerance: float = 0.008
+    imagined_tilt_degrees: float = 10.0
     carry_weight: float = 0.2
     release_radius: float = 0.01
     early_release_penalty: float = 0.5
@@ -107,6 +111,7 @@ class SquareMDP(FreeObjectMDP):
 
     @staticmethod
     def _landing(pose, goal):
+        # Native measurements use this gate to retire reaching at seating.
         terms = square_success_geometry(*pose)
         return terms["threaded"] & terms["height"] & terms["tilt"]
 
@@ -121,11 +126,21 @@ class SquareMDP(FreeObjectMDP):
     def candidate_margins(self, s, c):
         return self._margins_at_pose(s, self._pose(s, c), self._hand(s))
 
+    def _success_margins(self, *pose):
+        return square_success_margins(
+            *pose,
+            lower_axial_tolerance=self.shaping.imagined_axial_tolerance,
+            height_tolerance=self.shaping.imagined_height_tolerance,
+            max_tilt_degrees=self.shaping.imagined_tilt_degrees,
+        )
+
     def _margins_at_pose(self, s, pose, hand):
         velocity = self.state.get(s, "object_velocity")
         return {
-            **square_success_margins(*pose),
-            **square_contact_margins(*pose, hand),
+            **self._success_margins(*pose),
+            **square_contact_margins(
+                *pose, hand, max_penetration=self.shaping.imagined_penetration_tolerance
+            ),
             "linear_slow": self.shaping.rest_linear - velocity[:, :3].norm(dim=-1),
             "angular_slow": self.shaping.rest_angular - velocity[:, 3:].norm(dim=-1),
         }
@@ -154,7 +169,7 @@ class SquareMDP(FreeObjectMDP):
             pose = self._pose(s, c)
             (tcp, _), hand = self._tcp_and_hand(s)
             held, _, _ = self._grasp_from_hand(pose, hand)
-            threaded = square_threaded(square_success_margins(*pose))
+            threaded = square_threaded(self._success_margins(*pose))
             relative = quat_apply_inverse(pose[3], pose[0] - pose[2])
             over_peg = relative[:, :2].norm(dim=-1) < self.shaping.release_radius
             early = held * (~threaded & ~over_peg)
@@ -175,7 +190,7 @@ class SquareMDP(FreeObjectMDP):
     def _task_reward(self, s, a, s1, c):
         pose = self._pose(s1, c)
         tcp = IiwaKinematics.tcp_pose(self.state.get(s1, "arm_q"))
-        margins = square_success_margins(*pose)
+        margins = self._success_margins(*pose)
         return self._reward_at_pose(s, a, c, pose, tcp, self._hand(s1), margins)
 
     def _imagined_terms(self, s, a, s1, c, frames, tcp):

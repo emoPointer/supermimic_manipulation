@@ -52,14 +52,23 @@ def square_goal(peg_p):
     return peg_p + peg_p.new_tensor((0, 0, nut.NUT_SEATED_OFFSET + task.SEAT_DROP)), None
 
 
-def square_success_margins(nut_p, nut_q, peg_p, peg_q):
-    """Native threading, seated-height and two-sided tilt margins.
+def square_success_margins(
+    nut_p, nut_q, peg_p, peg_q, *,
+    lower_axial_tolerance=None, height_tolerance=None, max_tilt_degrees=None,
+):
+    """Threading, seated-height and two-sided tilt margins with native defaults.
 
     Intersect each rod edge with both slab faces in the nut frame. The end tolerance
     applies along the rod only. The opening excludes its boundary; the endpoints,
     seated-height tolerance and tilt limit include theirs. Tilt is a cosine margin,
     all other margins are metres.
     """
+    if lower_axial_tolerance is None:
+        lower_axial_tolerance = task.CRITERIA.max_penetration
+    if height_tolerance is None:
+        height_tolerance = task.CRITERIA.seated_height_tolerance
+    if max_tilt_degrees is None:
+        max_tilt_degrees = task.CRITERIA.max_tilt_degrees
     corners = nut_p.new_tensor(((-1, -1), (-1, 1), (1, -1), (1, 1))) * nut.PEG_HALF_WIDTH
     z = corners.new_full((4, 1), nut.PEG_HALF_HEIGHT)
     ends = torch.stack((torch.cat((corners, -z), -1), torch.cat((corners, z), -1)), 1)
@@ -74,19 +83,21 @@ def square_success_margins(nut_p, nut_q, peg_p, peg_q):
     denominator = torch.where(dz.abs() > 1e-8, dz, 1.0)
     faces = nut_p.new_tensor((-nut.NUT_HALF_HEIGHT, nut.NUT_HALF_HEIGHT))
     fractions = (faces - lower[..., 2:3]) / denominator[..., None]
-    tolerance = task.CRITERIA.max_penetration / denominator.abs()[..., None]
-    axial = torch.minimum(fractions + tolerance, (1 + tolerance) - fractions)
+    # Fraction zero is the peg base even when the nut is upside down.
+    span = denominator.abs()[..., None]
+    lower_tol_f = lower_axial_tolerance / span
+    upper_tol_f = task.CRITERIA.max_penetration / span
+    axial = torch.minimum(fractions + lower_tol_f, (1 + upper_tol_f) - fractions)
     xy = lower[:, :, None, :2] + fractions[..., None] * edge[:, :, None, :2]
     relative = quat_apply_inverse(peg_q, nut_p - peg_p)
     normal = nut_p.new_tensor((0, 0, 1)).expand_as(nut_p)
     level = quat_apply_inverse(peg_q, quat_apply(nut_q, normal))[:, 2].abs()
     return {
         "thread_axis": dz.abs().amin(-1) - 1e-8,
-        "thread_axial": (axial * denominator.abs()[..., None]).amin(dim=(1, 2)),
+        "thread_axial": (axial * span).amin(dim=(1, 2)),
         "thread_hole": nut.HOLE_HALF_WIDTH - xy.abs().amax(dim=(1, 2, 3)),
-        "height": task.CRITERIA.seated_height_tolerance
-        - (relative[:, 2] - nut.NUT_SEATED_OFFSET).abs(),
-        "tilt": level - math.cos(math.radians(task.CRITERIA.max_tilt_degrees)),
+        "height": height_tolerance - (relative[:, 2] - nut.NUT_SEATED_OFFSET).abs(),
+        "tilt": level - math.cos(math.radians(max_tilt_degrees)),
     }
 
 
@@ -119,7 +130,7 @@ def square_pad_grasp(pads, nut_p, nut_q):
     )
 
 
-def square_contact_margins(nut_p, nut_q, peg_p, peg_q, hand):
+def square_contact_margins(nut_p, nut_q, peg_p, peg_q, hand, *, max_penetration=None):
     """Proxy margins for base support, peg/table penetration and moving-finger release.
 
     Within the table workspace, the nut's lowest collision vertex determines its
@@ -127,6 +138,8 @@ def square_contact_margins(nut_p, nut_q, peg_p, peg_q, hand):
     The mesh hulls tighten the eight finger OBBs on the shared nut-face axes;
     each of the four pad boxes and each of the five nut pieces is tested separately.
     """
+    if max_penetration is None:
+        max_penetration = task.CRITERIA.max_penetration
     nut_r, peg_r = quat_matrix(nut_q), quat_matrix(peg_q)
     boxes = part_boxes_on("square", "nut", nut_p)
     centre, half, _ = boxes
@@ -144,7 +157,6 @@ def square_contact_margins(nut_p, nut_q, peg_p, peg_q, hand):
     ).amin(-1)
     return {
         "supported": 0.001 - peg_gap[:, 0],
-        "no_penetration": task.CRITERIA.max_penetration
-        + torch.minimum(peg_gap.amin(-1), table_gap),
+        "no_penetration": max_penetration + torch.minimum(peg_gap.amin(-1), table_gap),
         "released": hand_gap - 0.001,
     }

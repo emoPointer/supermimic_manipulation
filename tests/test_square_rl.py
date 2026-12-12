@@ -295,7 +295,7 @@ def test_success_streak_support_speed_and_clearance(mdp):
     nut.copy_(s.new_tensor((0.63, -0.1, 0.03)))
     c = _context(mdp, s, (0, 0, native.NUT_SEATED_OFFSET))
     nut[1, 2] += 0.0015  # inside the seated height band, above the support band
-    nut[2, 2] -= 0.0015  # inside the seated height band, penetrating the base
+    nut[2, 2] -= mdp.shaping.imagined_penetration_tolerance + 0.0015
     g(s, "object_velocity")[3, 0] = mdp.shaping.rest_linear + 0.0001
     g(s, "object_velocity")[4, 4] = mdp.shaping.rest_angular + 0.001
     assert mdp._candidate(s, c).tolist() == [1, 0, 0, 0, 0]
@@ -314,6 +314,72 @@ def test_success_streak_support_speed_and_clearance(mdp):
             expected[0] += 10
         torch.testing.assert_close(reward, expected)
         s = next_s
+
+
+@pytest.mark.parametrize("flipped", [False, True])
+@pytest.mark.parametrize(
+    "z_mm, axis_mm, tilt_deg, threaded, failure",
+    [
+        (22, 0, 0, False, "thread_axial"),
+        (42, 0, 0, False, "thread_axial"),
+        (-20.643, 0, 0, True, None),
+        (-23.5, 0, 0, True, None),
+        (-25, 0, 0, True, None),
+        (-25, 1.5, 3, True, None),
+        (-23, 1.5, 6, True, None),
+        # At 6 degrees the low rim adds 4.52 mm to the centre's 5 mm penetration.
+        (-25, 1.5, 6, True, "no_penetration"),
+        (-29.5, 0, 0, False, "no_penetration"),
+        (-19, 0, 11, True, "tilt"),
+        (-20, 8, 0, False, "thread_hole"),
+        (-20, 0, 0, True, "released"),
+        (-18.5, 0, 0, True, "supported"),
+    ],
+)
+def test_square_seating_tolerances(mdp, flipped, z_mm, axis_mm, tilt_deg, threaded, failure):
+    s = _held_state(mdp, 1)
+    get = mdp.state.get
+    offset = (axis_mm / 1000, 0, z_mm / 1000)
+    if failure != "released":
+        get(s, "gripper_q").zero_()
+        peg = s.new_tensor((0.63, -0.1, TABLE_Z + task.PEG_ROOT_Z))
+        get(s, "object_position").copy_(peg + s.new_tensor(offset))
+    roll = math.radians(tilt_deg + 180 * flipped)
+    rot = rotation_from_vector(s.new_tensor([[roll, 0, 0]]))
+    get(s, "object_rotation").copy_(matrix_to_six(rot))
+    c = _context(mdp, s, offset)
+    action = s.new_zeros(1, 7)
+    action[:, 6] = 1
+    get(s, "previous_action").copy_(action)
+    margins = mdp.candidate_margins(s, c)
+    reward, done, candidate = mdp.reward_and_candidate(s, action, s, c)
+    values = {key: margin.item() for key, margin in margins.items()}
+    print(
+        f"square {flipped=} {z_mm=} {axis_mm=} {tilt_deg=} {failure=} "
+        f"reward={reward.item():.9f} margins={values}"
+    )
+    assert geometry.square_threaded(margins).item() == threaded
+    assert not done.item() and candidate.item() == int(failure is None)
+    if failure:
+        assert margins[failure].item() < 0
+    if failure is None or (threaded and failure == "no_penetration"):
+        assert reward.item() > 0.06
+
+    pose = mdp._pose(s, c)
+    hand = mdp._hand(s)
+    cfg = task.CRITERIA
+    defaults = geometry.square_success_margins(*pose) | geometry.square_contact_margins(*pose, hand)
+    explicit = geometry.square_success_margins(
+        *pose,
+        lower_axial_tolerance=cfg.max_penetration,
+        height_tolerance=cfg.seated_height_tolerance,
+        max_tilt_degrees=cfg.max_tilt_degrees,
+    )
+    explicit.update(geometry.square_contact_margins(*pose, hand, max_penetration=cfg.max_penetration))
+    torch.testing.assert_close(defaults, explicit, rtol=0, atol=0)
+    assert torch.equal(mdp._landing(pose, None), native.seating_geometry(*pose, cfg))
+    for key in ("thread_axis", "thread_hole", "supported", "released"):
+        assert torch.equal(margins[key], defaults[key])
 
 
 def test_reset_regions(square_env):

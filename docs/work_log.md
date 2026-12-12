@@ -2580,3 +2580,22 @@ negative derivatives and a minimum reward increase of 2.246e−5.
 `uv run pytest -q -m "not gpu"` passed 381 tests with 21 deselected and
 23 warnings in 393.78 s. `torch.cuda.is_initialized()` was false at
 pytest shutdown and Python exit. No training or policy evaluation was run.
+
+## 2026-12-12 22:13 JST · Square seating tolerances in imagination
+
+Allowed 8 mm of lower axial overrun, height error and penetration and 10°
+of tilt in Square imagination. Kept the upper end, support, release and
+native landing unchanged. Against `8d23b38`, a stationary zero-delta replay
+at −21.143 mm recovered 0.064146 per step from 0.005443 and earned +10 on
+step 10. At −25 mm with 1.5 mm offset and 6° roll, the rim penetrates
+9.518 mm. Both faces keep threading and 0.060362 reward but fail the 8 mm
+penetration limit. At −23 mm the same offset and roll pass.
+
+Default geometry and contact outputs matched the baseline byte for byte
+over 1,024 poses per dtype (float32 and float64). Both 83-point descent
+sweeps were monotone. With a private CPU device tree and one OpenMP and
+OpenBLAS thread, `uv run ruff check src tests` passed, `uv run pytest -q
+tests/test_square_rl.py tests/test_reward_gradients.py` passed 121 tests in
+19.47 s and `uv run pytest -q -m "not gpu"` passed 407 with 21 deselected
+and 23 warnings in 392.47 s. CUDA stayed uninitialized at pytest shutdown
+and Python exit. No training or policy evaluation was run.
