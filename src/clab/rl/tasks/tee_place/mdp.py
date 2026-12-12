@@ -20,8 +20,6 @@ class TeePlaceMDP(FreeObjectMDP):
     early_release_penalty = 0.5
     hold_cost = 0.2
     placed_weight = 0.5
-    # A +10 event plus dense credit. Outliers also occur with no release streak.
-    bootstrap_limit = 12.0
     # 40 mm stem, with 2 mm tolerance for each pad.
     held_band = (0.036, 0.044)
     strict_margins = ("tilt", "released")
@@ -29,12 +27,6 @@ class TeePlaceMDP(FreeObjectMDP):
 
     def __init__(self, gripper, context_fields, *, max_steps=500, **settings):
         super().__init__(gripper, context_fields, max_steps=max_steps, **settings)
-        # Rare partial releases otherwise reach 84 standard deviations. Keep each
-        # tick distinct and preserve the raw counter in replay and the success test.
-        # The critic omits the clock immediately before the count.
-        count = self.state.slices["success_count"].start - self.state.widths["clock"]
-        self.critic_std_floor = torch.zeros(self.critic_dim)
-        self.critic_std_floor[count] = 1.0
 
     @staticmethod
     def _grasp_target(pose):

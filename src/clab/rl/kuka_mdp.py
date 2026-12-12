@@ -167,6 +167,9 @@ class KukaMDP:
     frame_dim = 51
     obs_dim = 5 * frame_dim
     reward_matches_native = False
+    # One +10 event plus dense credit; limits extrapolated bootstraps without
+    # clipping fitted predictions or actual step rewards.
+    bootstrap_limit = 12.0
     rest_linear = 0.03  # m/s, imagined free-object speed caps
     rest_angular = 0.5  # rad/s
     state = STATE
@@ -197,6 +200,12 @@ class KukaMDP:
         self.error_floor = torch.full((self.delta_dim,), 1e-2)
         for name in self.delta.slices.keys() & {"object_position", "object_rotation", "hinge_q"}:
             self.error_floor[self.delta.slices[name]] = 1e-3
+        # Rare success streaks otherwise shrink empirical std near eps and trigger
+        # extreme critic extrapolations. Keep one-tick scaling on the counter slot.
+        if type(self).critic_features is KukaMDP.critic_features:
+            count = self.state.slices["success_count"].start - self.state.widths["clock"]
+            self.critic_std_floor = torch.zeros(self.critic_dim)
+            self.critic_std_floor[count] = 1.0
 
     def _applied_action(self, s, a, c):
         if self.has_latency:

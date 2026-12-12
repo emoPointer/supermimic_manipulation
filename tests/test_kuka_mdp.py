@@ -995,3 +995,28 @@ def test_outer_link_contact_and_bin_support():
     print("Native-clear rejected by enclosure only:", int((ref & ~coarse_clear).sum()))
     assert counts[0] and not counts[2] and counts[3]
     assert counts[1] < int((ref & ~coarse_clear).sum())
+
+
+def test_all_tasks_bound_bootstrap_and_success_counter_scale():
+    from clab.rl.kuka_mdp import Fields
+    from clab.rl.tasks import TASK_BINDINGS
+
+    for name, binding in TASK_BINDINGS.items():
+        mdp = binding.mdp(None, Fields(binding.context_fields))
+        assert mdp.bootstrap_limit == 12.0, name
+        assert mdp.critic_std_floor.shape == (mdp.critic_dim,), name
+        nonzero = mdp.critic_std_floor.nonzero().flatten().tolist()
+        assert len(nonzero) == 1, (name, nonzero)
+        slot = nonzero[0]
+        s0 = torch.zeros(1, mdp.state_dim)
+        s1 = s0.clone()
+        mdp.state.get(s1, "success_count").fill_(1.0)
+        c = torch.zeros(1, mdp.context_dim)
+        obs0 = torch.zeros(1, mdp.obs_dim)
+        obs1 = obs0.clone()
+        if name == "drawer":
+            obs1[:, -2] = 1.0 / mdp.required_steps
+        diff = mdp.critic_features(s1, c, obs1) - mdp.critic_features(s0, c, obs0)
+        assert diff.nonzero(as_tuple=False)[:, 1].tolist() == [slot], name
+        expected = 1.0 / mdp.required_steps if name == "drawer" else 1.0
+        assert mdp.critic_std_floor[slot].item() == pytest.approx(expected), name

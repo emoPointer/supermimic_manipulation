@@ -111,9 +111,6 @@ class _Endpoint:
 
 class DrawerMDP(KukaMDP):
     task = "drawer"
-    # One +10 event and less than 2 dense units per 16-step window. Use the
-    # same scale for extrapolated losses, without clipping actual step costs.
-    bootstrap_limit = 12.0
     physical_frame_dim = 51 + 2
     frame_dim = physical_frame_dim + geo.PROCESS_OBS_DIM
     obs_dim = 5 * physical_frame_dim + geo.PROCESS_OBS_DIM
@@ -152,6 +149,9 @@ class DrawerMDP(KukaMDP):
         self.input = Fields((*_MODEL, *COMMAND_FIELDS, *self.context.widths.items()))
         self.input_dim = self.input.size
         self.error_floor[self.delta.slices["slide_q"]] = 1e-3
+        self.critic_std_floor = torch.zeros(self.critic_dim)
+        # Drawer appends process_observation, with success_count / required_steps at -2.
+        self.critic_std_floor[-2] = 1.0 / self.required_steps
         self.outside_release_penalty = outside_release_penalty
         self.inside_hold_cost = inside_hold_cost
         self.action_bound_weight = action_bound_weight
