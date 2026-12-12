@@ -2615,3 +2615,15 @@ and 0/787 on contact. At update 1,000 only 1/8 success−15 windows earned
 tests/test_reward_gradients.py` passed 96 tests in 21.15 s and `uv run pytest
 -q -m "not gpu"` passed 409 with 21 deselected and 26 warnings in 483.85 s.
 All checks used private CPU devices. CUDA stayed uninitialized.
+
+## 2026-12-12 23:37 JST · Drawer stage 3 retreat
+
+Moved the imagined panel target from 20 to 70 mm after closure so the hand
+earns more for withdrawing. At 30 mm the stage 2 to 3 reward rose from
+0.068816 to 0.076013 and the TCP x gradient changed from −0.099007 to
++0.085564 per metre. At 70 mm, clearance was 37.67 mm (32.67 mm with
++5 mm slide error). Rewards and TCP gradients matched `d9d404af` on all
+1,740 stage 0–2 expert endpoints. In CPU isolation, `uv run ruff check src
+tests` passed, `uv run pytest -q tests/test_drawer_rl.py tests/test_reward_gradients.py`
+passed 97 tests and `uv run pytest -q -m "not gpu"` passed 410 in 373.02 s.
+CUDA stayed uninitialized. No training was run.

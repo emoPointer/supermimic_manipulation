@@ -511,6 +511,44 @@ def test_completed_stage_credit_and_panel_location(mdp):
     assert geometry.push_contact(point, fixture, rot, slide, boxes).tolist() == [1, 0, 0, 0]
 
 
+def test_panel_push_then_retreat_after_closing(mdp, record_property):
+    # Hold the closed hand fixed and place the housing relative to the TCP.
+    # Rows 0–1 straddle the stage change. Rows 2–3 retreat with 0 and 5 mm slide error.
+    s, c = _states(mdp, 4)
+    g = mdp.state.get
+    g(s, "gripper_q").copy_(s.new_tensor((0.8, 0, 0.8, -0.81) * 2))
+    g(s, "stage")[:, 0] = s.new_tensor([2, 3, 3, 3])
+    g(s, "slide_q")[:, 0] = s.new_tensor([0.02, 0.02, 0.02, 0.025])
+    frames = IiwaKinematics.frames(g(s, "arm_q"))
+    tcp, rotation = IiwaKinematics.tcp_from_frames(frames)
+    fixture = mdp.context.get(c, "fixture_position")
+    front = 0.02 + native.PARTS["drawer"]["front_x"]
+    fixture.copy_(tcp - s.new_tensor((front, 0, native.PUSH_Z)))
+    fixture[:, 0] -= s.new_tensor([0.03, 0.03, 0.07, 0.07])
+    g(s, "object_position").copy_(fixture + s.new_tensor((0.02, 0, 0.029)))
+    action = s.new_zeros(4, 7)
+    action[:, 6] = -1
+    g(s, "previous_action").copy_(action)
+    pre = s.clone()
+    g(pre, "stage").fill_(2)
+    end = mdp._endpoint(s, c, frames)
+    reward, _, candidate = mdp.reward_and_candidate(pre, action, s, c)
+    shaped = mdp._shaping(pre, action, s, (tcp.requires_grad_(), rotation), end)
+    (gradient,) = torch.autograd.grad(shaped.sum(), tcp)
+    record_property("panel_rewards", reward.tolist())
+    record_property("panel_gradients_x", gradient[:2, 0].tolist())
+    assert reward[2] > reward[1] > reward[0]
+    assert gradient[0, 0] < 0 < gradient[1, 0]
+
+    gap = geometry.hand_clearance(
+        end.hand_boxes, end.pod, end.pod_rotation, fixture, end.fixture_rotation, end.slide,
+        margin=0.0,
+    )
+    record_property("retreat_gap_mm", (gap[2:] * 1000).tolist())
+    assert gap[2] > 0.02 and gap[3] > 0
+    assert candidate[2:].tolist() == [1, 1]
+
+
 def test_success_gradient_and_action_bounds(mdp):
     s, _ = _states(mdp, 1)
     mdp.state.get(s, "success_count").fill_(9)

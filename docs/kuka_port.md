@@ -213,7 +213,9 @@ Banana and shelf place allow a 15 mm landing gap with a 10 mm sigmoid width. Sup
 an open command in the drop zone. Drawer pays 0.25/s while alive from seating in stage 1 through stages 2–3.
 These credits keep a closed grasp rewarding across the boundary while the fingers take time to open.
 
-Drawer's imagined final hold requires a positive gap between the hand and object or fixture boxes,
+Drawer's imagined TCP target moves from 20 mm in front of the panel during the stage 2 push
+to 70 mm in stage 3 so the closed hand retreats from the knob.
+The imagined final hold requires a positive gap between the hand and object or fixture boxes,
 pod speeds at most 0.03 m/s and 0.5 rad/s, and slide speed at most 0.03 m/s.
 
 Square uses lateral offset, two-sided tilt and `sin²(2 yaw)` in the peg frame to score alignment

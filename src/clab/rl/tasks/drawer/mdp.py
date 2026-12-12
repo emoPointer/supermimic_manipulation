@@ -316,7 +316,8 @@ class DrawerMDP(KukaMDP):
         seen = self.state.get(s1, "confirmed").squeeze(-1).bool() | (stage >= 1)
         held = end.held.detach()
         grasp_stage_reach = torch.where(seen, 1.0, held + (1 - held) * grasp_reach * ready)
-        panel = geo.panel_target(end.fixture, end.fixture_rotation, end.slide, offset=0.02)
+        panel_offset = torch.where(stage < 3, 0.02, 0.07)
+        panel = geo.panel_target(end.fixture, end.fixture_rotation, end.slide, offset=panel_offset)
         panel_reach = 1 - torch.tanh(10 * (tcp_p - panel).norm(dim=-1))
         reach = torch.where(stage < 2, grasp_stage_reach, 1 + panel_reach)
 
