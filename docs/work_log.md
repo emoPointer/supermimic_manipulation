@@ -2657,3 +2657,20 @@ In a private CPU device tree, `uv run ruff check src tests` passed,
 `uv run pytest -q tests/test_square_rl.py` passed 44 tests in 12.62 s and
 `uv run pytest -q -m "not gpu"` passed 411 in 494.79 s with 21 deselected
 and 26 warnings. CUDA stayed uninitialized. No policy training was run.
+
+## 2026-12-13 00:49 JST · Limit imagined outlier gradients
+
+SuperMimic now uses twice the Huber loss at delta 5. Set
+`--critic-huber-delta 0` for MSE. Older checkpoints accept the new default
+or an explicit delta. Imagined workspace and spring costs follow the tangent
+above 5 normalized units. Native rewards are unchanged.
+
+On Drawer Plan B v2 checkpoints 2000 and 3001, 16 steps from four starts
+per category (32 total) showed no spontaneous spike. Injecting one joint
+setpoint error at step 8 to reach load 30 and propagating it reduced the
+pre-clip critic gradient norm from 5913 to 45 and 6409 to 57 respectively
+with both changes. This CPU stress test does not establish the cause of
+historical spikes. In private CPU devices, `uv run ruff check src tests`
+passed and `uv run pytest -q -m "not gpu"` passed 418 tests in 537.46 s
+(21 deselected, 27 warnings), including exact in-range loss and gradient
+comparisons and legacy CLI resume. CUDA stayed uninitialized.

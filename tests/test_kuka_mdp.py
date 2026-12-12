@@ -22,7 +22,47 @@ from clab.control.arm import rotation_from_vector
 from clab.control.impedance import rotvec
 from clab.env.make import _reset, _root_body, reset_episodes
 from clab.env.task import contact_sensor
+from clab.rl.kuka_mdp import _bounded_square
 from clab.tasks import load_task
+
+
+def test_bounded_square_tangent_and_gradient():
+    x = torch.cat((torch.linspace(0, 5, 513), torch.tensor([5.00001, 50.0]))).requires_grad_()
+    cost = _bounded_square(x)
+    grad, = torch.autograd.grad(cost.sum(), x)
+    assert torch.equal(cost[:-2], x[:-2].square())
+    assert torch.equal(grad[:-2], 2 * x[:-2])
+    assert torch.equal(grad[-3:], torch.full((3,), 10.0))
+    assert torch.equal(cost[-2:], 25 + 10 * (x[-2:] - 5))
+
+
+def test_imagined_safety_costs_match_native_range(monkeypatch):
+    from clab.rl import kuka_mdp
+
+    mdp, state, _ = _rollout_inputs(4, "cpu", torch.float32)
+    margins = torch.tensor([[-0.12], [-0.01], [0.02], [0.04]], requires_grad=True)
+    load = torch.tensor([[2.6], [0.85], [0.6], [0.3]], requires_grad=True)
+    monkeypatch.setattr(kuka_mdp, "workspace_margins", lambda _: margins)
+    monkeypatch.setattr(kuka_mdp, "spring_load", lambda *args: load)
+    reward, _ = mdp._reward_from_count(
+        state, torch.zeros(4, 7), state, torch.zeros(4), torch.zeros(4)
+    )
+    workspace = (1 - margins / 0.03).relu().square().sum(-1)
+    spring = ((load - 0.6).relu() / 0.4).square().sum(-1)
+    expected = -0.5 * (workspace + spring) * POLICY_DT
+    assert torch.equal(reward, expected)
+    actual_grad = torch.autograd.grad(reward.sum(), (margins, load))
+    expected_grad = torch.autograd.grad(expected.sum(), (margins, load))
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+    with torch.no_grad():
+        load[0] = 30
+    reward, _ = mdp._reward_from_count(
+        state, torch.zeros(4, 7), state, torch.zeros(4), torch.zeros(4)
+    )
+    grad, = torch.autograd.grad(reward[0], load)
+    assert reward[0] == -0.5 * (25 + 710) * POLICY_DT
+    assert grad[0, 0] == -0.5 * 25 * POLICY_DT
 
 
 def _relative_env_cfg(task, worlds=64):

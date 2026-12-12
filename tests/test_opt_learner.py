@@ -135,6 +135,48 @@ def test_survival_weights_preserve_gradients_at_hard_terminals(cpu_only):
     torch.testing.assert_close(grad, reference)
 
 
+@pytest.mark.parametrize("delta", [-1.0, float("nan"), float("inf"), True])
+def test_invalid_critic_huber_delta(delta):
+    with pytest.raises(ValueError, match="critic_huber_delta"):
+        SuperMimicConfig(critic_huber_delta=delta)
+
+
+def test_critic_huber_preserves_mse_and_limits_one_outlier(cpu_only):
+    mdp = SimpleNamespace(
+        input_dim=6, delta_dim=3, state_dim=3, obs_dim=4, action_dim=2,
+        context_dim=1, critic_dim=8, error_floor=[0.1] * 3,
+    )
+    batch = 512
+    torch.manual_seed(27)
+    x = torch.randn(2, batch, mdp.critic_dim)
+    targets = torch.linspace(-5, 5, batch)[None]
+
+    def update(delta):
+        # Identical initialization and permutation. Terminal rows make rewards exact targets
+        # for the zero-initialized critic head. Keep clipping inactive to measure raw gradients.
+        torch.manual_seed(13)
+        cfg = SuperMimicConfig(
+            wm_hidden=(8,), policy_hidden=(8,), critic_hidden=(8,), amp="none",
+            horizon=1, policy_batch_size=batch, critic_epochs=1, critic_minibatches=1,
+            max_grad_norm=1e9, critic_huber_delta=delta,
+        )
+        agent = SuperMimicAgent(mdp, cfg, "cpu")
+        ones = torch.ones_like(targets)
+        loss, checks = agent._update_critic(x, targets, ones, ones)
+        assert checks.all()
+        return loss, torch.cat([p.grad.flatten() for p in agent.critic.parameters()])
+
+    mse, grad = update(0.0)
+    huber, robust_grad = update(5.0)
+    assert torch.equal(huber, mse) and torch.equal(robust_grad, grad)
+    targets[0, 0] = -50_000
+    mse, grad = update(0.0)
+    huber, robust_grad = update(5.0)
+    assert mse > 1e6 and huber < mse / 10
+    assert grad.norm() > 100 and robust_grad.norm() < grad.norm() / 10
+    print(f"MSE/Huber loss {mse:g}/{huber:g}, grad norm {grad.norm():g}/{robust_grad.norm():g}")
+
+
 @pytest.mark.parametrize("early_done", [False, True])
 def test_masked_critic_matches_sliced_minibatches(early_done, monkeypatch, cpu_only):
     torch.manual_seed(1307)

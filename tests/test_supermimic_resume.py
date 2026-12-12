@@ -94,8 +94,13 @@ def test_branch_checkpoint_with_independent_collection_noise(tmp_path, monkeypat
                 branch.env.close()
 
         monkeypatch.setattr(training, "train", resume_on_cpu)
+        legacy = torch.load(checkpoint, weights_only=True)
+        assert legacy["config"].pop("critic_huber_delta") == 5.0
+        legacy_path = tmp_path / "legacy.pt"
+        torch.save(legacy, legacy_path)
         for name, options in (("E1-A", []), ("E1-B", ["--action-noise-after-model-phase", "0"])):
-            main(["train", "supermimic", "--resume", str(checkpoint), "--output", name,
+            path = legacy_path if name == "E1-A" else checkpoint
+            main(["train", "supermimic", "--resume", str(path), "--output", name,
                   "--iterations", "2", "--world-model-only-iterations", "1", *options])
     finally:
         source.close()

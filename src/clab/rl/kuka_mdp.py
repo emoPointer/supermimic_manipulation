@@ -154,6 +154,11 @@ def actor_frame(
     )
 
 
+def _bounded_square(x, limit=5.0):
+    """Extend the square of a nonnegative safety violation along its tangent past limit."""
+    return torch.where(x <= limit, x.square(), limit * (2 * x - limit))
+
+
 class KukaMDP:
     """KUKA rollout with shared controller, actor history, safety costs and success hold."""
 
@@ -417,9 +422,9 @@ class KukaMDP:
         g = self.state.get
         q = g(s1, "arm_q")
         margins = workspace_margins(guard_margins(q, frames).margins)
-        workspace = (1 - margins / 0.03).relu().square().sum(-1)
+        workspace = _bounded_square((1 - margins / 0.03).relu()).sum(-1)
         load = spring_load(q, g(s1, "q_des"), g(s1, "qdot_des"))
-        spring = ((load - 0.6).relu() / 0.4).square().sum(-1)
+        spring = _bounded_square((load - 0.6).relu() / 0.4).sum(-1)
         previous = g(s, "success_count").squeeze(-1)
         reached = self._gate(count - self.required_steps, 0.5)
         success = reached.detach() + 0.02 * (reached - reached.detach())

@@ -607,7 +607,12 @@ class SuperMimicRunner:
             raise ValueError("Resume requires matching PPO actor observation normalization")
         if checkpoint.get("mdp_contract") != self.mdp.contract():
             raise ValueError("Checkpoint world-model state/context contract mismatch")
-        if {"policy_learning_rate": None, **checkpoint["config"]} != asdict(self.config):
+        saved_config = {
+            "policy_learning_rate": None,
+            "critic_huber_delta": self.config.critic_huber_delta,
+            **checkpoint["config"],
+        }
+        if saved_config != asdict(self.config):
             raise ValueError("Resume requires the saved algorithm configuration")
         if not finite_tensors(checkpoint):
             raise ValueError("Checkpoint contains non-finite tensors")

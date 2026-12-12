@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
 
@@ -695,7 +696,14 @@ class SuperMimicAgent:
             permutation = torch.randperm(xf.shape[0], device=self.device)
             for indices in permutation.tensor_split(cfg.critic_minibatches):
                 wi = weights[indices]
-                error = (self.critic(xf[indices]) - targets[indices]).square()
+                value, target = self.critic(xf[indices]), targets[indices]
+                if cfg.critic_huber_delta > 0:
+                    # Keep the MSE scale inside the quadratic region.
+                    error = 2.0 * F.huber_loss(
+                        value, target, reduction="none", delta=cfg.critic_huber_delta
+                    )
+                else:
+                    error = (value - target).square()
                 loss = (error * wi).sum() / wi.sum().clamp_min(1.0)
                 self.critic_optimizer.zero_grad(set_to_none=True)
                 loss.backward()

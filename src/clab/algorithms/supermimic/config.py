@@ -28,6 +28,7 @@ class SuperMimicConfig:
     lambda_return: float = 0.95
     critic_epochs: int = 5
     critic_minibatches: int = 4
+    critic_huber_delta: float = 5.0  # Zero selects MSE throughout.
     max_grad_norm: float = 1.0
     policy_grad_value_clip: float = 0.1
     normalizer_max_count: float = 2e8
@@ -99,6 +100,9 @@ class SuperMimicConfig:
             raise ValueError("lambda_return must be finite and in [0, 1]")
         if type(self.wm_ensemble_size) is not int or self.wm_ensemble_size < 1:
             raise ValueError("wm_ensemble_size must be a positive integer")
+        delta = self.critic_huber_delta
+        if isinstance(delta, bool) or not math.isfinite(delta) or delta < 0:
+            raise ValueError("critic_huber_delta must be finite and nonnegative")
         penalty = self.uncertainty_penalty
         if isinstance(penalty, bool) or not math.isfinite(penalty) or penalty < 0:
             raise ValueError("uncertainty_penalty must be finite and nonnegative")

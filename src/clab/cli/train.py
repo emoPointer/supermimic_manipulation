@@ -61,6 +61,8 @@ def add_arguments(parser):
     parser.add_argument("--wm-batch-size", type=int, help="windows per world-model update")
     parser.add_argument("--policy-batch-size", type=int, help="imagined trajectories per actor update")
     parser.add_argument("--policy-learning-rate", type=float, help="initial actor and critic learning rate")
+    parser.add_argument("--critic-huber-delta", type=float,
+                        help="critic error threshold for linear tails (default: 5, 0 for MSE)")
     parser.add_argument("--critic-warmup-iterations", type=int, help="critic-only iterations after model warmup")
     parser.add_argument("--world-model-only-iterations", type=int)
     parser.add_argument("--world-model-epochs", type=float,
@@ -124,7 +126,7 @@ def run(args):
         key: getattr(args, key)
         for key in (
             "wm_hidden", "policy_hidden", "wm_batch_size", "policy_batch_size", "optimizer",
-            "policy_learning_rate", "reset_start_fraction",
+            "policy_learning_rate", "critic_huber_delta", "reset_start_fraction",
         )
         if getattr(args, key) is not None
     }
