@@ -2533,3 +2533,27 @@ With CUDA hidden, a private device tree and one OpenMP and OpenBLAS thread,
 `uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"` passed
 373 tests with 21 deselected and 25 warnings in 489.35 s.
 `torch.cuda.is_initialized()` was false at pytest shutdown and Python exit.
+
+## 2026-12-12 15:33 JST · WP5 training contact budgets
+
+Sized the three bindings from the reported 64-world, 100-step random-action
+peaks (`0.3 * randn`). On CPU, compiled `make_train_env_cfg(task, 1)`, applied
+the simulation options and ran `mujoco.mj_forward` on fresh `MjData` at qpos0.
+Pairs are contacts and constraint rows per world.
+
+| Task | Reported rollout peak | Training capacity | qpos0 before | qpos0 after |
+| --- | ---: | ---: | ---: | ---: |
+| square | 23 / 84 | 64 / 224 | 40 / 134 | 40 / 134 |
+| mug_hang | 69 / 223 | 160 / 512 | 269 / 821 | 0 / 14 |
+| drawer | 19 / 72 | 64 / 224 | 30 / 105 | 30 / 105 |
+
+Only the mug and tree needed separation before training reset. Play retained
+all three native poses and budgets. Mug sensor capacity stayed at 512.
+One CPU Warp warmup step (`env.sim.reset()`, `env.sim.step()`) reported
+overflow 0 for each task. No GPU memory measurements were taken.
+
+With CUDA hidden, a private device tree and one OpenMP and OpenBLAS thread,
+`uv run ruff check src tests` passed. The three WP5 RL test files passed
+38 tests. `uv run pytest -q -m "not gpu"` passed 377 tests with 21 deselected
+and 23 warnings in 392.96 s, including exact mug reset layout agreement for
+seeds 0, 17, 47 and 53. `torch.cuda.is_initialized()` was false at pytest exit.

@@ -26,7 +26,6 @@ from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.task_geometry import distance_reward, grasp_angle
 from clab.rl.tasks.mug_hang import geometry as geo
 from clab.rl.tasks.mug_hang.binding import (
-    CONTACT_CAPACITY,
     CONTACT_SENSOR_MAXMATCH,
     RESET_CATEGORIES,
     TASK_BINDING,
@@ -52,8 +51,8 @@ def test_expert_geometry_actor_and_reset_phases():
         contacts = (model.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT) & (
             (model.sensor_intprm[:, 0] & 1) != 0
         )
-        assert 0 < data.ncon <= CONTACT_CAPACITY[0]
-        assert 0 < data.nefc <= CONTACT_CAPACITY[1]
+        assert 0 < data.ncon <= cfg.sim.nconmax == native.TASK.nconmax
+        assert 0 < data.nefc <= cfg.sim.njmax == native.TASK.njmax
         assert 0 < data.sensordata[model.sensor_adr[contacts]].max() <= CONTACT_SENSOR_MAXMATCH
         obs, _ = env.reset()
         expert = load_task("mug_hang").expert(env)

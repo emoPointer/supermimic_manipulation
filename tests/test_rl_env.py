@@ -150,7 +150,33 @@ def test_training_boundary(cell):
     )
 
 
-@pytest.mark.parametrize("task_name", ["shelf_place", "banana"])
+@pytest.mark.parametrize(
+    ("task_name", "capacity"),
+    [("square", (64, 224)), ("mug_hang", (160, 512)), ("drawer", (64, 224))],
+)
+def test_wp5_startup_contact_capacity(task_name, capacity):
+    """Check the training budget at qpos0 before reset and preserve native play budgets."""
+    import mujoco
+    from mjlab.scene import Scene
+
+    from clab.tasks import load_task
+
+    task = load_task(task_name)
+    play = make_train_env_cfg(task_name, 1, play=True)
+    assert (play.sim.nconmax, play.sim.njmax) == (task.nconmax, task.njmax)
+    cfg = make_train_env_cfg(task_name, 1)
+    assert (cfg.sim.nconmax, cfg.sim.njmax) == capacity
+    if task_name == "mug_hang":
+        assert cfg.sim.contact_sensor_maxmatch == task.nconmax
+    model = Scene(cfg.scene, device="cpu").compile()
+    cfg.sim.mujoco.apply(model)
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    assert data.ncon <= cfg.sim.nconmax
+    assert data.nefc <= cfg.sim.njmax
+
+
+@pytest.mark.parametrize("task_name", ["shelf_place", "banana", "mug_hang"])
 def test_startup_capacity_preserves_native_layouts(task_name):
     """Exercise the cold graph warmup step, then compare seeded layouts to the native scene."""
     from test_kuka_mdp import _relative_env_cfg

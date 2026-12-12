@@ -38,7 +38,7 @@ from clab.rl.tasks.mug_hang import binding as mug_hang_binding
 from clab.rl.tasks.square import binding as square_binding
 from clab.tasks import load_task
 
-# Per-world contact records and constraint rows. The three WP5 tasks use native capacities.
+# Per-world contact records and constraint rows during training.
 _CONTACT_CAPACITY = {
     "box_in_bin": (48, 168),
     "banana": (40, 160),
@@ -63,18 +63,25 @@ def collection_sim_cfg(task):
 
 def collection_startup_scene(task, scene):
     """Separate props whose overlapping origins exceed the rollout budget before reset."""
+    fixture_z, movable_z = TABLE_Z, TABLE_Z + 0.0005
     if task.name == "banana":
         fixture, movable = "plate", "banana"
     elif task.name == "shelf_place":
         fixture, movable = "shelf", "bowl"
+    elif task.name == "mug_hang":
+        from clab.tasks.mug_hang.task import MUG_BOTTOM_OFFSET, TREE_BOTTOM_OFFSET
+
+        fixture, movable = "tree", "mug"
+        fixture_z -= TREE_BOTTOM_OFFSET
+        movable_z -= MUG_BOTTOM_OFFSET
     else:
         return scene
 
     def configure(spec):
         scene.spec_fn(spec)
         # Graph warmup steps qpos0 before the first randomized task layout.
-        spec.body(f"{fixture}/{fixture}").pos = (0.55, 0.15, TABLE_Z)
-        spec.body(f"{movable}/{movable}").pos = (0.55, -0.20, TABLE_Z + 0.0005)
+        spec.body(f"{fixture}/{fixture}").pos = (0.55, 0.15, fixture_z)
+        spec.body(f"{movable}/{movable}").pos = (0.55, -0.20, movable_z)
 
     return replace(scene, spec_fn=configure)
 
@@ -105,7 +112,12 @@ def make_train_env_cfg(
     scene = make_scene_cfg(
         num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
     )
-    scene = collection_startup_scene(task, scene)
+    sim = collection_sim_cfg(task)
+    if play and task.name in ("square", "mug_hang", "drawer"):
+        # Keep the native WP5 startup poses and the budgets that accommodate them.
+        sim.nconmax, sim.njmax = task.nconmax, task.njmax
+    else:
+        scene = collection_startup_scene(task, scene)
     props = task.entities()
     sensors = [
         contact_sensor(f"robot_{name}", ("robot", names.ROOT_BODY), (name, _root_body(props[name])))
@@ -190,7 +202,7 @@ def make_train_env_cfg(
             "time_out": TerminationTermCfg(func=terms.expired, time_out=True),
         },
         recorders={"episode": RecorderTermCfg(func=terms.EpisodeOutcomes)},
-        sim=collection_sim_cfg(task),
+        sim=sim,
         decimation=DECIMATION,
         episode_length_s=task.horizon_s,
         scale_rewards_by_dt=True,

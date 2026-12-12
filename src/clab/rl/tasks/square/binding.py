@@ -14,7 +14,6 @@ from clab.rl.task_binding import TaskBinding
 from clab.rl.tasks.square.mdp import SquareMDP
 from clab.rl.tasks.square.measurements import SquareMeasurements
 from clab.tasks.square.geometry import NUT_HALF_HEIGHT, PEG_HALF_HEIGHT
-from clab.tasks.square.task import TASK
 
 
 class SquareCapture(PlantCapture):
@@ -30,8 +29,7 @@ TASK_BINDING = TaskBinding(
     SquareMDP, SquareCapture.context_widths, SquareCapture, SquareMeasurements
 )
 
-# Start with the native simulation budget until expert and policy peaks are measured.
-CONTACT_CAPACITY = (TASK.nconmax, TASK.njmax)
+CONTACT_CAPACITY = (64, 224)
 
 RESET_CATEGORIES = {
     "approach": Category("pick_approach", "approach", alternate_midpoint="pick_descend"),

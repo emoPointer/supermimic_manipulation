@@ -25,9 +25,7 @@ TASK_BINDING = TaskBinding(
     MugHangMDP, MugHangCapture.context_widths, MugHangCapture, MugHangMeasurements
 )
 
-# The native startup pose overlays the mug's 32 hulls with the tree. MuJoCo
-# reports 269 contacts, 821 constraint rows and 77 matches for a single sensor.
-CONTACT_CAPACITY = (TASK.nconmax, TASK.njmax)
+CONTACT_CAPACITY = (160, 512)
 CONTACT_SENSOR_MAXMATCH = TASK.nconmax
 
 # The collector snapshots on EXIT from the named phase. Category zero samples

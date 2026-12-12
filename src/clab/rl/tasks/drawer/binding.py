@@ -35,7 +35,7 @@ RESET_CATEGORIES = {
     "pre_grasp": Category("pick_descend", "pregrasp"),
 }
 HALF_CLOSED_SLIDE = 0.07  # First crossing in push, in metres along housing x.
-CONTACT_CAPACITY = (native.TASK.nconmax, native.TASK.njmax)
+CONTACT_CAPACITY = (64, 224)
 VALIDATION_NOTES = {
     "approach": "Open hand approaching a stationary object without robot contact.",
     "live": "Native random layout, stage 0, measured pod_z0 and all other witnesses zero.",
