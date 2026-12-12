@@ -30,6 +30,10 @@ def categories_for(task_name: str) -> dict[str, Category]:
         from clab.rl.tasks.tee_place.binding import RESET_CATEGORIES
 
         return RESET_CATEGORIES
+    if task_name == "gear_mesh":
+        from clab.rl.tasks.gear_mesh.binding import RESET_CATEGORIES
+
+        return RESET_CATEGORIES
     if task_name == "square":
         from clab.rl.tasks.square.binding import RESET_CATEGORIES
 

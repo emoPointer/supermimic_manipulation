@@ -22,6 +22,7 @@ from clab.rl.resets import restore
 from clab.tasks.banana.task import GRASP_POINT
 from clab.tasks.box_in_bin.task import GRASP_HEIGHT
 from clab.tasks.door_open import task as door
+from clab.tasks.gear_mesh.task import GRASP_Z as GEAR_GRASP_Z
 from clab.tasks.knob_turn import task as knob
 from clab.tasks.mug_hang.task import GRASP as MUG_GRASP
 from clab.tasks.shelf_place import task as shelf
@@ -133,6 +134,7 @@ def _between_pads(env, obj, pad_ids):
             anchor = {
                 "box": (0, 0, GRASP_HEIGHT),
                 "banana": GRASP_POINT,
+                "gear": (0, 0, GEAR_GRASP_Z),
                 "nut": (HANDLE_X, 0, 0),
                 "tee": (0, tee.GRASP_Y, tee.GRASP_HEIGHT),
                 "mug": MUG_GRASP,
@@ -195,6 +197,10 @@ def _category_ok(env, obj, category, contacts, start):
         )
     if obj == "tee":
         from clab.rl.tasks.tee_place.binding import reset_region_ok
+
+        stationary &= reset_region_ok(env, category, DRIFT_LIMIT)
+    if obj == "gear":
+        from clab.rl.tasks.gear_mesh.binding import reset_region_ok
 
         stationary &= reset_region_ok(env, category, DRIFT_LIMIT)
     if obj == "nut":

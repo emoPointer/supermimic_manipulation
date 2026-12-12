@@ -34,6 +34,7 @@ from clab.rl.randomization import randomize_dynamics
 from clab.rl.resets import ResetFromBank, maintain_layout_pool, prepare_layout_pool
 from clab.rl.tasks import TASK_BINDINGS
 from clab.rl.tasks.drawer import binding as drawer_binding
+from clab.rl.tasks.gear_mesh import binding as gear_mesh_binding
 from clab.rl.tasks.mug_hang import binding as mug_hang_binding
 from clab.rl.tasks.square import binding as square_binding
 from clab.rl.tasks.tee_place import binding as tee_place_binding
@@ -50,6 +51,7 @@ _CONTACT_CAPACITY = {
     "mug_hang": mug_hang_binding.CONTACT_CAPACITY,
     "drawer": drawer_binding.CONTACT_CAPACITY,
     "tee_place": tee_place_binding.CONTACT_CAPACITY,
+    "gear_mesh": gear_mesh_binding.CONTACT_CAPACITY,
 }
 
 
@@ -57,8 +59,8 @@ def collection_sim_cfg(task):
     """Size the training contact/constraint workspaces, keeping the native physics preset."""
     contacts, constraints = _CONTACT_CAPACITY[task.name]
     cfg = sim_cfg(nconmax=contacts, njmax=constraints)
-    if task.name in ("shelf_place", "mug_hang"):
-        # Contacts with the bowl and mug hulls need the full sensor-match budget.
+    if task.name in ("shelf_place", "mug_hang", "gear_mesh"):
+        # Contacts with multi-piece mesh hulls need the full sensor-match budget.
         cfg.contact_sensor_maxmatch = task.nconmax
     return cfg
 
@@ -70,6 +72,8 @@ def collection_startup_scene(task, scene):
         fixture, movable = "plate", "banana"
     elif task.name == "shelf_place":
         fixture, movable = "shelf", "bowl"
+    elif task.name == "gear_mesh":
+        fixture, movable = "gear_base", "gear"
     elif task.name == "mug_hang":
         from clab.tasks.mug_hang.task import MUG_BOTTOM_OFFSET, TREE_BOTTOM_OFFSET
 
@@ -115,7 +119,7 @@ def make_train_env_cfg(
         num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
     )
     sim = collection_sim_cfg(task)
-    if play and task.name in ("square", "mug_hang", "drawer", "tee_place"):
+    if play and task.name in ("square", "mug_hang", "drawer", "tee_place", "gear_mesh"):
         # Keep the native startup poses and the budgets that accommodate them.
         sim.nconmax, sim.njmax = task.nconmax, task.njmax
     else:

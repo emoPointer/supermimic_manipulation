@@ -2714,3 +2714,43 @@ six guard stops and no nonfinite events. This run only checks evaluation integra
 `uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"` passed
 417 tests in 882.72 s with 21 deselected and 27 warnings. Both pytest
 sessions asserted that CUDA stayed uninitialized at exit.
+
+## 2026-12-13 01:05 JST · GearMesh RL and SuperMimic
+
+Added the loose gear and passive bearing to replay. Each of five actor
+frames ends with cos(q), sin(q) and dq (54 values per frame). The imagined
+target descends 45 mm as the bore, tilt and 18-tooth phase align. The
+30 mm boss uses a 28–32 mm opening band. Projecting the linkage hulls onto
+boss axes corrected 16 false overlaps on release without relaxing contact.
+
+In a private CPU device tree, `clab resets collect --task gear_mesh --device cpu
+--num-envs 4 --per-category 4 --out runs/cpu/bank.pt` accepted 24/24 holds
+on seeds 0–3. Zero pose deltas with an open command from seated ended
+contact at step 8 and completed native success at step 19 in all four worlds.
+Across 1,300 frames the proxy recalled 150/150 native positives and fired
+on 0/714 contact frames. Four additional clear frames passed one step early
+at 10.85–12.98 mm/s under the imagined 30 mm/s cap. Hover, seated closed,
+open command and released rewards were 0.025250, 0.034280, 0.044286 and
+0.054286 per step. The direct command slopes were −0.0125 and +0.005.
+
+The training CLI requires CUDA. The CPU runner with `smoke_profile` took
+92 transitions, updated the model three times and the policy twice, restored
+iteration 3 and exported the actor. Maximum observation error was 3.58e-7
+with no physics or contact-match overflows.
+
+Per-world peak contacts and constraint rows at 1 ms were (120, 377) over
+32 random policy steps in 16 training worlds and (128, 401) on 16/16
+successful experts (seeds 0–15, 343 steps, zero overflow). Training separates
+the initial bodies to reduce qpos0 from (240, 735) to (0, 15) and uses
+(192, 640). Play retains (512, 2048). The larger expert batch recalled
+850/850 positives with 0/2,801 contact false positives and 16 clear extras.
+
+`uv run ruff check src tests` passed. `uv run pytest -q tests/test_gear_mesh_rl.py
+tests/test_reward_gradients.py` passed 87 in 462.67 s (2 warnings).
+`uv run pytest -q -m "not gpu"` passed 427 in 1,000.01 s (21 deselected,
+28 warnings). PyTorch CUDA remained uninitialized.
+
+`clab eval policy --task gear_mesh` ran one CPU episode per category with
+the one-update test actor, automatic graph mode and zero protocol seeds.
+Seated succeeded, five starts hit the guard and the full task timed out.
+This checks integration only. No full training or GPU run was performed.
