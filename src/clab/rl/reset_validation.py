@@ -26,6 +26,7 @@ from clab.tasks.knob_turn import task as knob
 from clab.tasks.mug_hang.task import GRASP as MUG_GRASP
 from clab.tasks.shelf_place import task as shelf
 from clab.tasks.square.task import HANDLE_X
+from clab.tasks.tee_place import task as tee
 
 PENETRATION_LIMIT = 0.002
 DRIFT_LIMIT = 0.005
@@ -133,6 +134,7 @@ def _between_pads(env, obj, pad_ids):
                 "box": (0, 0, GRASP_HEIGHT),
                 "banana": GRASP_POINT,
                 "nut": (HANDLE_X, 0, 0),
+                "tee": (0, tee.GRASP_Y, tee.GRASP_HEIGHT),
                 "mug": MUG_GRASP,
             }[obj]
             local = position.new_tensor(anchor).expand_as(position)
@@ -191,6 +193,10 @@ def _category_ok(env, obj, category, contacts, start):
             if category.condition in ("pregrasp", "approach")
             else delta[:, 2] > -DRIFT_LIMIT
         )
+    if obj == "tee":
+        from clab.rl.tasks.tee_place.binding import reset_region_ok
+
+        stationary &= reset_region_ok(env, category, DRIFT_LIMIT)
     if obj == "nut":
         from clab.rl.tasks.square.binding import reset_region_ok
 

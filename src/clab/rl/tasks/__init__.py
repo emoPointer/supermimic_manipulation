@@ -23,6 +23,7 @@ from clab.rl.tasks.shelf_place.capture import SHELF_CONTEXT_FIELDS, ShelfPlaceCa
 from clab.rl.tasks.shelf_place.mdp import ShelfPlaceMDP
 from clab.rl.tasks.shelf_place.native import ShelfPlaceMeasurements
 from clab.rl.tasks.square.binding import TASK_BINDING as SQUARE
+from clab.rl.tasks.tee_place.binding import TASK_BINDING as TEE_PLACE
 
 TASK_BINDINGS = {
     "box_in_bin": TaskBinding(BoxInBinMDP, BOX_CONTEXT_FIELDS, BoxCapture, BoxMeasurements),
@@ -35,4 +36,5 @@ TASK_BINDINGS = {
     "square": SQUARE,
     "mug_hang": MUG_HANG,
     "drawer": DRAWER,
+    "tee_place": TEE_PLACE,
 }

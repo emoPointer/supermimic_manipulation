@@ -2674,3 +2674,43 @@ historical spikes. In private CPU devices, `uv run ruff check src tests`
 passed and `uv run pytest -q -m "not gpu"` passed 418 tests in 537.46 s
 (21 deselected, 27 warnings), including exact in-range loss and gradient
 comparisons and legacy CLI resume. CUDA stayed uninitialized.
+
+## 2026-12-13 00:43 JST · WP6 tee_place
+
+Bound the free T and visual mocap outline to the 5 × 51 actor and added six
+expert resets through `lowered`. Replay excludes the outline from collider friction. The
+imagined pinch uses the 40 mm stem. Carry uses full-circle yaw error and
+the remaining descent from a single clearance waypoint. Native success stays
+unchanged. Projecting moving finger hulls onto both T boxes fixed 15 missed
+release frames from loose mesh bounds. The 1 mm gap and 5° tilt gates then
+recalled 40/40 final frames with 0/912 contact false positives on seeds 0–3.
+The imagined speed limits (0.03 m/s, 0.5 rad/s) admitted seven additional
+contact-free frames above the native limits (0.01 m/s, 0.1 rad/s).
+
+The original hover check rejected two of four snapshots because expert
+variation raises the waypoint by up to 20 mm. Including that range passed
+all 24 zero-relative 0.5 s holds. After holding `lowered`, fixed open
+commands ended contact at step 10, first passed native success at steps
+13/12/12/13 and completed the streak at 22/21/21/22. Immediate opening from
+fresh resets took 22 steps in all four worlds.
+
+On CPU, MuJoCo qpos0 and the first Warp step used 8 contacts and 38 rows.
+Across 250 physics substeps each at 16 and 64 worlds, peaks were (8, 40)
+from live layouts and (16, 64) mixing live and bank resets, with zero
+overflow. Training reserves (64, 224) and play retains (256, 1024).
+
+In a private CPU device tree, `clab resets collect --task tee_place --num-envs 4
+--per-category 4 --device cpu --out runs/wp6/accepted.pt` accepted 24/24.
+`uv run pytest -q tests/test_tee_place_rl.py tests/test_reward_gradients.py`
+passed 84 tests in 394.81 s. The largest actor history error was 2.50e-7.
+Stationary rewards were 0.014823, 0.023950, 0.033956 and 0.043956 from
+hover to release. The CPU runner updated the world model and policy once,
+restored the checkpoint and matched the exported actor. The training CLI
+requires CUDA and was only checked up to that guard.
+`clab eval policy` on CPU with graph mode auto ran one episode per start
+including category zero. The one-update smoke actor had 0/7 successes,
+six guard stops and no nonfinite events. This run only checks evaluation integration.
+
+`uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"` passed
+417 tests in 882.72 s with 21 deselected and 27 warnings. Both pytest
+sessions asserted that CUDA stayed uninitialized at exit.

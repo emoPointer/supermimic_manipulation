@@ -36,6 +36,7 @@ from clab.rl.tasks import TASK_BINDINGS
 from clab.rl.tasks.drawer import binding as drawer_binding
 from clab.rl.tasks.mug_hang import binding as mug_hang_binding
 from clab.rl.tasks.square import binding as square_binding
+from clab.rl.tasks.tee_place import binding as tee_place_binding
 from clab.tasks import load_task
 
 # Per-world contact records and constraint rows during training.
@@ -48,6 +49,7 @@ _CONTACT_CAPACITY = {
     "square": square_binding.CONTACT_CAPACITY,
     "mug_hang": mug_hang_binding.CONTACT_CAPACITY,
     "drawer": drawer_binding.CONTACT_CAPACITY,
+    "tee_place": tee_place_binding.CONTACT_CAPACITY,
 }
 
 
@@ -113,8 +115,8 @@ def make_train_env_cfg(
         num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
     )
     sim = collection_sim_cfg(task)
-    if play and task.name in ("square", "mug_hang", "drawer"):
-        # Keep the native WP5 startup poses and the budgets that accommodate them.
+    if play and task.name in ("square", "mug_hang", "drawer", "tee_place"):
+        # Keep the native startup poses and the budgets that accommodate them.
         sim.nconmax, sim.njmax = task.nconmax, task.njmax
     else:
         scene = collection_startup_scene(task, scene)
