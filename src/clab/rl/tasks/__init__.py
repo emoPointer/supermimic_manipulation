@@ -11,6 +11,7 @@ from clab.rl.tasks.banana.native import BananaMeasurements
 from clab.rl.tasks.box_in_bin.capture import BOX_CONTEXT_FIELDS, BoxCapture
 from clab.rl.tasks.box_in_bin.mdp import BoxInBinMDP
 from clab.rl.tasks.box_in_bin.native import BoxMeasurements
+from clab.rl.tasks.color_sort.binding import TASK_BINDING as COLOR_SORT
 from clab.rl.tasks.door_open.capture import DOOR_CONTEXT_FIELDS, DoorOpenCapture
 from clab.rl.tasks.door_open.mdp import DoorOpenMDP
 from clab.rl.tasks.door_open.native import DoorOpenMeasurements
@@ -40,6 +41,7 @@ TASK_BINDINGS = {
     "sweep": SWEEP,
     "mug_hang": MUG_HANG,
     "drawer": DRAWER,
+    "color_sort": COLOR_SORT,
     "hook_pull": HOOK_PULL,
     "tee_place": TEE_PLACE,
     "gear_mesh": GEAR_MESH,

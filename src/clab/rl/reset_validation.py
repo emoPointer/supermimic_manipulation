@@ -21,6 +21,7 @@ from clab.rl.reset_categories import DOOR_MID_ANGLE, Category, categories_for
 from clab.rl.resets import restore
 from clab.tasks.banana.task import GRASP_POINT
 from clab.tasks.box_in_bin.task import GRASP_HEIGHT
+from clab.tasks.color_sort import task as sort
 from clab.tasks.door_open import task as door
 from clab.tasks.gear_mesh.task import GRASP_Z as GEAR_GRASP_Z
 from clab.tasks.knob_turn import task as knob
@@ -94,6 +95,11 @@ class HoldContacts:
                 kind[env.scene[name].indexing.geom_ids.long()] = 16
         else:
             kind[env.scene[obj].indexing.geom_ids.long()] = 4
+        if obj == "cube_red":
+            self.other_cubes = [HoldContacts(env, name) for name in sort.TASK.objects[1:]]
+            others = (*sort.TASK.objects[1:], *(f"tray_{c}" for c in sort.COLORS))
+            for i, name in enumerate(others, 1):
+                kind[env.scene[name].indexing.geom_ids.long()] = 16 * i
         if obj == "hook":
             # Distinct labels include hook/cube, hook/arch and cube/arch penetrations.
             kind[env.scene["cube"].indexing.geom_ids.long()] = 16
@@ -135,7 +141,9 @@ def _between_pads(env, obj, pad_ids):
         local = position.new_tensor(anchor).expand_as(position)
     else:
         position, quat = entity.root_link_pos_w, entity.root_link_quat_w
-        if obj == "bowl":
+        if obj in sort.TASK.objects:
+            local = position.new_tensor((0, 0, sort.GRASP_HEIGHT)).expand_as(position)
+        elif obj == "bowl":
             # Pick grasps the near-vertical rim. Carry can tilt the bowl, so look
             # up the material point in the bowl frame at the current jaw azimuth.
             jaw = quat_apply_inverse(quat, pads.mean(dim=1) - position)
@@ -199,7 +207,46 @@ def _hinge_ok(env, obj, category, initial):
     return stable
 
 
+def _sort_positions(env):
+    return torch.stack([env.scene[name].data.root_link_pos_w for name in sort.TASK.objects], 1)
+
+
+def _sort_ok(env, category, contacts, start):
+    drift = (_sort_positions(env) - start).norm(dim=-1)
+    stable = (drift < DRIFT_LIMIT).all(1)
+    sorted_now = torch.stack([sort.sorted_cube(env, c) for c in sort.COLORS], 1)
+    completed = {
+        "pick_0_approach": 0,
+        "pick_0_descend": 0,
+        "place_0_hover": 0,
+        "place_0_retreat": 1,
+        "place_1_hover": 1,
+        "place_1_retreat": 2,
+        "place_2_hover": 2,
+        "place_2_lower": 2,
+    }
+    stable &= sorted_now.sum(1) == completed[category.phase]
+    touching = torch.stack([robot_touches(env, name) for name in sort.TASK.objects], 1)
+    between = torch.stack(
+        [_between_pads(env, name, contacts.pad_ids) for name in sort.TASK.objects], 1
+    )
+    if category.condition == "grasped":
+        # The primary monitor includes all penetrations. Resolve the two pad
+        # contacts separately for each cube so a split pinch cannot pass.
+        for extra in contacts.other_cubes:
+            extra.touches.zero_()
+            extra.observe()
+        both = torch.stack([m.touches == 3 for m in (contacts, *contacts.other_cubes)], 1)
+        return stable & (both & between & touching).any(1)
+    empty = (arm_term(env)._gripper_goal[:, 0] == 0) & ~touching.any(1)
+    if category.condition == "pregrasp":
+        empty &= between.any(1)
+    return stable & empty
+
+
 def _category_ok(env, obj, category, contacts, start):
+    if obj == "cube_red":
+        return _sort_ok(env, category, contacts, start)
     if obj == "pod":
         from clab.rl.tasks.drawer.binding import category_ok
 
@@ -255,7 +302,9 @@ def _hold(env, contacts, obj, category):
     action[:, 6:7] = torch.where(arm._gripper_goal == arm.cfg.gripper_open, 1.0, -1.0)
     entity = env.scene[obj].data
     hinge = obj in ("knob", "cabinet")
-    if hinge:
+    if obj == "cube_red":
+        start = _sort_positions(env)
+    elif hinge:
         start = entity.joint_pos[:, 0].clone(), planar_yaw(rotation) - math.pi
     else:
         start = entity.root_link_pos_w.clone()

@@ -2843,3 +2843,60 @@ nonfinite events. This checks integration only. No full training or GPU run.
 `uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"`
 passed 439 tests in 2,027.31 s with 21 deselected and 30 warnings.
 Both pytest runs asserted that PyTorch CUDA stayed uninitialized.
+
+## 2026-12-13 · WP6 color_sort (CPU)
+
+Starting from `eba5c54`, replay now integrates all three free joints in
+base axes. Context includes their EVD2 mass, inertia and CoM, three tray
+poses and all 18 task collider frictions. The layout pool needed its own
+`num_envs` for the expert's per-world choice buffers. The red pair uses the
+shared frame. Green and brown each add cube in tray, cube in TCP and tray
+in TCP (27 values). Deployment uses 5 × 105 values with no process input.
+Maximum plant and actor history errors were 4.17e-7 and 2.53e-7, critic zero.
+
+In a private CPU device tree, `uv run clab resets collect --task color_sort
+--num-envs 4 --per-category 4 --device cpu --out runs/bank.pt` accepted
+32/32 on seeds 0–3 in 591.39 s. All eight categories passed the 0.5 s
+hold without stops, penetration failures or lost conditions. From lowered_2,
+pure opening completed the native ten-step hold in 23/23/23/23 steps.
+
+The four varied expert runs finished in 716/795/743/673 policy steps.
+Of 2,927 active frames the surrogate recalled 40/40 native positives.
+Hull and pad clearance rejected every robot contact (524 red, 533 green,
+520 brown) and 68/68 contacts in a ±4 mm lateral scan at 0.5 mm spacing.
+Seven extra positives had maximum cube speeds of 0.0105–0.0277 m/s,
+above native 0.01 but within the imagined 0.03 m/s limit.
+
+A pinch locks the active cube. Otherwise only the nearest remaining cube
+in xy gets approach gradients. Masking the landing derivative also removed
+a pull on an idle cube near a tray edge. At frozen expert poses, repeating
+the gripper command with action L2 and without the success event, mean
+`mdp.reward` over the ten stages was 0.008734, 0.013995, 0.023995, 0.034711,
+0.040187, 0.065504, 0.071771, 0.076995, 0.086995, 0.094495. The minimum
+increase across all four paths was 0.004837. At gamma 0.99 the final
+stationary value was 9.4495, below the one-time +10.
+
+Separating all six props at training startup reduced MuJoCo qpos0
+(ncon, nefc) from (45, 149) to (12, 14). Sampling every millisecond,
+experts peaked at (22, 82). Over 250 ticks per start mode, random actions
+at 16/64 worlds peaked at (12, 52) for live starts and (16, 64)/(20, 76)
+for mixed starts. No overflow occurred. Training reserves (56, 208)
+per world, play retains (384, 1536).
+
+The CPU runner updated the world model and policy once, saved and restored
+identical world-model, actor and critic weights. `uv run clab export policy
+--checkpoint runs/preflight/smoke0/model_000000.pt --output runs/actor.pt`
+exported the matching actor. `uv run clab eval policy --task color_sort
+--checkpoint runs/preflight/smoke0/model_000000.pt --bank runs/bank.pt
+--episodes-per-category 1 --clab-seeds 0 --num-envs 9 --device cpu
+--cuda-graph-mode auto --output runs/eval.json` succeeded from over_tray_2
+and lowered_2 (2/9, zero stops or nonfinite events). This is an integration
+check on the small collection bank. No full training or GPU run.
+
+At 03:36 JST, `uv run ruff check src tests` had passed, followed by
+`uv run pytest -q tests/test_color_sort_rl.py tests/test_reward_gradients.py`
+(88 passed, 2 warnings, 2037.60 s) and `uv run pytest -q -m "not gpu"`
+(449 passed, 21 deselected, 31 warnings, 3780.05 s). Both pytest processes
+reported `torch.cuda.is_initialized() == False` at exit under bwrap with a
+private /dev, hidden driver libraries, no visible GPUs and one OpenMP and
+OpenBLAS thread each.

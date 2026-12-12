@@ -16,7 +16,10 @@ def add_arguments(parser):
     """Configure the `clab resets collect` subcommand."""
     parser.add_argument(
         "--task", required=True,
-        choices=(*TIERS["easy"], "square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull", "sweep"),
+        choices=(
+            *TIERS["easy"], "square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull",
+            "sweep", "color_sort",
+        ),
     )
     parser.add_argument("--per-category", type=int, required=True)
     parser.add_argument("--seed-start", type=int, default=0)

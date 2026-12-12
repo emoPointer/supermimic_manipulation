@@ -69,7 +69,9 @@ class _Captures:
                 self.source[name] = torch.tensor([self.names.index(p) for p in spec.phase])[None]
                 continue
             phase = torch.full_like(self.seeds, self.names.index(spec.phase))
-            if spec.alternate_midpoint:
+            if spec.midpoint:
+                self.mid_carry[name] = (torch.ones_like(self.seeds, dtype=torch.bool), {})
+            elif spec.alternate_midpoint:
                 odd = self.seeds % 2 == 1
                 phase[odd] = self.names.index(spec.alternate_midpoint)
                 self.mid_carry[name] = (odd, {})
@@ -100,17 +102,17 @@ class _Captures:
             else:
                 end = active & (previous <= source) & (current > source)
             if name in self.mid_carry:
-                odd, history = self.mid_carry[name]
-                ids = (active & odd & (current == source)).nonzero().flatten()
+                midpoint, history = self.mid_carry[name]
+                ids = (active & midpoint & (current == source)).nonzero().flatten()
                 if len(ids):
                     fields = self.read(ids, current, step)
                     for i, world in enumerate(ids.tolist()):
                         history.setdefault(world, []).append((fields, i))
-                for world in (end & odd).nonzero().flatten().tolist():
+                for world in (end & midpoint).nonzero().flatten().tolist():
                     path = history.pop(world)
                     fields, i = path[len(path) // 2]
                     self.saved[name].append(_rows(fields, slice(i, i + 1)))
-                end &= ~odd
+                end &= ~midpoint
 
             ids = end.nonzero().flatten()
             if len(ids):

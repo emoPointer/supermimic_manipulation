@@ -33,6 +33,7 @@ from clab.rl.measurements import FreeObjectMeasurements
 from clab.rl.randomization import randomize_dynamics
 from clab.rl.resets import ResetFromBank, maintain_layout_pool, prepare_layout_pool
 from clab.rl.tasks import TASK_BINDINGS
+from clab.rl.tasks.color_sort import binding as color_sort_binding
 from clab.rl.tasks.drawer import binding as drawer_binding
 from clab.rl.tasks.gear_mesh import binding as gear_mesh_binding
 from clab.rl.tasks.hook_pull import binding as hook_pull_binding
@@ -53,6 +54,7 @@ _CONTACT_CAPACITY = {
     "sweep": sweep_binding.CONTACT_CAPACITY,
     "mug_hang": mug_hang_binding.CONTACT_CAPACITY,
     "drawer": drawer_binding.CONTACT_CAPACITY,
+    "color_sort": color_sort_binding.CONTACT_CAPACITY,
     "hook_pull": hook_pull_binding.CONTACT_CAPACITY,
     "tee_place": tee_place_binding.CONTACT_CAPACITY,
     "gear_mesh": gear_mesh_binding.CONTACT_CAPACITY,
@@ -71,6 +73,17 @@ def collection_sim_cfg(task):
 
 def collection_startup_scene(task, scene):
     """Separate props whose overlapping origins exceed the rollout budget before reset."""
+    if task.name == "color_sort":
+        from clab.tasks.color_sort.task import COLORS, CUBE_HALF
+
+        def separate(spec):
+            scene.spec_fn(spec)
+            for color, y in zip(COLORS, (-0.18, 0.0, 0.18), strict=True):
+                spec.body(f"tray_{color}/tray_{color}").pos = (0.6, y, TABLE_Z)
+                spec.body(f"cube_{color}/cube_{color}").pos = (0.4, y, TABLE_Z + CUBE_HALF)
+
+        return replace(scene, spec_fn=separate)
+
     fixture_z, movable_z = TABLE_Z, TABLE_Z + 0.0005
     if task.name == "sweep":
         from clab.tasks.sweep.task import CUBE_HALF
@@ -133,7 +146,10 @@ def make_train_env_cfg(
         num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
     )
     sim = collection_sim_cfg(task)
-    if play and task.name in ("square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull", "sweep"):
+    if play and task.name in (
+        "square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull", "sweep",
+        "color_sort",
+    ):
         # Keep the native startup poses and the budgets that accommodate them.
         sim.nconmax, sim.njmax = task.nconmax, task.njmax
     else:
@@ -231,6 +247,8 @@ def make_train_env_cfg(
     )
     if not play and issubclass(measurements, FreeObjectMeasurements):
         entity = ("hook", "cube") if task.name == "hook_pull" else measurements.entities[0]
+        if task.name == "color_sort":
+            entity = task.objects
         cfg.terminations["object_fell"] = TerminationTermCfg(
             func=terms.object_fell, params={"entity_name": entity}, time_out=True
         )

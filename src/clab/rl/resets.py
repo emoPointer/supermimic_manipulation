@@ -131,7 +131,7 @@ class _LayoutPool:
             sampled = copy(entity)
             sampled._data = replace(entity.data, data=self.data)
             scene[name] = sampled
-        self.sampler = SimpleNamespace(scene=scene, device=env.device, sim=env.sim,
+        self.sampler = SimpleNamespace(scene=scene, device=env.device, sim=env.sim, num_envs=self.size,
                                        action_manager=env.action_manager, extras={})
         robot = scene["robot"]
         robot.write_joint_state_to_sim(robot.data.default_joint_pos[:1].expand(self.size, -1),

@@ -16,7 +16,7 @@ DOOR_MID_ANGLE = math.radians(20)
 
 @dataclass(frozen=True)
 class Category:
-    """End phase, or last completed phase in a tuple for variable-length experts.
+    """End phase, midpoint, or last completed phase in a tuple for variable-length experts.
 
     alternate_midpoint selects halfway through a phase for odd seeds.
     """
@@ -25,10 +25,15 @@ class Category:
     condition: str
     alternate_midpoint: str | None = None
     hinge_midpoint: bool = False
+    midpoint: bool = False
 
 
 def categories_for(task_name: str) -> dict[str, Category]:
     """Bank names in training order. Category zero comes from a live reset."""
+    if task_name == "color_sort":
+        from clab.rl.tasks.color_sort import RESET_CATEGORIES
+
+        return RESET_CATEGORIES
     if task_name == "hook_pull":
         from clab.rl.tasks.hook_pull import RESET_CATEGORIES
 
