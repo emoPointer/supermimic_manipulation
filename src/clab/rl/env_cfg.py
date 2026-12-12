@@ -39,6 +39,7 @@ from clab.rl.tasks.drawer import binding as drawer_binding
 from clab.rl.tasks.gear_mesh import binding as gear_mesh_binding
 from clab.rl.tasks.hook_pull import binding as hook_pull_binding
 from clab.rl.tasks.mug_hang import binding as mug_hang_binding
+from clab.rl.tasks.shape_sorter import binding as shape_sorter_binding
 from clab.rl.tasks.square import binding as square_binding
 from clab.rl.tasks.sweep import binding as sweep_binding
 from clab.rl.tasks.tee_place import binding as tee_place_binding
@@ -57,6 +58,7 @@ _CONTACT_CAPACITY = {
     "mug_hang": mug_hang_binding.CONTACT_CAPACITY,
     "drawer": drawer_binding.CONTACT_CAPACITY,
     "color_sort": color_sort_binding.CONTACT_CAPACITY,
+    "shape_sorter": shape_sorter_binding.CONTACT_CAPACITY,
     "hook_pull": hook_pull_binding.CONTACT_CAPACITY,
     "tee_place": tee_place_binding.CONTACT_CAPACITY,
     "gear_mesh": gear_mesh_binding.CONTACT_CAPACITY,
@@ -67,8 +69,8 @@ def collection_sim_cfg(task):
     """Size the training contact/constraint workspaces, keeping the native physics preset."""
     contacts, constraints = _CONTACT_CAPACITY[task.name]
     cfg = sim_cfg(nconmax=contacts, njmax=constraints)
-    if task.name in ("shelf_place", "mug_hang", "gear_mesh", "cup_stack"):
-        # Contacts with multi-piece mesh hulls need the full sensor-match budget.
+    if task.name in ("shelf_place", "mug_hang", "gear_mesh", "cup_stack", "shape_sorter"):
+        # Compound colliders and multi-piece mesh hulls can exceed the default 64 matches.
         cfg.contact_sensor_maxmatch = task.nconmax
     return cfg
 
@@ -87,6 +89,16 @@ def collection_startup_scene(task, scene):
         return replace(scene, spec_fn=separate)
 
     fixture_z, movable_z = TABLE_Z, TABLE_Z + 0.0005
+    if task.name == "shape_sorter":
+        from clab.tasks.shape_sorter.task import HALF_HEIGHT, SHAPES
+
+        def separate(spec):
+            scene.spec_fn(spec)
+            spec.body("base/base").pos = (0.55, 0.0, fixture_z)
+            for name, y in zip(SHAPES, (-0.25, -0.16, 0.16, 0.25), strict=True):
+                spec.body(f"{name}/{name}").pos = (0.55, y, movable_z + HALF_HEIGHT)
+
+        return replace(scene, spec_fn=separate)
     if task.name == "sweep":
         from clab.tasks.sweep.task import CUBE_HALF
 
@@ -150,7 +162,7 @@ def make_train_env_cfg(
     sim = collection_sim_cfg(task)
     if play and task.name in (
         "square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull", "sweep",
-        "color_sort", "cup_stack",
+        "color_sort", "cup_stack", "shape_sorter",
     ):
         # Keep the native startup poses and the budgets that accommodate them.
         sim.nconmax, sim.njmax = task.nconmax, task.njmax
@@ -251,6 +263,10 @@ def make_train_env_cfg(
         entity = ("hook", "cube") if task.name == "hook_pull" else measurements.entities[0]
         if task.name in ("color_sort", "cup_stack"):
             entity = task.objects
+        elif task.name == "shape_sorter":
+            from clab.tasks.shape_sorter.task import SHAPES
+
+            entity = SHAPES
         cfg.terminations["object_fell"] = TerminationTermCfg(
             func=terms.object_fell, params={"entity_name": entity}, time_out=True
         )

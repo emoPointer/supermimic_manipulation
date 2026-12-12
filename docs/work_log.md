@@ -3030,3 +3030,91 @@ tests/test_reward_gradients.py tests/test_kuka_mdp.py` passed 106 tests
 `resume.py` loaded the original train bank and matched 1k's contract, learned
 tensors and optimizer state before the CUDA RNG count check (one saved, zero
 visible). The replay must refill. GPU resume and policy improvement are untested.
+
+## 2026-12-13 · WP6 shape_sorter (CPU)
+
+From `97cb81d`, four free blocks use base-axis rotation increments. Only
+those blocks can fall. The 331 context values include the fixed base pose,
+four randomized inertials and friction on all 56 task colliders. The 50
+base boxes and six block geoms shared one EVD2 surface multiplier per
+world (1.00865, 1.03682, 0.91043, 0.86021 at seed 17). Each 105-value
+frame packs previous action, arm and driver, TCP, base in TCP, then each
+block in its matching hole frame and in TCP in SHAPES order. Five frames
+need no process input. Plant and actor history errors were at most
+3.58e-7 in the six-step reconstruction test. Critic error was zero.
+
+Only imagination relaxes seating to 7 mm lateral and axial error and
+10 degrees of tilt and symmetry-reduced yaw. Release requires floor
+support within 1 mm above the seat, over 1 mm of hand clearance and
+speeds at most 0.03 m/s and 0.5 rad/s. A single target lowers from
+135 to 60 mm above the base root as alignment improves. Detaching the
+target height keeps the alignment gradient pointed toward the hole.
+For a diagonal cylinder pinch, projecting finger hulls and pads along
+the jaw direction recovered clearance missed by block axes alone.
+
+Training separates the five bodies at startup, reducing MuJoCo qpos0
+(ncon, nefc) from (205, 371) to (0, 14). A cross grazing multiple rims
+produced 75 sensor matches and overflow bit 64 with the default limit.
+Raising the match limit to 512 cleared it. Four simultaneous rim contacts
+peaked at (153, 473) with no overflow. Training reserves (192, 640)
+and play retains (512, 2048).
+
+Four varied experts (seeds 0–3) completed in 1295/1258/1141/1149 steps.
+Across 4843 active frames the proxy recalled 44/44 native positives.
+It rejected all 607/774/599/614 robot contacts in SHAPES order, plus
+68/68 per shape in ±4 mm scans at 0.5 mm spacing. Two extra positives
+without contact reached 0.0105 m/s or 0.1091 rad/s, exceeding native
+rest limits. At the 16 carry endpoints the measured openings in mm were
+44.228–44.229, 44.521–44.523, 38.330–38.342 and 44.522–44.531.
+Mean triangle pinch y was 6.426 mm (asset 6.495 mm). The imagined bands
+are 35–43 mm for triangle and 41–49 mm otherwise.
+
+For carry, closed insertion, open command and release in round 0, carry
+and release in rounds 1 and 2, then the four stages in round 3, mean
+`mdp.reward` was 0.006722, 0.009993, 0.019993, 0.025718, 0.030756,
+0.049750, 0.054731, 0.073478, 0.078769, 0.081994, 0.091994, 0.095995.
+Repeating the command removes the rate cost, retaining action L2, measured
+velocities, spring and workspace costs. Without the terminal event the
+smallest increase across the four paths was 0.003186. At gamma 0.99,
+stationary values ranged from 0.66257 to 9.59950, below the one-time +10.
+
+The first bank batch accepted 34/36. In seed 3 at carry_1 and after_third,
+a supported circle briefly reached 0.191 and 0.125 rad/s. The bank now
+checks native insertion at restore, then requires the same blocks to
+stay released, supported and inside the native depth and lateral limits
+at each sample. All four must stay within 5 mm and 2 degrees of their
+restored poses. Replaying the same 36 holds gave maximum drift 0.6174 mm
+and 0.0855 degrees, and maximum penetration 0.4239 mm across five entities.
+Native success and its speed thresholds are unchanged.
+
+A fresh `uv run clab resets collect --task shape_sorter --num-envs 4
+--per-category 4 --device cpu --out runs/bank.pt` took 1067.42 s.
+All nine categories passed 4/4 with zero stops, penetration failures or
+lost conditions. The original 34 accepted rows were identical. From
+inserted_3, pure opening gave the first native positive at steps
+13/12/12/13 and completed the ten-step streak at 22/21/21/22.
+Adding a 1 mm upward relative command gave 14 and 23 steps in every world.
+
+At 1 ms resolution the four experts peaked at (31, 109). In 250 ticks
+per start mode (seed 17, random actions seeded 42), 16/64 worlds peaked
+at (19, 73) for both live starts and (24, 88)/(27, 97) for mixed starts.
+No physics or sensor overflow occurred in these runs.
+
+The CPU smoke runner updated the model and policy once, saved and restored
+identical model, actor and critic weights and matched the five-frame
+deployed actor. `uv run clab export policy --checkpoint runs/checkpoint/smoke0/model_000000.pt
+--output runs/smoke-actor.pt` exported the actor. With the same checkpoint,
+`uv run clab eval policy --task shape_sorter --checkpoint runs/checkpoint/smoke0/model_000000.pt
+--bank runs/bank.pt --episodes-per-category 1 --clab-seeds 0 --num-envs 10
+--device cpu --cuda-graph-mode auto --output runs/eval.json` succeeded
+from inserted_3. Full task and after_first had guard stops. Seven starts
+timed out with no nonfinite events. This checks integration on the small
+collection bank only. No full training or GPU run.
+
+In bwrap with private devices, hidden drivers and one OpenMP and OpenBLAS
+thread each, `uv run ruff check src tests` passed, then
+`uv run pytest -q tests/test_shape_sorter_rl.py tests/test_reward_gradients.py`
+passed 93 tests with 2 warnings in 4572.19 s.
+At 07:47 JST `uv run pytest -q -m "not gpu"` finished with 470 passed,
+21 deselected and 41 warnings in 8901.24 s. Both pytest processes
+confirmed `torch.cuda.is_initialized() == False` at exit.

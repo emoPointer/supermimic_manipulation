@@ -27,6 +27,7 @@ from clab.tasks.door_open import task as door
 from clab.tasks.gear_mesh.task import GRASP_Z as GEAR_GRASP_Z
 from clab.tasks.knob_turn import task as knob
 from clab.tasks.mug_hang.task import GRASP as MUG_GRASP
+from clab.tasks.shape_sorter import task as shape
 from clab.tasks.shelf_place import task as shelf
 from clab.tasks.square.task import HANDLE_X
 from clab.tasks.sweep import task as sweep
@@ -96,10 +97,13 @@ class HoldContacts:
                 kind[env.scene[name].indexing.geom_ids.long()] = 16
         else:
             kind[env.scene[obj].indexing.geom_ids.long()] = 4
-        if obj == "cube_red":
-            self.other_cubes = [HoldContacts(env, name) for name in sort.TASK.objects[1:]]
-            others = (*sort.TASK.objects[1:], *(f"tray_{c}" for c in sort.COLORS))
-            for i, name in enumerate(others, 1):
+        if obj in ("cube_red", "circle"):
+            if obj == "circle":
+                blocks, fixtures = shape.SHAPES, ("base",)
+            else:
+                blocks, fixtures = sort.TASK.objects, tuple(f"tray_{c}" for c in sort.COLORS)
+            self.other_blocks = [HoldContacts(env, name) for name in blocks[1:]]
+            for i, name in enumerate((*blocks[1:], *fixtures), 1):
                 kind[env.scene[name].indexing.geom_ids.long()] = 16 * i
         if obj == "hook":
             # Distinct labels include hook/cube, hook/arch and cube/arch penetrations.
@@ -148,6 +152,9 @@ def _between_pads(env, obj, pad_ids):
         position, quat = entity.root_link_pos_w, entity.root_link_quat_w
         if obj in sort.TASK.objects:
             local = position.new_tensor((0, 0, sort.GRASP_HEIGHT)).expand_as(position)
+        elif obj in shape.SHAPES:
+            anchor = (*shape.PARTS[obj]["grasp_xy"], shape.HALF_HEIGHT - shape.GRASP_BELOW_TOP)
+            local = position.new_tensor(anchor).expand_as(position)
         elif obj == "bowl":
             # Pick grasps the near-vertical rim. Carry can tilt the bowl, so look
             # up the material point in the bowl frame at the current jaw azimuth.
@@ -212,12 +219,77 @@ def _hinge_ok(env, obj, category, initial):
     return stable
 
 
-def _sort_positions(env):
-    return torch.stack([env.scene[name].data.root_link_pos_w for name in sort.TASK.objects], 1)
+def _sort_positions(env, blocks):
+    return torch.stack([env.scene[name].data.root_link_pos_w for name in blocks], 1)
+
+
+def _pinched(env, blocks, contacts):
+    # Resolve pad contacts per block so a split pinch cannot pass.
+    for extra in contacts.other_blocks:
+        extra.touches.zero_()
+        extra.observe()
+    both = torch.stack([m.touches == 3 for m in (contacts, *contacts.other_blocks)], 1)
+    between = torch.stack([_between_pads(env, name, contacts.pad_ids) for name in blocks], 1)
+    return both & between
+
+
+def _shape_rotations(env):
+    return torch.stack([env.scene[name].data.root_link_quat_w for name in shape.SHAPES], 1)
+
+
+def _shape_start(env, category):
+    completed = {
+        "pick_0_approach": 0,
+        "pick_0_descend": 0,
+        "carry_0": 0,
+        "retreat_0": 1,
+        "carry_1": 1,
+        "retreat_1": 2,
+        "retreat_2": 3,
+        "carry_3": 3,
+        "insert_3": 3,
+    }
+    inserted = shape.inserted(env)
+    count_ok = inserted.sum(1) == completed[category.phase]
+    return _sort_positions(env, shape.SHAPES), _shape_rotations(env), inserted, count_ok
+
+
+def _shape_ok(env, category, contacts, start):
+    initial, rotations, inserted, count_ok = start
+    positions = _sort_positions(env, shape.SHAPES)
+    # A seated cylinder can briefly spin above the native speed limit.
+    # Check native insertion on restore, then bound actual pose drift throughout.
+    stable = count_ok & ((positions - initial).norm(dim=-1) < DRIFT_LIMIT).all(1)
+    cosine = (_shape_rotations(env) * rotations).sum(-1).abs()
+    stable &= (cosine >= math.cos(HINGE_DRIFT / 2)).all(1)
+    holes, _ = shape._holes(env)
+    offset = positions - holes
+    bottom = offset[:, :, 2] - shape.HALF_HEIGHT
+    lateral = offset[:, :, :2].norm(dim=-1)
+    depth = bottom - (shape.HOLE_FLOOR - shape.BASE_TOP)
+    inside = (lateral < shape.CLEARANCE + 0.002) & (depth > -0.001) & (depth <= shape.DEPTH_TOL)
+    touching = torch.stack([robot_touches(env, name) for name in shape.SHAPES], 1)
+    supported = torch.stack(
+        [env.scene[f"{name}_support"].data.found.flatten(1).any(1) for name in shape.SHAPES], 1
+    )
+    stable &= ((inside & supported & ~touching) == inserted).all(1)
+    if category.condition == "grasped":
+        # A held block cannot satisfy native inserted(), which requires release.
+        if category.phase == "insert_3":
+            near = inside
+        else:
+            # The expert ends carry within 8 mm, before the precision alignment.
+            near = torch.hypot(lateral, bottom - shape.CARRY) < 0.008 + DRIFT_LIMIT
+        return stable & (near & touching & _pinched(env, shape.SHAPES, contacts)).any(1)
+    empty = (arm_term(env)._gripper_goal[:, 0] == 0) & ~touching.any(1) & ~robot_touches(env, "base")
+    if category.condition == "pregrasp":
+        between = [_between_pads(env, name, contacts.pad_ids) for name in shape.SHAPES]
+        empty &= torch.stack(between, 1).any(1)
+    return stable & empty
 
 
 def _sort_ok(env, category, contacts, start):
-    drift = (_sort_positions(env) - start).norm(dim=-1)
+    drift = (_sort_positions(env, sort.TASK.objects) - start).norm(dim=-1)
     stable = (drift < DRIFT_LIMIT).all(1)
     sorted_now = torch.stack([sort.sorted_cube(env, c) for c in sort.COLORS], 1)
     completed = {
@@ -232,24 +304,18 @@ def _sort_ok(env, category, contacts, start):
     }
     stable &= sorted_now.sum(1) == completed[category.phase]
     touching = torch.stack([robot_touches(env, name) for name in sort.TASK.objects], 1)
-    between = torch.stack(
-        [_between_pads(env, name, contacts.pad_ids) for name in sort.TASK.objects], 1
-    )
     if category.condition == "grasped":
-        # The primary monitor includes all penetrations. Resolve the two pad
-        # contacts separately for each cube so a split pinch cannot pass.
-        for extra in contacts.other_cubes:
-            extra.touches.zero_()
-            extra.observe()
-        both = torch.stack([m.touches == 3 for m in (contacts, *contacts.other_cubes)], 1)
-        return stable & (both & between & touching).any(1)
+        return stable & (_pinched(env, sort.TASK.objects, contacts) & touching).any(1)
     empty = (arm_term(env)._gripper_goal[:, 0] == 0) & ~touching.any(1)
     if category.condition == "pregrasp":
-        empty &= between.any(1)
+        between = [_between_pads(env, name, contacts.pad_ids) for name in sort.TASK.objects]
+        empty &= torch.stack(between, 1).any(1)
     return stable & empty
 
 
 def _category_ok(env, obj, category, contacts, start):
+    if obj == "circle":
+        return _shape_ok(env, category, contacts, start)
     if obj == "cube_red":
         return _sort_ok(env, category, contacts, start)
     if obj in cups.CUPS:
@@ -311,8 +377,10 @@ def _hold(env, contacts, obj, category):
     action[:, 6:7] = torch.where(arm._gripper_goal == arm.cfg.gripper_open, 1.0, -1.0)
     entity = env.scene[obj].data
     hinge = obj in ("knob", "cabinet")
-    if obj == "cube_red":
-        start = _sort_positions(env)
+    if obj == "circle":
+        start = _shape_start(env, category)
+    elif obj == "cube_red":
+        start = _sort_positions(env, sort.TASK.objects)
     elif hinge:
         start = entity.joint_pos[:, 0].clone(), planar_yaw(rotation) - math.pi
     elif obj in cups.CUPS:

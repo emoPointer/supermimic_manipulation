@@ -23,6 +23,7 @@ from clab.rl.tasks.knob_turn.capture import KNOB_CONTEXT_FIELDS, KnobTurnCapture
 from clab.rl.tasks.knob_turn.mdp import KnobTurnMDP
 from clab.rl.tasks.knob_turn.native import KnobTurnMeasurements
 from clab.rl.tasks.mug_hang.binding import TASK_BINDING as MUG_HANG
+from clab.rl.tasks.shape_sorter.binding import TASK_BINDING as SHAPE_SORTER
 from clab.rl.tasks.shelf_place.capture import SHELF_CONTEXT_FIELDS, ShelfPlaceCapture
 from clab.rl.tasks.shelf_place.mdp import ShelfPlaceMDP
 from clab.rl.tasks.shelf_place.native import ShelfPlaceMeasurements
@@ -44,6 +45,7 @@ TASK_BINDINGS = {
     "mug_hang": MUG_HANG,
     "drawer": DRAWER,
     "color_sort": COLOR_SORT,
+    "shape_sorter": SHAPE_SORTER,
     "hook_pull": HOOK_PULL,
     "tee_place": TEE_PLACE,
     "gear_mesh": GEAR_MESH,

@@ -32,6 +32,10 @@ class Category:
 
 def categories_for(task_name: str) -> dict[str, Category]:
     """Bank names in training order. Category zero comes from a live reset."""
+    if task_name == "shape_sorter":
+        from clab.rl.tasks.shape_sorter import RESET_CATEGORIES
+
+        return RESET_CATEGORIES
     if task_name == "color_sort":
         from clab.rl.tasks.color_sort import RESET_CATEGORIES
 

@@ -1,0 +1,651 @@
+"""CPU regressions for shape_sorter replay, keyed insertions, release and policy deployment.
+
+Run uv run pytest -qs tests/test_shape_sorter_rl.py. Poses are in iiwa_link_0,
+SI and wxyz. Bank, checkpoint and CLI outputs use pytest temporary storage.
+"""
+
+import json
+from contextlib import closing
+from dataclasses import replace
+
+import mujoco
+import pytest
+import torch
+from collection_benchmark import Peaks
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.utils.lab_api.math import quat_from_matrix
+
+from clab.algorithms.supermimic.config import SuperMimicConfig
+from clab.algorithms.supermimic.inference import load_policy
+from clab.algorithms.supermimic.runner import RunConfig, SuperMimicRunner, finite_tensors
+from clab.cell import names
+from clab.cell.robot import robot_spec
+from clab.cli import main
+from clab.control.arm import rotation_from_vector
+from clab.env.make import make_env, reset_episodes
+from clab.env.task import robot_touches, rotation_z, write_state, yaw_quaternion
+from clab.rl import collect
+from clab.rl.adapter import KukaAdapter
+from clab.rl.env_cfg import make_train_env_cfg
+from clab.rl.export import DeployedKukaPolicy
+from clab.rl.kinematics import GripperKinematics, IiwaKinematics
+from clab.rl.kuka_mdp import Fields, matrix_to_six, six_to_matrix
+from clab.rl.reset_categories import Category, categories_for
+from clab.rl.resets import restore
+from clab.rl.tasks.shape_sorter import geometry as geo
+from clab.rl.tasks.shape_sorter.binding import CONTACT_CAPACITY
+from clab.rl.tasks.shape_sorter.capture import BLOCKS, ShapeSorterCapture
+from clab.rl.tasks.shape_sorter.mdp import ShapeSorterMDP
+from clab.rl.tasks.shape_sorter.release import clearance
+from clab.tasks.shape_sorter import task
+
+
+def check_rim_capacity(env):
+    # A cross grazing several hole rims exceeds Warp's default 64 sensor
+    # matches. Load all four shapes on the top surface in the same world.
+    env.sim.reset()
+    base = torch.tensor(env.sim.mj_model.body("base/base").pos, dtype=torch.float32)
+    poses = (
+        ("cross", 0.009, 0.039, torch.pi / 4),
+        ("square", 0.060, 0.048, 0.0),
+        ("triangle", -0.046, 0.041, torch.pi / 3),
+        ("circle", -0.015, -0.020, 0.0),
+    )
+    for name, x, y, yaw in poses:
+        p = base + torch.tensor([x, y, task.BASE_TOP + task.HALF_HEIGHT - 0.0001])
+        write_state(env, name, torch.tensor([0]), p[None], yaw_quaternion(torch.tensor([yaw])))
+    env.sim.forward()
+    env.sim.sense()
+    env.scene.update(0)
+    assert env.scene["cross_support"].data.found[0].max() > 64
+    peaks = Peaks(env)
+    peaks.observe()
+    check_peaks(peaks, "rim")
+
+
+def qpos0(env):
+    model = env.sim.mj_model
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    print("qpos0", data.ncon, data.nefc)
+    return data.ncon, data.nefc
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("smoke")
+    cfg = make_train_env_cfg("shape_sorter", 4, seed=17)
+    assert (cfg.sim.nconmax, cfg.sim.njmax) == CONTACT_CAPACITY
+    assert cfg.terminations["object_fell"].params == {"entity_name": task.SHAPES}
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        ncon, nefc = qpos0(env)
+        assert ncon == 0 and nefc < cfg.sim.njmax
+        assert cfg.sim.contact_sensor_maxmatch == task.TASK.nconmax
+        env.sim.reset()
+        env.sim.step()
+        assert not env.sim.data.overflow.any()
+        check_rim_capacity(env)
+        env.reset()
+        adapter = KukaAdapter(env)
+        _, c = adapter.read()
+        h = adapter.mdp.context.get
+        model = env.sim.mj_model
+        for i, name in enumerate(task.SHAPES):
+            body = model.body(f"{name}/{name}").id
+            for field, width in (("mass", 1), ("inertia", 3), ("ipos", 3)):
+                key = f"{name}_{field}" if i else f"body_{field}"
+                recorded = h(c, key)[:, :width]
+                expected = getattr(env.sim.model, f"body_{field}")[:, body].reshape_as(recorded)
+                assert torch.equal(recorded, expected) and (recorded.std(0) > 0).all()
+            write_state(
+                env,
+                name,
+                torch.tensor([i]),
+                torch.tensor([[0.5, 0, -0.3]]),
+                yaw_quaternion(torch.zeros(1)),
+            )
+        geoms = [model.geom(k).id for k in ShapeSorterCapture.task_geoms]
+        assert len(geoms) == 56
+        assert torch.equal(
+            h(c, "geom_friction").view(4, -1, 3)[:, 12:-1], env.sim.model.geom_friction[:, geoms]
+        )
+        # EVD2 applies one shared surface multiplier to all 50 base boxes and
+        # six block colliders. The fixed base has no randomized inertial fields.
+        friction = env.sim.model.geom_friction[:, geoms, 0]
+        scale = friction / torch.tensor(model.geom_friction[geoms, 0], dtype=friction.dtype)
+        torch.testing.assert_close(scale, scale[:, :1].expand_as(scale))
+        assert (scale.std(0) > 0).all()
+        print("friction scale", scale[:, 0].tolist())
+        env.sim.forward()
+        term = cfg.terminations["object_fell"]
+        assert term.func(env, **term.params).tolist() == [True] * 4
+        env.reset()
+        config = SuperMimicConfig(
+            wm_hidden=(32,),
+            policy_hidden=(16,),
+            critic_hidden=(16,),
+            amp="none",
+            wm_window=1,
+            horizon=2,
+            wm_batch_size=4,
+            policy_batch_size=4,
+            critic_epochs=1,
+            critic_minibatches=1,
+        )
+        run = RunConfig(
+            compile_world_model=False,
+            compile_policy_update=False,
+            validation_fraction=0,
+            buffer_steps=2,
+            warmup_steps=1,
+            diagnostic_interval=1,
+        )
+        with closing(
+            SuperMimicRunner(
+                env=env,
+                adapter=adapter,
+                config=config,
+                run_config=run,
+                output=tmp_path,
+                task="shape_sorter",
+                logger="none",
+            )
+        ) as runner:
+            runner.collect(1)
+            runner.agent.update_world_model(runner.buffer)
+            runner.agent.update_policy(runner.buffer)
+            assert runner.agent.world_model_updates == runner.agent.policy_updates == 1
+            checkpoint = runner.save()
+            saved = torch.load(checkpoint, weights_only=True)["agent"]
+            with torch.no_grad():
+                for network in (runner.agent.wm, runner.agent.policy, runner.agent.critic):
+                    next(network.parameters()).zero_()
+            runner.load(checkpoint)
+            assert finite_tensors(runner.agent.state_dict())
+            for module in ("world_model", "policy", "critic"):
+                torch.testing.assert_close(
+                    runner.agent.state_dict()[module], saved[module], atol=0, rtol=0
+                )
+            obs = runner.observations
+            expected = load_policy(env, checkpoint, task_name="shape_sorter")(obs)
+            torch.testing.assert_close(runner.agent.policy(obs["actor"]), expected)
+            bundle = tmp_path / "actor.pt"
+            main(["export", "policy", "--checkpoint", str(checkpoint), "--output", str(bundle)])
+            actor = DeployedKukaPolicy(bundle)
+            assert actor.config.get("extra_dim", 0) == 0
+            for frame in obs["actor"][0].reshape(5, 105):
+                raw, _ = actor.act(frame, [0.4, 0, 0.2], [1, 0, 0, 0])
+            torch.testing.assert_close(raw, expected[0])
+    return checkpoint
+
+
+def test_runner_and_export(checkpoint):
+    assert checkpoint.is_file()
+
+
+def check_peaks(peaks, label):
+    contacts, rows, overflow = peaks.peak.numpy().max(0)
+    print(label, "ncon, nefc, overflow", int(contacts), int(rows), int(overflow))
+    assert contacts < CONTACT_CAPACITY[0] and rows < CONTACT_CAPACITY[1] and not overflow
+
+
+@torch.no_grad()
+def test_history_and_integration():
+    cfg = make_train_env_cfg("shape_sorter", 2, play=True, episode_seeds=[47, 53])
+    assert (cfg.sim.nconmax, cfg.sim.njmax) == (512, 2048)
+    assert "object_fell" not in cfg.terminations
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        ncon, nefc = qpos0(env)
+        assert ncon < cfg.sim.nconmax and nefc < cfg.sim.njmax
+        reset_episodes(env, [47, 53])
+        adapter = KukaAdapter(env)
+        mdp = adapter.mdp
+        assert (mdp.frame_dim, mdp.obs_dim, mdp.max_steps) == (105, 525, 1600)
+        ids = torch.arange(2)
+        history = env.obs_buf["actor"].clone()
+        before, _ = adapter.read()
+        errors, plant_errors = [], []
+        for i in range(6):
+            turn = rotation_z(torch.tensor([2.9, -3.0]) + 0.8 * i)
+            tilt = rotation_from_vector(torch.tensor([[0.22, -0.1, 0], [0.0, 0.1, 0.0]]))
+            for j, rotation in enumerate(
+                (turn @ tilt, tilt @ turn.mT, tilt.mT @ turn, turn.mT @ tilt.mT)
+            ):
+                y = 0.14 * (j - 1.5)
+                p = torch.tensor([[0.48, y, 0.22], [0.52, y, 0.20]])
+                write_state(env, task.SHAPES[j], ids, p, quat_from_matrix(rotation))
+            env.sim.forward()
+            a = (ids[:, None] + torch.arange(7) + i).float().sin()
+            obs, _, terminated, truncated, _ = env.step(a)
+            assert not (terminated | truncated).any()
+            s, c = adapter.read()
+            poses = mdp._poses(s, c)
+            torch.testing.assert_close(
+                geo.holes(*poses[2:]), task._holes(env)[0], atol=1e-7, rtol=0
+            )
+            delta = mdp.targets(before, s)
+            rebuilt = mdp.integrate(before, delta, a, c)
+            end = mdp.state.slices["setpoint_position"].start
+            plant_errors.append((rebuilt[:, :end] - s[:, :end]).abs().max())
+            before = s
+            history = mdp.advance_obs(history, s, a, c)
+            errors.append((history - obs["actor"]).abs().max())
+            assert torch.equal(mdp.critic_features(s, c, obs["actor"]), obs["critic"])
+        print("plant, history, critic", max(plant_errors).item(), max(errors).item(), 0)
+        assert max(plant_errors) < 1e-6 and max(errors) < 1e-5
+
+
+@pytest.fixture(scope="module")
+def mdp():
+    return ShapeSorterMDP(
+        GripperKinematics(robot_spec().compile(), prefix=""),
+        Fields(ShapeSorterCapture.context_widths),
+    )
+
+
+def scene(mdp, n):
+    s = torch.zeros(n, mdp.state_dim, dtype=torch.float64)
+    c = s.new_zeros(n, mdp.context_dim)
+    g, h = mdp.state.get, mdp.context.get
+    q = g(s, "arm_q")
+    q.copy_(s.new_tensor(names.HOME_POSE_DEG).deg2rad())
+    g(s, "q_des").copy_(q)
+    tcp, wrist = IiwaKinematics.tcp_pose(q)
+    g(s, "setpoint_position").copy_(tcp)
+    g(s, "setpoint_rotation").copy_(matrix_to_six(wrist))
+    base = h(c, "fixture_position")
+    base[:] = tcp + s.new_tensor((0.18, 0, -0.12))
+    basis = torch.eye(3, dtype=s.dtype).expand(n, 3, 3)
+    h(c, "fixture_rotation").copy_(matrix_to_six(basis))
+    holes = geo.holes(base, basis)
+    for j, obj in enumerate(BLOCKS):
+        g(s, obj + "_position").copy_(holes[:, j])
+        g(s, obj + "_rotation").copy_(matrix_to_six(basis))
+    return s, c, tcp
+
+
+def test_symmetries(mdp):
+    s, c, _ = scene(mdp, 3)
+    p, r, base, basis = mdp._poses(s, c)
+    yaw = s.new_tensor((0.73, torch.pi / 2, 2 * torch.pi / 3, torch.pi / 2))
+    r[0] = rotation_z(yaw)
+    r[1] = rotation_z(yaw * 0.5)
+    _, _, miss = geo.errors(p, r, base, basis)
+    torch.testing.assert_close(miss[0], torch.zeros_like(yaw))
+    assert miss[1, 0] == 0 and (miss[1, 1:].abs() > 0.7).all()
+    r[1] = rotation_z(s.new_tensor((1.2, torch.pi / 2, torch.pi, torch.pi / 2)))
+    _, targets = geo.grasps(p, r, IiwaKinematics.tcp_pose(mdp.state.get(s, "arm_q"))[1])
+    torch.testing.assert_close(targets[1], targets[2])
+    assert not torch.allclose(targets[0, 2], targets[2, 2])
+
+
+def test_diagonal_circle_release(mdp):
+    s, c, tcp = scene(mdp, 2)
+    g = mdp.state.get
+    g(s, "object_position")[:] = tcp - s.new_tensor((0, 0, 0.022))
+    g(s, "object_rotation")[:] = matrix_to_six(rotation_z(s.new_tensor([torch.pi / 4])))
+    g(s, "gripper_q")[:] = s.new_tensor([0.35, 0.39])[:, None] * s.new_tensor((1, 0, 1, -1) * 2)
+    gap = clearance(mdp._hand(s), *mdp._poses(s, c)[:2])
+    assert (gap[:, 0] > 0).tolist() == [True, False]
+
+
+@pytest.mark.parametrize("i", range(4), ids=task.SHAPES)
+def test_transport_gradients(mdp, i):
+    # Keep a real FK pinch while varying only its alignment with the hole.
+    # Even above the safe approach height, increasing yaw must never pay.
+    s, c, tcp = scene(mdp, 8)
+    g, h = mdp.state.get, mdp.context.get
+    driver = 0.46 if task.SHAPES[i] == "triangle" else 0.41
+    g(s, "gripper_q")[:] = driver * s.new_tensor((1, 0, 1, -1) * 2)
+    xy = task.PARTS[task.SHAPES[i]]["grasp_xy"]
+    p = g(s, BLOCKS[i] + "_position")
+    p.copy_(tcp - s.new_tensor((*xy, task.HALF_HEIGHT - task.GRASP_BELOW_TOP)))
+    yaw = s.new_tensor([0, 0, 0, 0, 0.2, -0.2, 0.5, -0.5]).requires_grad_()
+    tilt = s.new_tensor([0, 0, 0.21, -0.21, 0, 0, 0, 0]).requires_grad_()
+    basis = rotation_z(-yaw) @ rotation_from_vector(torch.stack((-tilt, 0 * tilt, 0 * tilt), 1))
+    delta = s.new_zeros(len(s), 3)
+    delta[:, 2] = 0.030
+    delta[1, 0] = 0.020
+    delta[6:, 2] = 0.085
+    centre = s.new_tensor((*task.HOLES[task.SHAPES[i]]["centre"], geo.SEAT))
+    h(c, "fixture_rotation").copy_(matrix_to_six(basis))
+    h(c, "fixture_position").copy_(
+        p - (basis @ (delta.requires_grad_() + centre)[..., None]).squeeze(-1)
+    )
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = -1
+    g(s, "previous_action").copy_(a)
+    reward = mdp.reward(s, a, s, c)[0]
+    dp, dt, dy = torch.autograd.grad(reward.sum(), (delta, tilt, yaw))
+    assert dp[0, 2] < 0 and (dp[1:4, 2] > 0).all()
+    assert dp[1, 0] < 0 and dt[2] < 0 < dt[3]
+    if i == 0:
+        assert (dp[4:, 2] < 0).all() and dy.abs().max() < 1e-10
+    else:
+        assert (dp[4:6, 2] > 0).all() and (dy[4:] * yaw[4:] < 0).all()
+
+
+def test_active_pinches_and_gradients(mdp):
+    s, c, tcp = scene(mdp, 7)
+    g = mdp.state.get
+    seated = g(s, "object_position")[6].clone()
+    for j, obj in enumerate(BLOCKS):
+        g(s, obj + "_position")[:] = tcp + s.new_tensor((0.18 - j * 0.04, 0, -0.12))
+        xy = task.PARTS[task.SHAPES[j]]["grasp_xy"]
+        point = s.new_tensor((*xy, task.HALF_HEIGHT - task.GRASP_BELOW_TOP))
+        g(s, obj + "_position")[j] = tcp[j] - point
+    # A different, ungrasped shape is closer in xy than the triangle.
+    g(s, "object_position")[2, :2] = tcp[2, :2]
+    g(s, "object_position")[4] = g(s, "object_position")[0]
+    g(s, "object_position")[6] = seated
+    g(s, "object_velocity")[6, 0] = 0.005
+    g(s, "square_position")[5, 0] -= 0.12
+    g(s, "gripper_q")[:] = s.new_tensor([0.41, 0.41, 0.46, 0.41, 0.8, 0.8, 0.8])[
+        :, None
+    ] * s.new_tensor((1, 0, 1, -1) * 2)
+    poses = mdp._poses(s, c)
+    points, _ = geo.grasps(*poses[:2], IiwaKinematics.tcp_pose(g(s, "arm_q"))[1])
+    held, between, opening = mdp._pinches(mdp._hand(s), *poses[:2], points)
+    assert torch.equal(held[:4], torch.eye(4)) and not held[4:].any()
+    assert between[4, 0] and opening[4, 0] < 0.002
+    active = geo.active(poses[0], tcp, held, geo.seated(*geo.errors(*poses)))
+    assert active.int().argmax(1).tolist() == [0, 1, 2, 3, 0, 1, 3]
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = s.new_tensor([1.5, 1.5, 1.5, 1.5, -1, -1.5, -1.5])
+    post = s.clone().requires_grad_()
+    score = mdp._task_reward(s, a.requires_grad_(), post, c)
+    slope, grad = torch.autograd.grad(score.sum(), (a, post))
+    torch.testing.assert_close(slope[:, 6], s.new_tensor([-0.0125] * 4 + [0, 0.005, 0.005]))
+    assert grad.isfinite().all() and (g(grad, "arm_q")[5:].norm(dim=-1) > 0).all()
+    assert g(grad, "cross_position")[6, 0] < 0
+    for name in ("position", "rotation", "velocity"):
+        assert not mdp._blocks(grad, name)[~active].any()
+
+
+def test_candidate_limits_and_streak(mdp):
+    s, c, _ = scene(mdp, 14)
+    g = mdp.state.get
+    for i, obj in enumerate(BLOCKS):
+        g(s, obj + "_velocity")[i + 1, 0] = 0.031
+        g(s, obj + "_velocity")[i + 5, 5] = 0.51
+    p = g(s, "triangle_position")
+    p[9, 2] += 0.002  # unsupported, still inside the relaxed seat
+    p[10, 2] += task.BASE_TOP - task.HOLE_FLOOR
+    p[11, 0] += 0.008
+    g(s, "triangle_rotation")[12] = matrix_to_six(rotation_z(s.new_tensor([torch.pi / 2])))[0]
+    p[13, 0] += 0.006
+    p[13, 2] -= 0.006
+    valid = s.new_zeros(len(s))
+    valid[[0, 13]] = 1
+    a = s.new_zeros(len(s), 7)
+    obs = mdp.observe(s, c).repeat(1, 5)
+    delta = s.new_zeros(len(s), mdp.delta_dim)
+    for i in range(1, 12):
+        _, command, tendon = mdp.command_inputs(s, a, c)
+        s, reward, done, obs = mdp.imagine_endpoint(s, a, c, obs, delta, command, tendon)
+        assert torch.equal(g(s, "success_count").flatten(), i * valid)
+        assert torch.equal(done, int(i >= 10) * valid)
+        if i == 1:
+            ordinary = reward.clone()
+        torch.testing.assert_close(reward, ordinary + (10 if i == 10 else 0) * valid)
+
+
+def check_expert_staircase(mdp, rows, trace):
+    # Freeze each expert snapshot, including measured velocities, spring and
+    # guard costs. Repeating the same command removes just the rate cost.
+    states, contexts, wins, _ = trace
+    step = {name: row["step"][row["seed"].argsort()] - 1 for name, row in rows.items()}
+    frames = torch.stack(
+        (
+            step["carry_0"],
+            step["insert_0"],
+            step["insert_0"],
+            step["after_first"],
+            step["carry_1"],
+            step["after_second"],
+            step["carry_2"],
+            step["after_third"],
+            step["carry_3"],
+            step["inserted_3"],
+            step["inserted_3"],
+            wins.int().argmax(0),
+        )
+    )
+    index = frames, torch.arange(wins.shape[1])
+    s, c = states[index].flatten(0, 1), contexts[index].flatten(0, 1)
+    g = mdp.state.get
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = s.new_tensor([-1, -1, 1, 1, -1, 1, -1, 1, -1, -1, 1, 1]).repeat_interleave(
+        wins.shape[1]
+    )
+    g(s, "previous_action").copy_(a)
+    g(s, "success_count").zero_()
+    reward, done = mdp.reward(s, a, s, c)
+    reward = reward.view_as(frames)
+    values = reward / (1 - SuperMimicConfig().gamma)
+    print("expert mean R, V", reward.mean(1).tolist(), values.mean(1).tolist())
+    print("minimum increase", reward.diff(dim=0).min().item())
+    assert not done.any() and (reward.diff(dim=0) > 0).all(), reward
+    assert values.min() > 0 and values.max() < 10
+    # Measure one stable pinch per round and seed, independently of pick order.
+    pick = [0, 4, 6, 8]
+    carry = states[frames[pick], torch.arange(wins.shape[1])].flatten(0, 1)
+    touches = trace[3][frames[pick], torch.arange(wins.shape[1])].flatten(0, 1)
+    (tcp, wrist), hand = mdp._tcp_and_hand(carry)
+    p = mdp._blocks(carry, "position")
+    r = six_to_matrix(mdp._blocks(carry, "rotation"))
+    points, _ = geo.grasps(p, r, wrist)
+    held, between, opening = mdp._pinches(hand, p, r, points)
+    assert torch.equal(held.bool(), touches) and between[touches].all()
+    local = (r.mT @ (tcp[:, None] - p)[..., None]).squeeze(-1)
+    for i, name in enumerate(task.SHAPES):
+        mask = touches[:, i]
+        width = opening[mask, 0]
+        grip = local[mask, i]
+        print(name, "mm", (width * 1000).tolist(), (grip.mean(0) * 1000).tolist())
+        assert len(width) == 4
+        target = (*task.PARTS[name]["grasp_xy"], task.HALF_HEIGHT - task.GRASP_BELOW_TOP)
+        assert (grip - grip.new_tensor(target)).norm(dim=-1).max() < 0.005
+
+
+def check_trace(mdp, trace):
+    states, contexts, wins, touches = trace
+    streak = wins.unfold(0, 10, 1).all(-1)
+    assert streak.any(0).all()
+    end = streak.int().argmax(0) + 10
+    active = torch.arange(len(wins))[:, None] < end
+    s, c = states[active], contexts[active]
+    native, contacts = wins[active], touches[active]
+    clear = clearance(mdp._hand(s), *mdp._poses(s, c)[:2])
+    candidates = mdp._candidate(s, c).bool()
+    print(
+        "expert steps, positives, misses, extras",
+        end.tolist(),
+        int(native.sum()),
+        int((native & ~candidates).sum()),
+        int((~native & candidates).sum()),
+    )
+    print("contacts, clear FP", contacts.sum(0).tolist(), int((clear[contacts] > 0).sum()))
+    assert native.sum() >= 40 and candidates[native].all()
+    assert contacts.any(0).all() and (clear[contacts] <= 0).all()
+    assert not candidates[contacts.any(1)].any()
+
+
+@torch.no_grad()
+def expert_trace(env, categories):
+    env.cfg.auto_reset = False
+    adapter = KukaAdapter(env)
+    peaks = Peaks(env)
+    env.metrics_manager.compute_substep = peaks.observe
+    frames = []
+
+    def observe(env):
+        # Read the recorder's result without calling the predicate a second time.
+        won = adapter.native_candidate.clone()
+        touches = torch.stack([robot_touches(env, obj) for obj in task.SHAPES], 1)
+        frames.append((*adapter.read(), won, touches))
+        return won
+
+    extra = {
+        key: Category(key, "grasped") for key in ("insert_0", "insert_1", "insert_2", "carry_2")
+    }
+    rows, outcomes, retry, _ = collect._episode_batch(
+        env, replace(task.TASK, success=observe), categories | extra, list(range(4))
+    )
+    assert not retry and outcomes["success"] == 4, outcomes
+    check_peaks(peaks, "expert")
+    trace = tuple(torch.stack(values) for values in zip(*frames, strict=True))
+    check_trace(adapter.mdp, trace)
+    check_expert_staircase(adapter.mdp, rows, trace)
+    check_contact_scan(env, rows)
+    return {name: rows[name] for name in categories}
+
+
+@pytest.fixture(scope="module")
+@torch.no_grad()
+def bank(tmp_path_factory):
+    categories = categories_for("shape_sorter")
+    assert list(categories) == [
+        "approach_0",
+        "pre_grasp_0",
+        "carry_0",
+        "after_first",
+        "carry_1",
+        "after_second",
+        "after_third",
+        "carry_3",
+        "inserted_3",
+    ]
+    with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
+        rows = expert_trace(env, categories)
+        for name, row in rows.items():
+            assert row["seed"].sort().values.tolist() == list(range(4))
+            report = collect.validate_detailed(env, row, name)
+            assert report["accepted"].all(), (name, report)
+            rows[name] = collect._rows(row, row["seed"].argsort())
+        print("36/36 held")
+        meta = dict(
+            controller="imp", physics_dt=env.physics_dt, policy_dt=env.step_dt, seeds=list(range(4))
+        )
+    path = tmp_path_factory.mktemp("sorter") / "bank.pt"
+    torch.save(dict(task="shape_sorter", categories=list(categories), states=rows, meta=meta), path)
+    return path
+
+
+@pytest.mark.parametrize("lift", [0.0, 0.05])
+@torch.no_grad()
+def test_last_release(bank, lift):
+    cfg = make_train_env_cfg(
+        "shape_sorter", 4, bank, play=True, forced_category=9, episode_seeds=range(4)
+    )
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        env.reset()
+        assert torch.equal(
+            env.sim.data.qpos[:],
+            torch.load(bank, weights_only=True)["states"]["inserted_3"]["qpos"],
+        )
+        action = torch.zeros(4, 7)
+        action[:, 6] = 1
+        action[:, 2] = lift
+        steps = torch.zeros(4, dtype=torch.long)
+        history = []
+        for step in range(1, 41):
+            _, reward, term, trunc, _ = env.step(action)
+            won = env.termination_manager.get_term("success")
+            history.append(env._kuka_transition.native_candidate.clone())
+            assert not ((term | trunc) & ~won).any()
+            assert (reward[won] > 9).all()
+            steps[(steps == 0) & won] = step
+            if steps.all():
+                break
+        print("opening from inserted_3", lift, steps.tolist())
+        streak = torch.stack(history).unfold(0, 10, 1).all(-1)
+        assert streak.any(0).all() and torch.equal(streak.int().argmax(0) + 10, steps)
+
+
+@pytest.mark.parametrize("worlds", [16, 64])
+@torch.no_grad()
+def test_random_capacity(bank, worlds):
+    cfg = make_train_env_cfg("shape_sorter", worlds, bank, seed=17, forced_category=0)
+    generator = torch.Generator().manual_seed(42)
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        for label, category in (("live", 0), ("mixed", torch.arange(worlds) % 10)):
+            env.event_manager.get_term_cfg("reset_from_bank").params["category"] = category
+            env.reset()
+            assert (env.extras["reset_category"] == category).all()
+            peaks = Peaks(env)
+            env.metrics_manager.compute_substep = peaks.observe
+            for _ in range(5):
+                env.step(2 * torch.rand(worlds, 7, generator=generator) - 1)
+                assert not env.sim.data.overflow.any()
+            check_peaks(peaks, f"{worlds} {label}")
+
+
+def test_eval_policy(bank, checkpoint, tmp_path):
+    report = tmp_path / "eval.json"
+    main(
+        [
+            "eval",
+            "policy",
+            "--task",
+            "shape_sorter",
+            "--checkpoint",
+            str(checkpoint),
+            "--bank",
+            str(bank),
+            "--episodes-per-category",
+            "1",
+            "--clab-seeds",
+            "0",
+            "--num-envs",
+            "10",
+            "--device",
+            "cpu",
+            "--cuda-graph-mode",
+            "auto",
+            "--output",
+            str(report),
+        ]
+    )
+    results = json.loads(report.read_text())["held_out"]
+    assert list(results) == ["full_task", *categories_for("shape_sorter")]
+    assert all(row["episodes"] == 1 and not row["nonfinite"] for row in results.values())
+
+
+@torch.no_grad()
+def check_contact_scan(env, rows):
+    # Put the other three blocks at rest in their holes so the contact veto
+    # matters even in rounds 0–2. Keep the actual pinched orientation.
+    adapter = KukaAdapter(env)
+    mdp = adapter.mdp
+    ids = torch.arange(env.num_envs)
+    rejected = torch.zeros(len(task.SHAPES), dtype=torch.long)
+    for key in ("insert_0", "insert_1", "insert_2", "inserted_3"):
+        restore(env, ids, rows[key])
+        env.scene.update(0)
+        s, c = adapter.read()
+        _, wrist = IiwaKinematics.tcp_pose(mdp.state.get(s, "arm_q"))
+        p, r, _, base_r = mdp._poses(s, c)
+        holes, _ = task._holes(env)
+        holes[..., 2] += task.HOLE_FLOOR + task.HALF_HEIGHT - task.BASE_TOP - 0.0001
+        held = torch.stack([robot_touches(env, name) for name in task.SHAPES], 1)
+        assert (held.sum(1) == 1).all()
+        q = quat_from_matrix(torch.where(held[..., None, None], r, base_r[:, None]))
+        hand = mdp._hand(s)
+        for shift in torch.arange(-8, 9) * 0.0005:
+            displaced = p + shift * wrist[:, None, :, 1]
+            displaced[..., 2] = holes[..., 2]
+            positions = torch.where(held[..., None], displaced, holes)
+            for j, name in enumerate(task.SHAPES):
+                write_state(env, name, ids, positions[:, j], q[:, j])
+            env.sim.forward()
+            env.sim.sense()
+            env.scene.update(0)
+            contact = torch.stack([robot_touches(env, name) for name in task.SHAPES], 1)
+            state, context = adapter.read()
+            clear = clearance(hand, *mdp._poses(state, context)[:2])
+            assert (clear[contact] <= 0).all()
+            assert not mdp._candidate(state, context)[contact.any(1)].any()
+            rejected += contact.sum(0)
+    print("contact scan negatives rejected", rejected.tolist())
+    assert rejected.tolist() == [68] * len(task.SHAPES)
