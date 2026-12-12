@@ -26,6 +26,10 @@ class Category:
 
 def categories_for(task_name: str) -> dict[str, Category]:
     """Bank names in training order. Category zero comes from a live reset."""
+    if task_name == "hook_pull":
+        from clab.rl.tasks.hook_pull import RESET_CATEGORIES
+
+        return RESET_CATEGORIES
     if task_name == "tee_place":
         from clab.rl.tasks.tee_place.binding import RESET_CATEGORIES
 

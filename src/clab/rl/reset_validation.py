@@ -52,7 +52,7 @@ def _contact_extrema(
     a = kind[g[0]]
     b = kind[g[1]]
     # 4 is the graspable part, 8 the rest of the moving object; 1/2 are pads.
-    if (a >= 4) != (b >= 4):
+    if (a >= 4) != (b >= 4) or (a != b and (a >= 16 or b >= 16)):
         wp.atomic_min(minimum, world[i], dist[i])
         if dist[i] <= 0.0 and (a == 4 or b == 4):
             wp.atomic_or(touches, world[i], (a | b) & 3)
@@ -81,6 +81,10 @@ class HoldContacts:
             kind[model.geom(f"{obj}/{part}_collision_0").id] = 4
         else:
             kind[env.scene[obj].indexing.geom_ids.long()] = 4
+        if obj == "hook":
+            # Distinct labels include hook/cube, hook/arch and cube/arch penetrations.
+            kind[env.scene["cube"].indexing.geom_ids.long()] = 16
+            kind[env.scene["arch"].indexing.geom_ids.long()] = 32
         kind[self.pad_ids[:2]], kind[self.pad_ids[2:]] = 1, 2
         self.minimum = torch.zeros(env.num_envs, device=env.device)
         self.touches = torch.zeros_like(self.minimum, dtype=torch.int32)
@@ -136,6 +140,7 @@ def _between_pads(env, obj, pad_ids):
                 "banana": GRASP_POINT,
                 "gear": (0, 0, GEAR_GRASP_Z),
                 "nut": (HANDLE_X, 0, 0),
+                "hook": (0, 0, 0.0125),
                 "tee": (0, tee.GRASP_Y, tee.GRASP_HEIGHT),
                 "mug": MUG_GRASP,
             }[obj]
@@ -188,6 +193,12 @@ def _category_ok(env, obj, category, contacts, start):
     entity = env.scene[obj].data
     if obj in ("knob", "cabinet"):
         stationary = _hinge_ok(env, obj, category, start)
+    elif obj == "hook":
+        hook_start, cube_start = start
+        drift = env.scene["cube"].data.root_link_pos_w - cube_start
+        stationary = (drift.norm(dim=-1) < DRIFT_LIMIT) & (
+            (entity.root_link_pos_w - hook_start).norm(dim=-1) < DRIFT_LIMIT
+        )
     else:
         delta = entity.root_link_pos_w - start
         stationary = (
@@ -211,12 +222,15 @@ def _category_ok(env, obj, category, contacts, start):
         from clab.rl.tasks.mug_hang.binding import handle_threaded
 
         stationary &= handle_threaded(env)
+    # The native hook_pull robot sensor covers only the cube. Read hook pads directly.
     if category.condition == "approach":
-        return stationary & (arm_term(env)._gripper_goal[:, 0] == 0) & ~robot_touches(env, obj)
+        touching = contacts.touches != 0 if obj == "hook" else robot_touches(env, obj)
+        return stationary & (arm_term(env)._gripper_goal[:, 0] == 0) & ~touching
     between = _between_pads(env, obj, contacts.pad_ids)
     if category.condition == "pregrasp":
         return between & stationary & (arm_term(env)._gripper_goal[:, 0] == 0)
-    return between & stationary & (contacts.touches == 3) & robot_touches(env, obj)
+    grasped = between & stationary & (contacts.touches == 3)
+    return grasped if obj == "hook" else grasped & robot_touches(env, obj)
 
 
 def _hold(env, contacts, obj, category):
@@ -230,6 +244,8 @@ def _hold(env, contacts, obj, category):
         start = entity.joint_pos[:, 0].clone(), planar_yaw(rotation) - math.pi
     else:
         start = entity.root_link_pos_w.clone()
+        if obj == "hook":
+            start = start, env.scene["cube"].data.root_link_pos_w.clone()
 
     def minimum_distance(env):
         return contacts.observe()
@@ -269,7 +285,7 @@ def _validate_rows(env, rows, category):
     task = env.cfg.events["reset"].params["task"]
     if not isinstance(category, Category):
         category = categories_for(task.name)[category]
-    obj = task.objects[0]
+    obj = "hook" if task.name == "hook_pull" else task.objects[0]
     if obj == "pod":
         from clab.rl.tasks.drawer.binding import DrawerHoldContacts
 

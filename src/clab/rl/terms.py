@@ -52,7 +52,9 @@ def success_reward(env):
     return env.termination_manager.get_term("success").float()
 
 
-def object_fell(env, entity_name: str, min_z: float = -0.25) -> torch.Tensor:
+def object_fell(env, entity_name: str | tuple[str, ...], min_z: float = -0.25) -> torch.Tensor:
+    if isinstance(entity_name, tuple):
+        return torch.stack([object_fell(env, name, min_z) for name in entity_name]).any(0)
     return env.scene[entity_name].data.root_link_pos_w[:, 2] < min_z
 
 

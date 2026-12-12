@@ -16,6 +16,7 @@ from clab.rl.tasks.door_open.mdp import DoorOpenMDP
 from clab.rl.tasks.door_open.native import DoorOpenMeasurements
 from clab.rl.tasks.drawer import TASK_BINDING as DRAWER
 from clab.rl.tasks.gear_mesh.binding import TASK_BINDING as GEAR_MESH
+from clab.rl.tasks.hook_pull.binding import TASK_BINDING as HOOK_PULL
 from clab.rl.tasks.knob_turn.capture import KNOB_CONTEXT_FIELDS, KnobTurnCapture
 from clab.rl.tasks.knob_turn.mdp import KnobTurnMDP
 from clab.rl.tasks.knob_turn.native import KnobTurnMeasurements
@@ -37,6 +38,7 @@ TASK_BINDINGS = {
     "square": SQUARE,
     "mug_hang": MUG_HANG,
     "drawer": DRAWER,
+    "hook_pull": HOOK_PULL,
     "tee_place": TEE_PLACE,
     "gear_mesh": GEAR_MESH,
 }

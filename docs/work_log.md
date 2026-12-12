@@ -2754,3 +2754,54 @@ tests/test_reward_gradients.py` passed 87 in 462.67 s (2 warnings).
 the one-update test actor, automatic graph mode and zero protocol seeds.
 Seated succeeded, five starts hit the guard and the full task timed out.
 This checks integration only. No full training or GPU run was performed.
+
+## 2026-12-13 · WP6 hook_pull (CPU)
+
+The model predicts both free joints with separate base-frame rotation
+increments. EVD2 varies both bodies. Replay includes both sets of inertial
+parameters, arch pose and all task collider frictions. Each 78-value actor
+frame appends the cube in arch, TCP and hook coordinates to the 51 shared
+values. Five frames go directly to the existing deployment actor.
+
+The 25 mm grip is the pinch target. Imagined transport follows the entry
+lane, straightens the shaft, steps behind the cube and pulls to x = 0.54 m.
+An initial height cue caused six descending score intervals during insertion.
+Retiring it inside the low tunnel made all 100 sampled intervals increasing.
+The 0.5/s premature release cost ends when the cube is out and on the table.
+Continued grasp is valid. Real success still uses the native cube predicate.
+
+In a private CPU device tree, `uv run clab resets collect --task hook_pull
+--num-envs 4 --per-category 4 --device cpu --out runs/bank.pt` accepted
+28/28 on seeds 0–3. Replaying all seven categories for 0.5 s passed 28/28
+with both free bodies within 5 mm, no excessive penetration and no stops.
+From pulled, three +x commands followed by +z (0.25 normalized, jaws closed)
+completed native success in 15/10/10/10 steps.
+
+MuJoCo qpos0 used (42, 140) contacts and constraint rows. The first Warp
+step used (31, 107). At both 16 and 64 worlds, 250 physics ticks of random
+actions peaked at (16, 64) from live starts and (24, 88) mixing all eight
+starts. No overflow occurred. Training uses (64, 224), play the native budget.
+
+`uv run pytest -q tests/test_hook_pull_rl.py tests/test_reward_gradients.py`
+passed 84 tests in 617.59 s. Maximum actor history error was 2.53e-7, critic
+error zero. At hover, entry, insertion, engagement and pull, mean dense rewards
+were 0.015971, 0.016675, 0.017434, 0.018071 and 0.039749 per step. With
+gamma 0.99 their stationary values range from 1.60 to 3.97.
+
+The surrogate recalled 40/40 native positives in 1,658 active expert frames.
+It admitted 28 additional frames. None of the expert frames had robot/cube
+contact. Four forced pad contacts were rejected. A separate sweep moved the
+cube laterally on both sides of each restored grasp in 0.5 mm steps, refreshing
+the sensor cache at each pose. It rejected 109/109 native contacts and accepted
+179/219 clear poses. The 1 mm margin and hull approximation are conservative
+near the fingers.
+
+The CPU runner updated the world model and policy once, restored identical
+weights and matched the deployed actor. `clab export policy` and
+`clab eval policy --task hook_pull --checkpoint runs/smoke/model_000000.pt
+--bank runs/bank.pt --episodes-per-category 1 --clab-seeds 0 --num-envs 8
+--device cpu --cuda-graph-mode auto` ran successfully. The smoke actor won
+only from pulled (1/8), with three guard stops and zero nonfinite events.
+This checks integration only. `uv run ruff check src tests` passed and
+`uv run pytest -q -m "not gpu"` passed 430 tests in 1496.61 s (21 deselected,
+29 warnings). Both pytest sessions asserted CUDA was uninitialized at exit.

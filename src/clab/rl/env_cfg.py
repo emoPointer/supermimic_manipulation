@@ -35,6 +35,7 @@ from clab.rl.resets import ResetFromBank, maintain_layout_pool, prepare_layout_p
 from clab.rl.tasks import TASK_BINDINGS
 from clab.rl.tasks.drawer import binding as drawer_binding
 from clab.rl.tasks.gear_mesh import binding as gear_mesh_binding
+from clab.rl.tasks.hook_pull import binding as hook_pull_binding
 from clab.rl.tasks.mug_hang import binding as mug_hang_binding
 from clab.rl.tasks.square import binding as square_binding
 from clab.rl.tasks.tee_place import binding as tee_place_binding
@@ -50,6 +51,7 @@ _CONTACT_CAPACITY = {
     "square": square_binding.CONTACT_CAPACITY,
     "mug_hang": mug_hang_binding.CONTACT_CAPACITY,
     "drawer": drawer_binding.CONTACT_CAPACITY,
+    "hook_pull": hook_pull_binding.CONTACT_CAPACITY,
     "tee_place": tee_place_binding.CONTACT_CAPACITY,
     "gear_mesh": gear_mesh_binding.CONTACT_CAPACITY,
 }
@@ -119,7 +121,7 @@ def make_train_env_cfg(
         num_envs=num_envs, joint_pos=np.radians(names.HOME_POSE_DEG), actuation="torque"
     )
     sim = collection_sim_cfg(task)
-    if play and task.name in ("square", "mug_hang", "drawer", "tee_place", "gear_mesh"):
+    if play and task.name in ("square", "mug_hang", "drawer", "tee_place", "gear_mesh", "hook_pull"):
         # Keep the native startup poses and the budgets that accommodate them.
         sim.nconmax, sim.njmax = task.nconmax, task.njmax
     else:
@@ -216,8 +218,9 @@ def make_train_env_cfg(
         auto_reset=True,
     )
     if not play and issubclass(measurements, FreeObjectMeasurements):
+        entity = ("hook", "cube") if task.name == "hook_pull" else measurements.entities[0]
         cfg.terminations["object_fell"] = TerminationTermCfg(
-            func=terms.object_fell, params={"entity_name": measurements.entities[0]}, time_out=True
+            func=terms.object_fell, params={"entity_name": entity}, time_out=True
         )
     install_capture(cfg)
     if task.name == "drawer":
