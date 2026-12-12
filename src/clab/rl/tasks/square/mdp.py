@@ -43,12 +43,11 @@ class SquareShaping:
     rest_linear: float = FreeObjectMDP.rest_linear
     rest_angular: float = FreeObjectMDP.rest_angular
     carry_weight: float = 0.2
-    centring_weight: float = 0.1
     release_radius: float = 0.01
     early_release_penalty: float = 0.5
     peg_hold_cost: float = 0.2
-    drop_release_bonus: float = 0.5
-    threaded_weight: float = 0.45
+    drop_release_bonus: float = 0.25
+    threaded_weight: float = 0.5
     gripper_margin: float = 1.0
     action_bound_weight: float = 0.05
 
@@ -195,13 +194,6 @@ class SquareMDP(FreeObjectMDP):
         obj, obj_quat, peg, peg_quat = pose
         grasp, grasp_rot = self._grasp_target(pose)
         threaded = square_threaded(margins).to(tcp.dtype)
-        # The axial endpoint supplies a vertical derivative even for a centred, upright nut.
-        soft = (
-            torch.sigmoid(margins["thread_axis"] / 0.002)
-            * torch.sigmoid(margins["thread_axial"] / 0.005)
-            * torch.sigmoid(margins["thread_hole"] / 0.002)
-        )
-        threaded_grad = threaded + (soft - soft.detach())
         held, opening, material = self._grasp_from_hand(pose, hand)
         open_hand = self._gate(opening - self.held_band[1], 0.002)
         closing = ((tcp - grasp).norm(dim=-1) < 0.025) & (material > 0.5)
@@ -212,13 +204,31 @@ class SquareMDP(FreeObjectMDP):
         relative = quat_apply_inverse(peg_quat, obj - peg)
         axis = relative[:, :2].norm(dim=-1)
         # The peg has fourfold yaw symmetry and either nut face may point upwards.
-        normal = quat_apply_inverse(peg_quat, quat_matrix(obj_quat)[..., 2])
+        nut_rot = quat_matrix(obj_quat)
+        normal = quat_apply_inverse(peg_quat, nut_rot[..., 2])
         tilt = torch.atan2(normal[:, :2].norm(dim=-1), normal[:, 2].abs())
-        alignment = torch.exp(-(axis / 0.03).square() - (tilt / 0.25).square())
-        centring = torch.exp(-(axis / self.shaping.release_radius).square())
-        seat = (relative - relative.new_tensor((0, 0, NUT_SEATED_OFFSET))).norm(dim=-1)
-        above = (relative - relative.new_tensor((0, 0, _ABOVE))).norm(dim=-1)
-        carry = torch.exp(-torch.minimum(above, seat))  # 1 m length scale
+        nut_x = quat_apply_inverse(peg_quat, nut_rot[..., 0])
+        yaw_sin2 = (
+            2 * nut_x[:, 0] * nut_x[:, 1] / nut_x[:, :2].square().sum(-1).clamp_min(1e-8)
+        ).square()
+        alignment = torch.exp(-(axis / 0.03).square() - (tilt / 0.25).square() - yaw_sin2 / 0.15)
+
+        # The two-ended axial margin pulls back up near the seat and down even
+        # when skewed. Use its gradient only for entry, scaled by alignment.
+        soft = (
+            torch.sigmoid(margins["thread_axis"] / 0.002)
+            * torch.sigmoid(margins["thread_axial"] / 0.01)
+            * torch.sigmoid(margins["thread_hole"] / 0.01)
+        )
+        threaded_grad = threaded + (1 - threaded) * alignment.detach() * (soft - soft.detach())
+
+        # Lower a single target from clearance to the seat as the bore lines up.
+        seated = relative.new_tensor((0, 0, NUT_SEATED_OFFSET))
+        lift = (_ABOVE - NUT_SEATED_OFFSET) * (1 - alignment)
+        zero = torch.zeros_like(lift)
+        guided_goal = seated + torch.stack((zero, zero, lift), -1)
+        transport = distance_reward((relative - guided_goal).norm(dim=-1))
+        seat = (relative - seated).norm(dim=-1)
         insertion = torch.exp(-(seat / 0.03).square())
         # The released nut crosses the space between the drop window and the
         # threading boundary while falling. Preserve its transport credit there.
@@ -228,13 +238,11 @@ class SquareMDP(FreeObjectMDP):
             & (relative[:, 2] < _DROP_HIGH)
         )
         carried = torch.where(falling, 1.0, held) * (1 - threaded) + threaded
-        goal, _ = self._goal(pose)
         return (
             POLICY_DT
             * (
-                0.2 * (reach + carried * distance_reward((obj - goal).norm(dim=-1)))
-                + self.shaping.carry_weight * carry * carried
-                + carried * (0.1 + 0.1 * alignment + self.shaping.centring_weight * centring)
+                0.2 * (reach + carried * transport)
+                + self.shaping.carry_weight * carried * alignment
                 + self.shaping.threaded_weight * threaded_grad
                 + 0.2 * (threaded * insertion + self._release_progress(opening, threaded))
             )

@@ -228,7 +228,7 @@ def _context(mdp, s, relative):
     ("offset", "reward_difference", "slope"),
     [
         ((0.03, 0.0, 0.07), -0.025, (0, -0.0125, -0.0125, -0.0125)),
-        ((0.005, 0.0, 0.07), 0.025, (0.0125, 0.0125, 0.0125, 0)),
+        ((0.005, 0.0, 0.07), 0.0125, (0.00625, 0.00625, 0.00625, 0)),
         ((0.0, 0.0, 0.00), 0.01, (0.005, 0.005, 0.005, 0)),
     ],
 )
@@ -382,7 +382,7 @@ def test_moving_collider_release(square_env):
     torch.testing.assert_close(released[:2], pos.new_tensor((-0.0001, 0.0001)), rtol=0, atol=1e-6)
 
 
-def test_held_carry_and_centring_gradients(mdp):
+def test_held_carry_and_alignment_gradients(mdp):
     """The handle remains attractive until threading. A released nut over the peg keeps its carry credit."""
     s = _held_state(mdp, 2)
     raw = s.new_zeros(2, 7)
@@ -411,9 +411,10 @@ def test_held_carry_and_centring_gradients(mdp):
     (grad,) = torch.autograd.grad(reward.sum(), c)
     assert grad.isfinite().all()
     assert grad[0, 0] > 0 and grad[0, 1] < 0 and grad[1, 0] > 0
-    no_centring = SquareMDP(mdp.gripper, mdp.context, centring_weight=0)
-    difference = reward - no_centring._task_reward(s, raw, s, c)
-    torch.testing.assert_close(difference[1], s.new_tensor(0.05 * 0.1 * math.exp(-0.25)))
+    no_alignment_bonus = SquareMDP(mdp.gripper, mdp.context, carry_weight=0)
+    difference = reward - no_alignment_bonus._task_reward(s, raw, s, c)
+    expected = 0.05 * 0.2 * math.exp(-(0.005 / 0.03) ** 2)
+    torch.testing.assert_close(difference[1], s.new_tensor(expected))
     before = mdp._task_reward(s, raw, s, c)
     after = mdp._task_reward(s, raw, opened, c)
     assert before[0] > after[0]  # releasing away from the peg loses carry credit
@@ -444,6 +445,66 @@ def test_terminal_actor_scale_and_saturated_action_cost(mdp):
     # The reference binary's logistic derivative at threshold is 0.25 / 0.5.
     torch.testing.assert_close(success_grad, s.new_full((2,), 10 * 0.02 * 0.25 / 0.5))
     assert done.eq(1).all()
+
+
+def _held_pose_rewards(mdp, heights_mm, *, axis_mm=0, yaw_deg=0, flipped=False):
+    """Rotate the peg by minus the relative yaw so the real handle pinch stays fixed."""
+    state = _held_state(mdp, len(heights_mm)).double()
+    if flipped:
+        flip = state.new_tensor([1, -1, -1]).diag()
+        mdp.state.get(state, "object_rotation").copy_(matrix_to_six(flip))
+    yaw = state.new_tensor(yaw_deg).expand(len(state)).deg2rad().requires_grad_()
+    offsets = state.new_zeros(len(state), 3)
+    offsets[:, 0] = state.new_tensor(axis_mm) / 1000
+    offsets[:, 2] = state.new_tensor(heights_mm) / 1000
+    peg = mdp.state.get(state, "object_position") - offsets
+    c = torch.cat((peg, matrix_to_six(rotation_z(-yaw))), -1)
+    action = state.new_zeros(len(state), 7)
+    action[:, 6] = -1.5
+    mdp.state.get(state, "previous_action").copy_(action)
+    post = state.clone().requires_grad_()
+    assert mdp._grasp(post, mdp._pose(post, c))[0].eq(1).all()
+    reward, done = mdp.reward(state, action, post, c)
+    assert not done.any()
+    grad, dyaw = torch.autograd.grad(reward.sum(), (post, yaw))
+    return reward.detach(), mdp.state.get(grad, "object_position")[:, 2], dyaw
+
+
+def test_square_fourfold_yaw(mdp):
+    angles = [0, 20, 45, 70, 90]
+    reward, _, dyaw = _held_pose_rewards(mdp, [55] * len(angles), yaw_deg=angles)
+    print(f"square yaw_deg={angles} reward={reward.tolist()} dR/dyaw={dyaw.tolist()}")
+    flipped, _, flipped_dyaw = _held_pose_rewards(mdp, [55] * len(angles), yaw_deg=angles, flipped=True)
+    torch.testing.assert_close(flipped, reward)
+    torch.testing.assert_close(flipped_dyaw, dyaw)
+    assert dyaw[1] < 0 < dyaw[3]
+    torch.testing.assert_close(reward[0], reward[4])
+    assert reward[[0, 4]].min() > reward[[1, 2, 3]].max()
+
+
+def test_square_aligned_descent(mdp):
+    heights = [65, 50, 40, 20, 0, -17]
+    reward, dz, _ = _held_pose_rewards(mdp, heights)
+    print(f"square z_mm={heights} reward={reward.tolist()} dR/dnut_z={dz.tolist()}")
+    assert (reward.diff() > 0).all()
+    assert (dz < 0).all()
+
+
+def test_square_misaligned_lift(mdp):
+    _, dz, _ = _held_pose_rewards(mdp, [30, 30], axis_mm=[50, 0], yaw_deg=[0, 25])
+    print(f"square 50 mm offset / 25 deg yaw dR/dnut_z={dz.tolist()}")
+    assert (dz > 0).all()
+
+
+def test_square_hover_to_release_values(mdp):
+    """Compare stationary rewards from the aligned clearance height through release."""
+    from test_reward_gradients import check_placement_rewards
+
+    closed = _held_state(mdp, 1).double()
+    opened = closed.clone()
+    mdp.state.get(opened, "gripper_q").zero_()
+    hover, entry, seat = (_context(mdp, closed, (0, 0, z)) for z in (0.065, 0.019, -0.019))
+    check_placement_rewards(mdp, closed, closed, opened, hover, entry, seat)
 
 
 def test_threading_and_release_reward(mdp):
@@ -479,7 +540,7 @@ def test_threading_and_release_reward(mdp):
     release, _ = mdp.reward(state, -action, opened, seat_c)
     gain = (release - hover).item()
     value = hover.item() / (1 - SuperMimicConfig().gamma)
-    assert threaded.item() >= hover.item() and vertical < 0 and gain >= 0.008 and 0 < value <= 4.5
+    assert threaded.item() >= hover.item() and vertical < 0 and gain >= 0.008 and 0 < value < 3.0
     assert early_slope.tolist() == pytest.approx([-0.0125] * 2)
     assert hold_slope.tolist() == pytest.approx([0.005] * 2)
     print(f"square hover={hover.item():.12g} entry={threaded.item():.12g} release={release.item():.12g} "

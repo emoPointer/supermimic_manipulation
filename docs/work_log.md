@@ -2557,3 +2557,26 @@ With CUDA hidden, a private device tree and one OpenMP and OpenBLAS thread,
 38 tests. `uv run pytest -q -m "not gpu"` passed 377 tests with 21 deselected
 and 23 warnings in 392.96 s, including exact mug reset layout agreement for
 seeds 0, 17, 47 and 53. `torch.cuda.is_initialized()` was false at pytest exit.
+
+## 2026-12-12 16:47 JST · Square alignment and descent in imagination
+
+On `2c89569` the held nut earned the same reward at 0°, 20°, 45°, 70° and
+90°. Replaced the two transport targets and constant carry credit with a
+single alignment-guided target. The 10 mm axial and hole sigmoids alone
+still gave dR/dz of +0.23556 at −17 mm and −0.21676 at 30 mm with 25° yaw.
+The axial margin measures both ends of the rod. Scaling the surrogate by
+alignment before threading and switching it off afterwards corrected both
+signs without changing the hard gate or native task.
+
+With CUDA hidden and one OpenMP and OpenBLAS thread, `uv run pytest -qs
+tests/test_square_rl.py -k 'square_fourfold or square_aligned or square_misaligned or threading_and_release or hover_to_release'`
+passed 5 tests. At 40 mm dR/dz was −0.23407/m. Both misaligned cases
+lifted (+0.02178/m lateral, +0.07019/m yaw). The 23 mm hover and 19 mm
+release values at gamma 0.99 changed from 4.01492/6.48049 to 2.53696/5.24785.
+A separate float32 CPU sweep from 65 to −17 mm in 1 mm steps gave 83
+negative derivatives and a minimum reward increase of 2.246e−5.
+
+`uv run ruff check src tests` passed. With a private device tree,
+`uv run pytest -q -m "not gpu"` passed 381 tests with 21 deselected and
+23 warnings in 393.78 s. `torch.cuda.is_initialized()` was false at
+pytest shutdown and Python exit. No training or policy evaluation was run.

@@ -665,6 +665,8 @@ def check_placement_rewards(mdp, hover, closed, opened, hover_c, placed_c, relea
           f"dR_da6={d_a6.tolist()}")
     assert hover < closed < cmd_open < released
     assert 0 < v_hover < v_released < 10
+    if mdp.task == "square":
+        assert v_hover < 3.0 < v_released
     # The command hinge contributes 0.005 and action L2 contributes 0.000015.
     assert d_a6[1].item() == pytest.approx(0.005015)
     return state_grad

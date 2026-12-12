@@ -207,9 +207,16 @@ reward and success"); apply all of it from the start, not after the failure reap
 
 Banana, shelf place, knob turn, door open and mug hang pay 0.5/s for placement at the predicted endpoint.
 Banana and shelf place allow a 15 mm landing gap with a 10 mm sigmoid width. Support still requires the
-1 mm contact proxy. Mug hang requires branch engagement. Square pays 0.45/s for threading and 0.5/s for
+1 mm contact proxy. Mug hang requires branch engagement. Square pays 0.5/s for threading and 0.25/s for
 an open command in the drop zone. Drawer pays 0.25/s while alive from seating in stage 1 through stages 2–3.
 These credits keep a closed grasp rewarding across the boundary while the fingers take time to open.
+
+Square uses lateral offset, two-sided tilt and `sin²(2 yaw)` in the peg frame to score alignment
+(up to 0.2/s). As alignment rises from zero to one, the single transport target moves from 65 mm
+above the peg centre to the seat at −20 mm. The hard threading test is unchanged. Its surrogate
+uses sigmoid widths of 2 mm for the axis and 10 mm each for the axial and hole margins. Only aligned
+entry needs its downward pull, so the backward pass scales it by alignment until threading and
+leaves further descent to transport and insertion.
 
 Real collection and every evaluation use the native terms only.
 
