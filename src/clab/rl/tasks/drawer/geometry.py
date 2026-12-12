@@ -39,6 +39,11 @@ POD_WIDTH = 0.001 * task.PARTS["pod"]["extents_mm"][0]
 HELD_BAND = (0.039, POD_WIDTH + 0.002)
 
 
+def clip_action_history(action):
+    """Bound policy feedback without changing the raw command used for control and costs."""
+    return torch.cat((action[..., :6].clamp(-1.0, 1.0), action[..., 6:7].clamp(-3.0, 3.0)), -1)
+
+
 def process_observation(proc, success_count, required_steps):
     """Expose a stage (including absorbing failure) and only its remaining witnesses."""
     stage = proc["stage"]
@@ -143,7 +148,7 @@ def push_contact(tcp, fixture_p, fixture_R, slide, hand_boxes):
     )
 
 
-def hand_clearance(hand_boxes, pod_p, pod_R, fixture_p, fixture_R, slide):
+def hand_clearance(hand_boxes, pod_p, pod_R, fixture_p, fixture_R, slide, *, margin=0.001):
     """Release margin in m for all moving finger colliders versus pod, housing, tray and knob.
 
     The fixture's boxes are exact. Mesh colliders use their compiled enclosing
@@ -159,7 +164,7 @@ def hand_clearance(hand_boxes, pod_p, pod_R, fixture_p, fixture_R, slide):
             ("knob", (tray_p, fixture_R)),
         )
     ]
-    return torch.stack(gaps, -1).amin(-1) - 0.001
+    return torch.stack(gaps, -1).amin(-1) - margin
 
 
 def stage_progress(stage, pod_z, pod_z0, pod_p, goal, slide):

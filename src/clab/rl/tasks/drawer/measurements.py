@@ -12,6 +12,7 @@ from clab.rl.task_geometry import grasp_angle
 from clab.rl.tasks.drawer.geometry import (
     PROCESS_FIELDS,
     PROCESS_OBS_DIM,
+    clip_action_history,
     drawer_goal,
     drawer_grasp_pose,
     panel_target,
@@ -33,7 +34,16 @@ class DrawerMeasurements(FreeObjectMeasurements):
     def physical_frame(self, env):
         frame = super().observation(env)
         drawer = env.scene["drawer"].data
-        return torch.cat((frame, drawer.joint_pos[:, :1], drawer.joint_vel[:, :1]), -1)
+        return torch.cat(
+            (
+                frame[:, :9],
+                clip_action_history(frame[:, 9:16]),
+                frame[:, 16:],
+                drawer.joint_pos[:, :1],
+                drawer.joint_vel[:, :1],
+            ),
+            -1,
+        )
 
     def process_observation(self, env):
         proc = process(env)

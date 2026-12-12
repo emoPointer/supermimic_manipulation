@@ -12,7 +12,6 @@ from dataclasses import dataclass
 import torch
 
 from clab.cell.control import POLICY_DT
-from clab.env.task import REST_ANGULAR, REST_LINEAR
 from clab.rl.kinematics import IiwaKinematics
 from clab.rl.kuka_mdp import (
     _ANALYTIC_FIELDS,
@@ -23,6 +22,7 @@ from clab.rl.kuka_mdp import (
     COMMAND_FIELDS,
     Fields,
     KukaMDP,
+    actor_frame,
     six_to_matrix,
 )
 from clab.rl.task_geometry import imagined_grasp_angle, straight_through_gate
@@ -122,6 +122,8 @@ class DrawerMDP(KukaMDP):
         action_bound_weight=0.05,
         grasp_radius=0.03,
         far_reaching_scale=0.5,
+        clearance_margin=0.0,
+        slide_rest=0.03,
     ):
         super().__init__(
             gripper,
@@ -138,15 +140,24 @@ class DrawerMDP(KukaMDP):
         self.action_bound_weight = action_bound_weight
         self.grasp_radius = grasp_radius
         self.far_reaching_scale = far_reaching_scale
+        self.clearance_margin = clearance_margin
+        self.slide_rest = slide_rest
 
     def _process(self, state):
         return {key: self.state.get(state, key).squeeze(-1) for key in geo.PROCESS_FIELDS}
 
     def _observe_at_tcp(self, s, c, tcp):
+        frame = actor_frame(
+            *self._actor_poses(s, c),
+            geo.clip_action_history(self.state.get(s, "previous_action")),
+            self.state.get(s, "arm_q"),
+            self.gripper.driver_angle(self.state.get(s, "gripper_q")),
+            *tcp,
+        )
         count = self.state.get(s, "success_count").squeeze(-1)
         return torch.cat(
             (
-                super()._observe_at_tcp(s, c, tcp),
+                frame,
                 self.state.get(s, "slide_q"),
                 self.state.get(s, "slide_dq"),
                 geo.process_observation(self._process(s), count, self.required_steps),
@@ -159,7 +170,10 @@ class DrawerMDP(KukaMDP):
         return cls.critic_state_dim + context_dim + cls.obs_dim
 
     def critic_features(self, s, c, obs):
-        return torch.cat((s[..., : self.critic_state_dim], c, obs), dim=-1)
+        previous = self.state.slices["previous_action"]
+        return torch.cat(
+            (s[..., : previous.start], geo.clip_action_history(s[..., previous]), c, obs), -1
+        )
 
     def _append_frame(self, obs, frame):
         # Keep four physical frames. Even a one-tick-old release counter tells
@@ -224,6 +238,7 @@ class DrawerMDP(KukaMDP):
             end.fixture,
             end.fixture_rotation,
             end.slide,
+            margin=self.clearance_margin,
         )
         ordered = (self.state.get(s, "stage") == 3) & ~self.state.get(s, "failed").bool()
         return (
@@ -231,9 +246,9 @@ class DrawerMDP(KukaMDP):
             * straight_through_gate(end.slide < native.CLOSED, native.CLOSED - end.slide, 0.002)
             * end.inside
             * (1 - end.held)
-            * self._gate(REST_LINEAR - velocity[:, :3].norm(dim=-1), 0.01)
-            * self._gate(REST_ANGULAR - velocity[:, 3:].norm(dim=-1), 0.02)
-            * self._gate(0.01 - slide_v.abs(), 0.002)
+            * self._gate(self.rest_linear - velocity[:, :3].norm(dim=-1), 0.01)
+            * self._gate(self.rest_angular - velocity[:, 3:].norm(dim=-1), 0.1)
+            * self._gate(self.slide_rest - slide_v.abs(), 0.005)
             * straight_through_gate(clear > 0, clear, 0.001)
         )
 
@@ -364,4 +379,8 @@ class DrawerMDP(KukaMDP):
             "action_bound_weight": self.action_bound_weight,
             "grasp_radius": self.grasp_radius,
             "far_reaching_scale": self.far_reaching_scale,
+            "clearance_margin": self.clearance_margin,
+            "rest_linear": self.rest_linear,
+            "rest_angular": self.rest_angular,
+            "slide_rest": self.slide_rest,
         }

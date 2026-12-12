@@ -150,6 +150,8 @@ therefore includes the controller state, split by whether it depends on the plan
   Drawer adds slide position and velocity to each physical frame and appends the 13 current
   process features once (5 × 53 + 13 = 278). Pass those 13 values as `extra` to
   `DeployedKukaPolicy.act(frame, tcp_pos, tcp_quat_wxyz, extra)` on every drawer step.
+  Drawer clips previous actions in actor and critic inputs to ±1 per pose axis and ±3 for the
+  gripper, keeping raw commands in rollout state for delayed control and action costs.
   The 51 shared values are the object pose in the target frame (9), previous action (7),
   arm joint positions (7), gripper driver angle (1), TCP pose
   in the base frame (9), object pose in the TCP frame (9), and target pose in the TCP frame (9).
@@ -210,6 +212,9 @@ Banana and shelf place allow a 15 mm landing gap with a 10 mm sigmoid width. Sup
 1 mm contact proxy. Mug hang requires branch engagement. Square pays 0.5/s for threading and 0.25/s for
 an open command in the drop zone. Drawer pays 0.25/s while alive from seating in stage 1 through stages 2–3.
 These credits keep a closed grasp rewarding across the boundary while the fingers take time to open.
+
+Drawer's imagined final hold requires a positive gap between the hand and object or fixture boxes,
+pod speeds at most 0.03 m/s and 0.5 rad/s, and slide speed at most 0.03 m/s.
 
 Square uses lateral offset, two-sided tilt and `sin²(2 yaw)` in the peg frame to score alignment
 (up to 0.2/s). As alignment rises from zero to one, the single transport target moves from 65 mm

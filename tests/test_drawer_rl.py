@@ -150,12 +150,12 @@ def test_native_final_candidate_and_consecutive_hold(mdp):
     slide = g(s, "slide_q")
     slide.fill_(0.02)
     slide[1] = native.CLOSED  # Native final comparison is strict.
-    g(s, "slide_dq")[2] = 0.0101
-    g(s, "slide_dq")[7] = 0.01  # Native stillness comparisons are inclusive.
-    g(s, "object_velocity")[3, 0] = 0.011
-    g(s, "object_velocity")[4, 3] = 0.101
-    g(s, "object_velocity")[7, 0] = 0.01
-    g(s, "object_velocity")[7, 3] = 0.1
+    g(s, "slide_dq")[2] = -0.0301
+    g(s, "slide_dq")[7] = -0.03  # Imagined speed limits are inclusive.
+    g(s, "object_velocity")[3, 0] = 0.0301
+    g(s, "object_velocity")[4, 3] = 0.501
+    g(s, "object_velocity")[7, 0] = 0.03
+    g(s, "object_velocity")[7, 3] = 0.5
     g(s, "object_position").copy_(mdp.context.get(c, "fixture_position"))
     g(s, "object_position")[:, 0] += slide[:, 0]
     g(s, "object_position")[:, 2] += 0.029
@@ -168,7 +168,7 @@ def test_native_final_candidate_and_consecutive_hold(mdp):
     a = torch.zeros(1, 7)
     delta = torch.zeros(1, mdp.delta_dim)
     for expected in (1, 2, 0, *range(1, 11)):
-        g(s, "slide_dq").fill_(0.02 if expected == 0 else 0.0)
+        g(s, "slide_dq").fill_(0.04 if expected == 0 else 0.0)
         post = mdp.integrate(s, delta, a, c)
         reward, terminal = mdp.reward(s, a, post, c)
         assert g(post, "success_count").item() == expected
@@ -178,6 +178,26 @@ def test_native_final_candidate_and_consecutive_hold(mdp):
         if expected == 10:
             assert reward.item() - reward_nine == pytest.approx(10.0)
         s = post
+
+
+def test_positive_knob_gap_needs_no_extra_margin_in_imagination(mdp):
+    s, c = _states(mdp, 2)
+    g = mdp.state.get
+    g(s, "stage").fill_(3)
+    g(s, "slide_q").zero_()
+    fixture = mdp.context.get(c, "fixture_position")
+    g(s, "object_position").copy_(fixture + s.new_tensor([0, 0, 0.029]))
+    end = mdp._endpoint(s, c, IiwaKinematics.frames(g(s, "arm_q")))
+    gap = s.new_tensor([0.000026, -0.0001])
+    centres = fixture + s.new_tensor([native.FRONT + 0.01, 0, native.PUSH_Z])
+    centres[:, 0] += gap
+    boxes = centres[:, None], end.fixture_rotation[:, None], s.new_full((1, 3), 0.01)
+    args = boxes, end.pod, end.pod_rotation, fixture, end.fixture_rotation, end.slide
+    torch.testing.assert_close(geometry.hand_clearance(*args), gap - 0.001, atol=1e-7, rtol=0)
+    torch.testing.assert_close(
+        geometry.hand_clearance(*args, margin=mdp.clearance_margin), gap, atol=1e-7, rtol=0
+    )
+    assert mdp._final(s, replace(end, hand_boxes=boxes)).tolist() == [1, 0]
 
 
 def test_pod_and_slide_deltas_are_learned_but_process_is_analytic(mdp):
@@ -349,6 +369,41 @@ def test_native_frame_and_exactly_one_predicate_call(record_property):
         assert len(calls) == len(set(calls)) == 3
         assert maximum <= 1e-5
         record_property("max_actor_error", maximum)
+    finally:
+        env.close()
+
+
+def test_extreme_actions_bound_only_actor_and_critic_history(record_property):
+    from clab.rl.tasks.drawer.binding import DrawerAdapter
+
+    cfg = make_train_env_cfg("drawer", 2, play=True, episode_seeds=[17, 53])
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        reset_episodes(env, [17, 53])
+        adapter = DrawerAdapter(env)
+        mdp = adapter.mdp
+        raw = torch.tensor([20.0, -15, 0.5, -0.25, 0, 2, 34])
+        action = torch.stack((raw, -raw))
+        bounded = torch.tensor([1.0, -1, 0.5, -0.25, 0, 1, 3])
+        expected = torch.stack((bounded, -bounded))
+        obs, *_ = env.step(action.clone())
+        s, c = adapter.read(obs)
+        actor = obs["actor"]
+        frame_error, _ = adapter.observation_errors(s, c, actor)
+        assert frame_error <= 1e-5
+        record_property("extreme_frame_error", frame_error.item())
+        assert torch.equal(actor[:, -mdp.frame_dim :][:, 9:16], expected)
+        assert torch.equal(mdp.observe(s, c)[:, 9:16], expected)
+        critic = mdp.critic_features(s, c, actor)
+        assert torch.equal(critic, obs["critic"])
+        assert torch.equal(critic[:, mdp.state.slices["previous_action"]], expected)
+        assert torch.equal(mdp.state.get(s, "previous_action"), action)
+
+        cost = mdp.action_bound_cost(action.requires_grad_())
+        (grad,) = torch.autograd.grad(cost.sum(), action)
+        excess = action.detach() - expected
+        torch.testing.assert_close(cost, 0.0025 * excess.square().sum(-1))
+        torch.testing.assert_close(grad, 0.005 * excess)
     finally:
         env.close()
 

@@ -2599,3 +2599,19 @@ tests/test_square_rl.py tests/test_reward_gradients.py` passed 121 tests in
 19.47 s and `uv run pytest -q -m "not gpu"` passed 407 with 21 deselected
 and 23 warnings in 392.47 s. CUDA stayed uninitialized at pytest shutdown
 and Python exit. No training or policy evaluation was run.
+
+## 2026-12-12 23:27 JST · Drawer final hold and action history
+
+Removed the extra 1 mm imagined clearance margin, aligned rest limits and
+bounded actor and critic action history to stop feedback amplification.
+Control and costs retain raw actions. CPU replay against `7d46ac9` recovered
+85/85 expert positives with 2/1,790 false positives from speed tolerances
+and 0/787 on contact. At update 1,000 only 1/8 success−15 windows earned
++10, with 91/128 predicted knob gaps nonpositive. At update 2,000 the mean
+16-step survival-weighted bound cost fell from 12.68862 to 0.83516 across
+47 starts with all five initial frames clipped.
+
+`uv run ruff check src tests` passed. `uv run pytest -q tests/test_drawer_rl.py
+tests/test_reward_gradients.py` passed 96 tests in 21.15 s and `uv run pytest
+-q -m "not gpu"` passed 409 with 21 deselected and 26 warnings in 483.85 s.
+All checks used private CPU devices. CUDA stayed uninitialized.
