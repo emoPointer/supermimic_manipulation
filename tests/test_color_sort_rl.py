@@ -330,6 +330,133 @@ def test_candidate_limits_and_streak(mdp):
         torch.testing.assert_close(reward, ordinary + (10 if i == 10 else 0) * valid)
 
 
+def test_grasp_command_through_first_contact(mdp):
+    # Same pick after zero, one or two placements, with the approaching cube
+    # in a different observation slot each time. Compare identical endpoints.
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    for i, name in enumerate(OBJECTS):
+        p = g(s, name + "_position")
+        p[:i, 0] -= 0.32
+        p[i] = tcp[i] - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    g(s, "previous_action")[:, 6] = 1
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = 0.5
+    pads = s.new_tensor((1, 0, 1, -1) * 2)
+    for angle in (0, 0.25, 0.405):
+        post = s.clone()
+        g(post, "gripper_q")[:] = angle * pads
+        opened = mdp.reward(s, a.requires_grad_(), post, c)[0]
+        closed = mdp.reward(s, -a, post, c)[0]
+        assert (closed > opened).all()
+        assert (torch.autograd.grad(opened.sum(), a)[0][:, 6] < 0).all()
+        s = post
+    assert torch.equal(mdp._pinches(mdp._hand(s), mdp._pairs(s, c))[0], torch.eye(3))
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_waypoint_descent_is_inward(mdp, held):
+    s, c, tcp = scene(mdp, 4)
+    cube = mdp.state.get(s, "object_position")
+    tray = mdp.context.get(c, "fixture_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    miss = s.new_tensor([0.0, 0.005, 0.010, 0.015]).requires_grad_()
+    height = s.new_full((4,), 0.045).requires_grad_()
+    offset = torch.stack((miss, 0 * miss, height), 1)
+    if held:
+        mdp.state.get(s, "gripper_q")[:] = s.new_tensor((1, 0, 1, -1) * 2) * 0.405
+        tray[:] = cube - offset - s.new_tensor((0, 0, geo.HEIGHT))
+    else:
+        cube[:] = cube - offset
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = -1 if held else 1
+    reward = mdp._task_reward(s, a, s, c)
+    lateral, vertical = torch.autograd.grad(reward.sum(), (miss, height))
+    assert (reward.diff() < 0).all()
+    assert (lateral[1:] < 0).all() and (vertical < 0).all()
+
+
+def test_idle_placement_credit_is_separate_from_success(mdp):
+    s, c, _ = scene(mdp, 4)
+    post = s.clone()
+    g = mdp.state.get
+    g(post, "object_position")[1, 2] += 0.0015
+    g(post, "object_velocity")[2, 0] = 0.031
+    g(post, "object_position")[3, 0] += 0.12
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = 1
+    score = mdp._task_reward(s, a, post.requires_grad_(), c)
+    torch.testing.assert_close(score[:3], score[0].expand(3))
+    assert score[3] < score[0]
+    grad = torch.autograd.grad(score.sum(), post)[0]
+    assert g(grad, "object_position")[:3].abs().max() < 1e-8
+    assert mdp._candidate(post, c).tolist() == [1, 0, 0, 0]
+
+
+def test_approach_carry_and_release_commands(mdp):
+    s, c, tcp = scene(mdp, 5)
+    g, h = mdp.state.get, mdp.context.get
+    cube = g(s, "object_position")
+    tray = h(c, "fixture_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    cube[:2, 0] += 0.20
+    cube[:2, 2] -= 0.08
+    g(s, "q_des")[1, 0] += 1  # No translation incentive under spring pressure.
+    g(s, "gripper_q")[2:] = s.new_tensor((1, 0, 1, -1) * 2) * 0.405
+    tray[2:] = cube[2:] - s.new_tensor((0, 0, geo.HEIGHT))
+    tray[2, 0] += 0.20
+    tray[2, 2] -= 0.08
+    tray[3, 2] -= 0.05
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = s.new_tensor((1, 1, -1, -1, 1))
+    a[2:, 4] = 0.5
+    a[4, 0] = 0.5
+    score = mdp._task_reward(s, a.requires_grad_(), s, c)
+    grad = torch.autograd.grad(score.sum(), a)[0]
+    assert (grad[[0, 2], 0] > 0).all() and grad[3, 2] < 0
+    assert grad[1, :3].abs().sum() == 0
+    assert (grad[2:, 4] < 0).all() and grad[4, 0] < 0
+
+
+def test_lift_before_transport_to_a_distant_tray(mdp):
+    # A distant tray must not turn the expert's initial vertical lift into a penalty.
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    g(s, "gripper_q")[:] = s.new_tensor((1, 0, 1, -1) * 2) * 0.405
+    mdp.context.get(c, "fixture_position")[:] = cube + s.new_tensor((0.3, 0, -task.CUBE_HALF))
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = -1
+    a[0, 2] = 1
+    a[2, 0] = 1
+    score = mdp._task_reward(s, a.requires_grad_(), s, c)
+    grad = torch.autograd.grad(score.sum(), a)[0]
+    assert score[0] > score[1] > score[2]
+    assert grad[1, 2] > 0 and grad[1, :2].abs().sum() == 0
+
+
+def test_transport_guidance_does_not_certify_a_grasp(mdp):
+    s, c, tcp = scene(mdp, 3)
+    g, h = mdp.state.get, mdp.context.get
+    _, wrist = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT)) + 0.004 * wrist[:, :, 1]
+    tray = h(c, "fixture_position")
+    tray[:] = cube + s.new_tensor((0.15, 0, -geo.HEIGHT))
+    tray[0, 2] -= 0.08
+    tray[2, 2] -= 0.08
+    g(s, "gripper_q")[:2] = s.new_tensor((1, 0, 1, -1) * 2) * 0.405
+    pairs = mdp._pairs(s, c)
+    assert not mdp._pinches(mdp._hand(s), pairs)[0].any()
+    assert not mdp._candidate(s, c).any()
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = -1
+    reward = mdp._task_reward(s, a, s, c.requires_grad_())
+    grad = h(torch.autograd.grad(reward.sum(), c)[0], "fixture_position")
+    assert grad[0, 0] < 0 and grad[1:].abs().sum() == 0
+
+
 def check_expert_staircase(mdp, rows, trace):
     # Freeze actual postures, remove residual spring/velocity and rate costs,
     # keep action L2 and workspace costs. Exclude the one-time terminal event.

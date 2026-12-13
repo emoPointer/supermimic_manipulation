@@ -3466,3 +3466,72 @@ tests/test_drawer_rl.py` passed 33/33. Five disjoint batches of
 All five batches asserted CUDA uninitialized. `graph_check.py` matched
 eager and full-graph CPU rewards, terminal flags and both gradients on
 64 endpoints. SHA-256 matched for the checkpoint and both input banks.
+
+## 2026-12-14 · WP6 Color Sort, approach through release (CPU)
+
+Investigated `color_sort_planB_v1` at `c533132`. The archived iteration
+6,000 evaluation had 197/900 successes, all from over_tray_2 (97/100)
+and lowered_2 (100/100). The JSON contains no per-episode IDs. Verified
+all eight archived files and both banks with SHA-256.
+
+In a private device namespace with CUDA hidden, `real.py` replayed the
+first 16 starts per category for 160 steps with the FP64 controller.
+T6 reached a median minimum TCP-to-grasp distance of 163.6 mm and
+never touched a cube. At T2 the policy closed on 0/365 aligned frames.
+Holding pose and closing for 16 steps established two-pad contact at
+step 12 in all 16 trials. The policy immediately reopened on return.
+With `exp.py`, handing off at lift versus hover gave 0/48 versus 48/48
+native placements across the three rounds. Extended Warp CPU runs
+gave 98/100 from T7, including one success at step 345, and 100/100
+from T8. The three CPU failures at step 160 cannot be individually
+matched to the archived aggregate.
+
+Changed only Color Sort imagination. Include the remaining descent in
+approach and carry distance, reward aligned closure through first contact
+and guide low grasps upward before transport. Keep orientation during
+carry and damp motion at release. Preserve partial guidance near a
+loaded grasp when predicted pads drift. Count geometric release for
+dense progress independently of settling speed and support. The strict
+candidate and native success criteria remain unchanged.
+
+`geometry_probe.py` reduced outward gradients from 2,591/3,600 to 0
+in each grid. In `bank_score.py`, the fixed-endpoint preference for
+closing moved from 0/4,256 to 4,256/4,256 at pre_grasp_0. Warp expert
+replay in `exswitch.py` found 8/32 drops on target changes before
+the fix and 0/32 afterwards. `stages.py` measured 144/144 increasing
+adjacent rewards for the ten states, with maximum stationary value
+9.4495, on each backend. Fixed-action WM availability of a transport
+signal on true two-pad frames rose from 2,382 to 3,561 of 4,715.
+The 57/4,065 false positives were unchanged. The frozen WM still
+underpredicts lift and the critic depends strongly on reset damping.
+
+Keep the eight reset categories. Direct T4 and T6 starts cannot reach
+the next grasp within 16 steps, but reset starts are only one source
+of replay and a pre-grasp handoff alone did not restore carrying.
+`hold.py` checked the first 16 rows per class, 128/128 held-out and
+127/128 train passed 0.5 s. In both versions `hold_detail.py` reproduced
+one transient native failure on train T6 row 14. Red angular speed
+reached 0.1633 rad/s on step one against a 0.1 limit. No bank edits,
+production collection, training or success estimate for a new policy.
+
+With identical ten-action proposals and privileged object geometry,
+`greedy.py` selected by immediate reward on frozen endpoints and
+executed the choice on CPU. At 750 steps the old and new scores
+produced 0/64 and 63/64 successes, respectively, with one stop under
+the new score. This isolates shaping under a geometric controller.
+`stepscore.py` and `scoresummary.py` compared 450,276 active transitions
+including repeated prefixes. Candidates and terminal flags matched
+exactly (8,062/8,105 native positives, 1,139/442,171 false positives,
+0/121,829 false positives during contact). `fullgraph.py` matched eager
+and full-graph CPU rewards, done flags and action and state gradients
+exactly on 64 endpoints. All seven new regression cases failed against
+the baseline and passed under the new reward.
+
+At 06:18 JST, `uv run ruff check src tests` passed and
+`uv run pytest -m "not gpu" tests/test_color_sort_rl.py` passed 17/17.
+Seven disjoint batches of `uv run pytest -m "not gpu"` passed 526/526
+with 31 warnings and 21 GPU exclusions. `suite_verify.py --revision 2`
+matched the final collection exactly. Four independent task batches
+started early and matched all 550 unaffected source and test hashes.
+The other batches matched all 555 hashes. Each batch exited with CUDA
+uninitialized. `git diff --check` passed.
