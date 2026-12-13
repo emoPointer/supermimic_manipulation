@@ -25,6 +25,7 @@ from clab.env.make import make_env, reset_episodes, success_steps
 from clab.rl.reset_categories import categories_for, hinge_midpoint_trigger
 from clab.rl.reset_validation import validate_detailed
 from clab.rl.resets import capture_episode_context, snapshot
+from clab.simulation import configure_cuda_graph
 from clab.tasks import load_task
 
 UPSTREAM_COMMIT = "d3ebeebba22d80ebd3704b771d8871905f7f08ff"
@@ -209,6 +210,7 @@ def collect(
     checkpoint=None,
     initial=None,
     gpu_lock=None,
+    cuda_graph_mode="auto",
 ):
     """Collect all eligible states from an iterable of distinct episode seeds, or stop at a quota."""
     if initial is not None:
@@ -230,6 +232,8 @@ def collect(
     waited = wait_for_gpu(lock)
     env = make_env(task, num_envs=num_envs, controller="imp", device=device)
     env.cfg.auto_reset = False
+    if cuda_graph_mode != "auto":
+        configure_cuda_graph(env, cuda_graph_mode)
     try:
         bank = initial or dict(
             task=task_name,

@@ -28,6 +28,10 @@ def add_arguments(parser):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--gpu-lock", type=Path, help="Override the shared benchmark lock path")
     parser.add_argument("--resume", action="store_true", help="Continue from OUT.partial")
+    parser.add_argument(
+        "--cuda-graph-mode", choices=("auto", "plain"), default="auto",
+        help="plain captures fixed-structure physics graphs for drivers older than CUDA 12.4",
+    )
 
 
 def run(args):
@@ -53,6 +57,7 @@ def run(args):
         checkpoint=partial,
         initial=initial,
         gpu_lock=args.gpu_lock,
+        cuda_graph_mode=args.cuda_graph_mode,
     )
     partial.replace(args.out)
     count = sum(len(s["seed"]) for s in bank["states"].values())
