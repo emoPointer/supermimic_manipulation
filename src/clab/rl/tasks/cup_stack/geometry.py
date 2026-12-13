@@ -15,6 +15,7 @@ from clab.tasks.cup_stack import task
 # Outer radii at the rim. Allow 0.5 mm radially for the corners of
 # the twenty wall boxes and 0.14 mm above the rim for the 5 degree bevel.
 RADIUS = (0.0375, 0.033, 0.0285)
+TAPER = math.tan(math.radians(5))
 UPRIGHT = math.cos(task.MAX_TILT)
 RIM = task.HEIGHT["large"] + task.RIM_CLEARANCE + task.PAD_BELOW_TCP
 
@@ -41,7 +42,7 @@ def release_z(cup, receiver, large, tcp):
 def profile(index, like):
     height = task.HEIGHT[task.CUPS[index]] + 0.00014
     z = like.new_tensor((0.0, height))
-    return z, RADIUS[index] + 0.0005 + (z - height) * math.tan(math.radians(5))
+    return z, RADIUS[index] + 0.0005 + (z - height) * TAPER
 
 
 def clearance(hand, positions, rotations):

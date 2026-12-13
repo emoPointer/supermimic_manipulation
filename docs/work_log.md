@@ -3278,3 +3278,62 @@ final collection. Each pytest session asserted CUDA was uninitialized.
 `graph_check.py` compared 64 endpoints with fullgraph eager compilation.
 Reward, done and both gradients had maximum absolute difference zero.
 `git diff --check` passed and the vendored core diff was empty.
+
+## 2026-12-14 02:15 JST · Cup stack v1 descent and acquisition (CPU)
+
+Diagnosed cup_stack_planB_v1 iteration 6000 from 0b3167d in private
+bwrap device namespaces. Temporary probes used the first 16 held-out
+rows per start, FP64 impedance and native success. With stock Warp CPU,
+`real.py actor warp` held the small cup for all 2,560 over_middle
+transitions without finishing. The expert (`exp.py warp 800 6,3` and
+`exp.py warp 800 5,2`) completed 64/64. Over_middle to release_small
+took 19–23 steps plus 25 to success. Just 16 downward closed commands
+before resuming the same policy (`real.py relay16 warp`) gave 16/16
+native successes at steps 41–51. No extra reset class or bank rebuild.
+
+Only the cup imagination reward and geometry changed. Keep the active
+pick when the hand is at the small cup and the nested pair rocks within
+the taper. Require the regular settled handoff elsewhere. The first
+prototype switched too early on free fall. Keep the opening bands but
+stop optimizing pad overlap through the held gate. Count the remaining
+descent through a continuous waypoint, split height gradients between
+cup and TCP and include rim tilt. Give a bounded command signal toward
+the waypoint before the endpoint appears in the rollout. Reserve
+0.15/s of reach for aligned closing through first contact. Use the
+3 mm radial play while unloading and give seating credit after letting
+go. Match native rest limits for the imagined success streak.
+
+On fixed Warp trajectories, `audit.py` found downward cup gradients on
+57/256 small and 47/256 middle expert steps, now 256/256 each.
+`exp_commands.py` found close preference on 13/64 first contacts, now
+64/64. Placement losses in the first five opening steps fell from
+105/480 to zero. `exp_validate.py warp rel abs` gave 640/640 candidate
+recall and zero extras on each backend and command variant. The Warp
+grasp proxy still had 108 extra positives around pad contact changes.
+Across all eight actor and intervention groups in `contact.py`,
+candidate extras fell from 95 to 0/58,212. The existing 1 mm clearance
+still rejected 21/2,756 native positives. `clearance.py` bounded 16 of
+those gaps below 1 mm. Kept the conservative release rule.
+
+Frozen 16-step WM replay (`wm.py`, `windows.py`) gave an expert minus
+actor over_middle reward gap of −0.05642 to +0.12143 and objective
+gap of −0.14123 to +0.03662. All eight shifted window means beat
+holding still on rewards, seven on the bootstrapped objective. The old
+critic still preferred the already descending actor at over_large.
+Opening and passive-cup prediction errors remain. No retraining or
+new autonomous success estimate.
+
+The new and strengthened tests failed six cases against the baseline.
+`uv run pytest -q -m "not gpu" tests/test_cup_stack_rl.py` passed 13 in
+1,848.99 s including 32/32 holds across eight classes, contact rejection,
+runner restore and export. `physical.py` verified the static held, placed,
+round and candidate labels on all 34,048 saved snapshots. All seven
+adjacent score ranges separated in each bank. `fullgraph.py` matched
+rewards, terminals and action and endpoint gradients exactly on 64 rows
+with the eager full-graph backend.
+
+`uv run ruff check src tests` passed. Six disjoint file batches of
+`uv run pytest -q -m "not gpu"` passed 507/507 with 21 GPU tests
+deselected. Matched node IDs to final collection with no omissions
+or duplicates. Every batch exited zero and asserted CUDA uninitialized.
+SHA-256 matched for the checkpoint, evaluation and both input banks.

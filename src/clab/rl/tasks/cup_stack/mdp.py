@@ -9,6 +9,7 @@ from typing import NamedTuple
 import torch
 
 from clab.cell.control import POLICY_DT
+from clab.env.task import REST_ANGULAR, REST_LINEAR
 from clab.expert import top_down
 from clab.rl.free_object_mdp import FreeObjectMDP
 from clab.rl.kinematics import _rotation_from_vector
@@ -33,6 +34,11 @@ _FREE = tuple(
     (key.replace("object", body), width) for body in CUPS for key, width in _OBJECT_FIELDS
 )
 _PREDICTED = _ROBOT_FIELDS + _FREE + _CONTROLLER_FIELDS
+# Radial play at release height (cup_stack.task). The expert's tighter
+# arrival criterion does not include the overshoot while the pads unload.
+_RELEASE_XY = 0.003
+_CLOSE_WEIGHT = 0.15
+_APPROACH_HEIGHT = 0.10
 
 
 class Pick(NamedTuple):
@@ -41,6 +47,9 @@ class Pick(NamedTuple):
     distance: torch.Tensor
     second: torch.Tensor
     score: torch.Tensor
+    aligned: torch.Tensor
+    closure: torch.Tensor
+    waypoint_error: torch.Tensor
 
 
 class CupStackMDP(FreeObjectMDP):
@@ -55,6 +64,8 @@ class CupStackMDP(FreeObjectMDP):
     gate_widths = {"linear_slow": 0.01, "angular_slow": 0.1}
     early_release_penalty = 0.5
     hold_cost = 0.2
+    rest_linear = REST_LINEAR
+    rest_angular = REST_ANGULAR
     # Lift, hover and lower on seeds 0..3: 65.12–65.46 and 56.12–56.31 mm.
     held_band = {"middle": (0.063, 0.067), "small": (0.054, 0.058)}
 
@@ -121,20 +132,42 @@ class CupStackMDP(FreeObjectMDP):
         return {name: values.amin(-1) for name, values in margins.items()}
 
     @torch.no_grad()
-    def _second(self, p, r, v, pads):
+    def _second(self, p, r, v, pads, tcp):
         margins = self._margins(p, r, v)
-        settled = (margins["inside"][:, 0] > 0) & (margins["depth"][:, 0] >= 0)
+        gap = _radial_face_gaps(pads, (p[:, 1], r[:, 1]), geo.profile(1, p))
+        settled = (
+            (margins["inside"][:, 0] > 0)
+            & (margins["depth"][:, 0] >= 0)
+            & (gap.amin(-1) > 0.001)
+        )
         for key in ("upright", "linear_slow", "angular_slow"):
             settled &= margins[key][:, :2].amin(-1) >= 0
-        # Opening alone is ambiguous once the fingers close around the small cup.
-        gap = _radial_face_gaps(pads, (p[:, 1], r[:, 1]), geo.profile(1, p))
-        return settled & (gap.amin(-1) > 0.001)
+
+        # The WM can move the passive cup during lift. Insertion also rocks
+        # both cups together and grazes the middle rim. While at the small
+        # cup, select by containment in the taper. Only the active pick
+        # uses this allowance, never the success test.
+        small = geo.grasp(p[:, 2], p.new_full((p.shape[0],), cups.HEIGHT["small"]))
+        axis = r[:, 0, :, 2]
+        height = p[:, 1, 2] - p[:, 0, 2]
+        play = (height - cups.NEST_DEPTH).relu() * geo.TAPER
+        large_height = cups.HEIGHT["large"]
+        contained = (
+            ((tcp - small).norm(dim=-1) < _APPROACH_HEIGHT)
+            & (height > 0)
+            & (height < large_height)
+            & (margins["inside"][:, 0] + play > 0)
+            & ((axis * r[:, 1, :, 2]).sum(-1) >= geo.UPRIGHT)
+            & (axis[:, 2] > 0)
+            & (axis[:, :2].norm(dim=-1) * large_height < geo.RADIUS[0] - large_height * geo.TAPER)
+        )
+        return settled | contained
 
     def _pick(self, s):
         p, r, v = self._cups(s)
         (tcp, wrist), hand = self._tcp_and_hand(s)
         pads = self._pads(hand)
-        second = self._second(p, r, v, pads)
+        second = self._second(p, r, v, pads, tcp)
         cup = torch.where(second[:, None], p[:, 2], p[:, 1])
         receiver = torch.where(second[:, None], p[:, 1], p[:, 0])
         rotation = torch.where(second[:, None, None], r[:, 2], r[:, 1])
@@ -155,59 +188,95 @@ class CupStackMDP(FreeObjectMDP):
         gaps = _radial_face_gaps(pads, (cup, rotation), tuple(x[:, None, None] for x in profile))
         gap = gaps.reshape(-1, 2, 2).amin(-1).amax(-1)
         distance = (tcp - grasp).norm(dim=-1)
-        centred = self._gate(0.007 - distance, 0.002) * self._gate(-wrist[:, 2, 2] - geo.UPRIGHT)
-        held = centred * self._gate(0.002 - gap, 0.002) * self._closed_on_object(opening, high)
-        held = held * self._gate(opening - low, 0.002)
+        # Eligibility only. Optimizing pad overlap during transport can pull
+        # the cup up against the fingers instead of down toward the stack.
+        vertical = -wrist[:, 2, 2] >= geo.UPRIGHT
+        held = (
+            vertical & (distance <= 0.007) & (gap <= 0.002) & (opening >= low) & (opening <= high)
+        ).to(s.dtype)
 
         xy = (cup[:, :2] - receiver[:, :2]).norm(dim=-1)
         depth = cup[:, 2] - receiver[:, 2] - cups.NEST_DEPTH
-        # goal_in uses the measured grip offset. Once released, do not let
-        # wrist withdrawal take the falling cup back out of the scoring band.
         release = geo.release_z(cup, receiver, p[:, 0], tcp)
         nominal = p[:, 0, 2] + geo.RIM - (grasp[:, 2] - cup[:, 2])
-        target = torch.where(held.bool(), release, nominal).detach()
-        dz = target - cup[:, 2]
+        dz = cup[:, 2] - torch.where(held.bool(), release, nominal).detach()
         upright = torch.minimum(rotation[:, 2, 2], r[:, 0, 2, 2])
+        # Stop pushing down at the release plane. Seat depth earns credit
+        # once the fingers let go, not by driving them into the large rim.
         placed = (
-            self._gate(
-                torch.where(depth > cups.DEPTH_TOL, cups.RELEASE_TOL, cups.INSIDE_XY) - xy, 0.002
-            )
+            self._gate(torch.where(depth > cups.DEPTH_TOL, _RELEASE_XY, cups.INSIDE_XY) - xy, 0.002)
             * self._gate(upright - geo.UPRIGHT)
             * torch.where(
                 depth < -cups.MAX_PENETRATION, self._gate(depth + cups.MAX_PENETRATION, 0.002), 1.0
             )
-            * self._gate(dz + cups.RELEASE_TOL, 0.002)
+            * self._gate(cups.RELEASE_TOL - dz.relu(), 0.002)
         )
 
-        reach = self._approach_reaching(
-            tcp,
-            wrist,
-            grasp,
-            top_down(torch.zeros_like(xy)),
-            self._gate(opening - high, 0.002),
-            held,
-            placed.detach(),
-            clearance=0.10,
-            angle_fn=geo.axial_angle,
-            closing=distance < 0.025,
-        )
-        # Carry 80 mm above release until centred. Include the descent still
-        # to come so reaching the hover cannot beat lowering into the cup.
-        travel = xy + (dz + 0.08).abs() + 0.08
-        carry = distance_reward(torch.where(xy > 0.008, travel, xy + dz.abs()))
+        # Include the descent after both moving waypoints. Otherwise a
+        # lateral detour can raise the waypoint toward the hand and earn credit.
+        offset = tcp - grasp
+        lateral = offset[:, :2].norm(dim=-1)
+        angle = geo.axial_angle(wrist, top_down(torch.zeros_like(xy)))
+        mismatch = (lateral / 0.04).square() + (angle / 0.35).square()
+        lift = _APPROACH_HEIGHT * (1 - torch.exp(-mismatch))
+        approach = lateral + (offset[:, 2] - lift).abs() + lift
+        # Use the pad half-width and the grippable strip below the lip.
+        # A TCP 16 mm above the grasp can already close on empty space.
+        aligned = vertical & (lateral < pads[2][0, 0]) & (offset[:, 2].abs() < cups.GRIP_DEPTH)
+        ready = (opening >= high) | aligned
+        reach = distance_reward(approach + 0.15 * angle) * (0.25 + 0.75 * ready)
+        pad = distance_reward(0.5 * (opening - high).relu())
+
+        # The measured grip offset makes both height errors agree on a
+        # rigid grasp. Split the derivative between the cup and the TCP.
+        hover = 0.08 * (1 - torch.exp(-((xy - _RELEASE_XY).relu() / 0.04).square()))
+        tilt = rotation[:, :2, 2].norm(dim=-1)
+        rim_error = tcp[:, 2] - p[:, 0, 2] - geo.RIM
+        z = 0.5 * (dz + rim_error)
+        travel = xy + (z - hover).abs() + hover + height * tilt
+        carry = distance_reward(travel)
         progress = ((opening - high) / 0.002).clamp(0, 1)
         soft = ((opening - low) / (high + 0.002 - low)).clamp(0, 1)
         opened = progress.detach() + (soft - soft.detach())
-        # A completed round banks 0.90/s. Even a closed release (0.62 - 0.20)
-        # beats a perfect carry (0.40), and descent keeps paying after contact loss.
-        landing = 0.62 + 0.2 * opened + 0.08 * (1 - depth.abs() / 0.025).clamp(0, 1)
-        score = (
-            0.90 * second + 0.2 * (reach + held * (1 - placed.detach()) * carry) + placed * landing
+        seated = (1 - held) * (1 - depth.abs() / 0.025).clamp(0, 1)
+        landing = 0.62 + 0.2 * opened + 0.08 * seated
+        reach = held + (1 - held) * reach
+        pick = (0.2 - _CLOSE_WEIGHT) * reach + held * (_CLOSE_WEIGHT + 0.2 * carry)
+        score = 0.90 * second + (1 - placed.detach()) * pick + placed * landing
+
+        # A predicted pad gap can briefly lose contact on a lifted cup.
+        # Keep aiming the closed hand at the receiver in that case. This
+        # grants neither a grasp nor placement nor a success witness.
+        lifted = (
+            (cup[:, 2] - p[:, 0, 2] > cups.DEPTH_TOL)
+            & (distance < 0.025)
+            & (self.state.get(s, "previous_action")[:, 6] < 0)
         )
-        return Pick(held, placed, distance, second, score)
+        carrying = held.bool() | lifted
+        planar = torch.where(carrying[:, None], (cup - receiver)[:, :2], offset[:, :2])
+        # Lift before crossing. Otherwise a distant receiver rewards dragging
+        # across the table more than lifting straight up.
+        planar = torch.where((carrying & (rim_error < hover))[:, None], 0.0, planar)
+        vertical_error = torch.where(carrying, rim_error - hover, offset[:, 2] - lift)
+        error = torch.cat((planar, vertical_error[:, None]), -1)
+        return Pick(held, placed, distance, second, score, aligned, pad * reach, error)
 
     def _task_reward(self, s, a, s1, c):
         with torch.no_grad():
             before = self._pick(s)
+        after = self._pick(s1)
         cost = self._gripper_command_cost(a, before.held, before.placed, before.distance)
-        return POLICY_DT * (self._pick(s1).score - cost)
+        # On the first contact step replace the endpoint's full closure
+        # credit with the command-dependent one. The hold cost starts next.
+        acquiring = (1 - before.held) * (1 - before.placed) * before.aligned
+        grip = (1 - self._commands_open(a)) * after.closure
+        close = _CLOSE_WEIGHT * acquiring * (grip - after.held)
+
+        # Score the relative target as well as the predicted endpoint. One
+        # clipped command can point down even when a 16-step rollout cannot
+        # see release. Overshooting or moving away loses credit.
+        offset = before.waypoint_error / self.cfg.position_scale
+        step = a[:, :3].clamp(-1, 1)
+        progress = offset.norm(dim=-1) - (offset + step).norm(dim=-1)
+        advance = 0.2 * (1 - before.placed) * progress.clamp(-1, 1)
+        return POLICY_DT * (after.score + close + advance - cost)

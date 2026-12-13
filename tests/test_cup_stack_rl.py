@@ -25,7 +25,7 @@ from clab.rl.adapter import KukaAdapter
 from clab.rl.collect import _episode_batch
 from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.export import DeployedKukaPolicy
-from clab.rl.kinematics import GripperKinematics, IiwaKinematics
+from clab.rl.kinematics import GripperKinematics, IiwaKinematics, _rotation_from_vector
 from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.reset_categories import Category, categories_for
 from clab.rl.reset_validation import validate_detailed
@@ -167,14 +167,127 @@ def test_lift_before_crossing_and_free_fall(mdp):
         assert (reward.diff() > 0).all()
 
 
+@pytest.mark.parametrize(("index", "name"), [(0, "middle"), (4, "small")])
+def test_loaded_descent_and_command_direction(mdp, index, name):
+    s, c, a = _chain(mdp)
+    g = mdp.state.get
+    # A loaded cup hangs slightly low. Cross the old 8 mm lateral switch
+    # while descending, without changing the pinch.
+    x = s[index].repeat(3, 1)
+    for receiver in task.CUPS[: task.CUPS.index(name)]:
+        centre = g(x, receiver + "_position")
+        centre[:, 2] += 0.04
+        centre[:, 0] -= x.new_tensor([0.002, 0.0081, 0.012])
+    g(x, name + "_position")[:, 2] -= 0.0014
+    angle = x.new_tensor([[0.015, 0.0, 0.0]]).repeat(3, 1).requires_grad_()
+    post = x.clone().requires_grad_()
+    rotated = post.clone()
+    g(rotated, name + "_rotation").copy_(matrix_to_six(_rotation_from_vector(angle)))
+    assert mdp._pick(rotated).held.all()
+    act = a[index].repeat(3, 1).requires_grad_()
+    reward = mdp._task_reward(x, act, rotated, c[:3])
+    ds, da, tilt = torch.autograd.grad(reward.sum(), (post, act, angle))
+    assert (g(ds, name + "_position")[:, [0, 2]] < 0).all()
+    assert (tilt[:, 0] < 0).all()
+    assert (da[:, [0, 2]] < 0).all()
+
+    # A lifted cup with a predicted gap still needs a downward target.
+    # No hard grasp or placement credit for the missed contact.
+    g(x, name + "_position")[:, 0] += 0.009
+    pick = mdp._pick(x)
+    assert not (pick.held.bool() | pick.placed.bool()).any()
+    lower = act.detach().clone()
+    lower[:, 2] = -1
+    assert (mdp._task_reward(x, lower, x, c[:3]) > mdp._task_reward(x, act, x, c[:3])).all()
+
+
+@pytest.mark.parametrize(("index", "name"), [(0, "middle"), (4, "small")])
+def test_aligned_closure_through_first_contact(mdp, index, name):
+    s, c, _ = _chain(mdp)
+    g = mdp.state.get
+    contact = s[index : index + 1].clone()
+    for receiver in task.CUPS[: task.CUPS.index(name)]:
+        g(contact, receiver + "_position")[:, 0] += 0.2
+    assert mdp._pick(contact).held.item()
+    # Before the lift the unoccluded direction is up, even for a distant
+    # receiver. A sideways command here would drag the cup.
+    g(contact, name + "_position")[:, 2] -= 0.001
+    table = g(contact, name + "_position")[:, 2]
+    for i, receiver in enumerate(task.CUPS[: task.CUPS.index(name)]):
+        g(contact, receiver + "_position")[:, 2] = table + i * task.NEST_DEPTH
+    lift = torch.zeros(1, 7)
+    lift[:, 2], lift[:, 6] = 1, -1
+    across = lift.clone()
+    across[:, 0], across[:, 2] = 1, 0
+    assert mdp._task_reward(contact, lift, contact, c[:1]) > mdp._task_reward(
+        contact, across, contact, c[:1]
+    )
+    pre = contact.clone()
+    g(pre, "gripper_q").zero_()
+    partial = contact.clone()
+    g(partial, "gripper_q").mul_(0.5)
+    scores = []
+    for post in (pre, partial, contact):
+        r, slope = command_slopes(mdp, pre, post, c[:1], (-0.5, 0.5))
+        assert r[0] > r[1] and (slope < 0).all()
+        scores.append(r[0])
+    assert scores[0] < scores[1] < scores[2]
+    # A modest retreat can still pinch the lip. Farther up the pads close
+    # above the cup, even with a TCP less than 25 mm from the grasp.
+    for axis, shift, useful in ((2, 0.006, True), (2, 0.016, False), (0, 0.018, False)):
+        shifted = pre.clone()
+        g(shifted, name + "_position")[:, axis] -= shift
+        r, slope = command_slopes(mdp, shifted, shifted, c[:1], (-0.5, 0.5))
+        assert bool(r[0] > r[1]) == useful
+        assert bool((slope < 0).all()) == useful
+
+
+def test_release_overshoot_and_stack_motion(mdp):
+    s, c, _ = _chain(mdp)
+    g = mdp.state.get
+    for index, name in ((1, "middle"), (5, "small")):
+        # Opening takes several ticks after the expert reaches its 2 mm
+        # target. An offset of 2.45 mm still fits through the mouth.
+        x = s[index].repeat(2, 1)
+        for receiver in task.CUPS[: task.CUPS.index(name)]:
+            g(x, receiver + "_position")[:, 0] += x.new_tensor([0.00245, 0.004])
+        assert mdp._pick(x).placed.tolist() == [1, 0]
+        _, slope = command_slopes(mdp, x[:1], x[:1], c[:1], (-0.5, 0.5))
+        assert (slope > 0).all()
+
+    stack = s[4].repeat(4, 1)
+    g(stack, "middle_velocity")[:, 3] = 0.8
+    g(stack, "middle_position")[1, 2] -= 0.002
+    g(stack, "middle_position")[2, 0] += 0.006
+    g(stack, "middle_position")[3, 2] -= 0.004
+    pick = mdp._pick(stack)
+    assert pick.second.tolist() == [True, True, False, False]
+    assert pick.held[:2].all() and not pick.placed[:2].any()
+    # The two lower cups can rock together during insertion.
+    for name in ("large", "middle"):
+        g(stack, name + "_rotation")[:1] = matrix_to_six(
+            _rotation_from_vector(s.new_tensor([[0.20, 0.0, 0.0]]))
+        )
+    assert mdp._pick(stack[:1]).second.item()
+    # The passive middle cup can move in the WM as the small one lifts.
+    # Select the small cup while the base fits inside the tapered receiver,
+    # but never accept a displaced stack as successful.
+    moving = s[7].repeat(2, 1)
+    g(moving, "middle_position")[:, 2] += 0.020
+    g(moving, "middle_position")[:, 0] += moving.new_tensor([0.006, 0.012])
+    assert mdp._pick(moving).second.tolist() == [True, False]
+    assert not mdp._candidate(moving, c[:2]).any()
+
+
 def test_candidate_and_streak(mdp):
     s, c, a = _chain(mdp)
     g = mdp.state.get
     s, c, a = s[-1:].clone(), c[-1:], a[-1:]
     for name in task.CUPS:
-        moving = s.repeat(2, 1)
+        moving = s.repeat(4, 1)
         v = g(moving, name + "_velocity")
-        v[0, 0], v[1, 3] = 0.031, 0.51
+        v[0, 0], v[1, 3] = 0.011, 0.11
+        v[2, 0], v[3, 3] = 0.031, 0.51
         assert not mdp._candidate(moving, c).any()
     rewards = []
     for i in range(11):
