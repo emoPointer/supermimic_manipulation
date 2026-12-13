@@ -4,6 +4,8 @@ Run `uv run pytest tests/test_supermimic_resume.py`. A miniature Muon agent lear
 from real KUKA transitions in iiwa_link_0; its checkpoint stays in pytest's temp dir.
 """
 
+from dataclasses import replace
+
 import torch
 from mjlab.envs import ManagerBasedRlEnv
 
@@ -35,7 +37,7 @@ def test_branch_checkpoint_with_independent_collection_noise(tmp_path, monkeypat
     config = SuperMimicConfig(
         optimizer="muon", amp="none", wm_hidden=(16,), policy_hidden=(16,), critic_hidden=(8,),
         wm_batch_size=4, policy_batch_size=6, wm_window=2, horizon=2, critic_epochs=1,
-        critic_minibatches=1,
+        critic_minibatches=1, policy_microbatch_size=3,
     )
     run = RunConfig(
         buffer_steps=8, warmup_steps=2, iterations=1, world_model_only_iterations=0,
@@ -62,7 +64,9 @@ def test_branch_checkpoint_with_independent_collection_noise(tmp_path, monkeypat
 
         def resume_on_cpu(task, *, algorithm, run, output, resume, num_envs, seed, reset_bank, **kwargs):
             assert task == "box_in_bin" and num_envs == 4
-            assert algorithm == config and run.iterations == 2
+            expected_micro = {"E1-A": None, "E1-B": 3, "override": 2}
+            assert algorithm == replace(config, policy_microbatch_size=expected_micro[output.name])
+            assert run.iterations == 2
             assert run.world_model_only_iterations == 1 and run.action_noise == 0.23
             assert (seed, reset_bank) == (7, bank)
             branch = build(output, algorithm, run, seed, reset_bank)
@@ -96,9 +100,14 @@ def test_branch_checkpoint_with_independent_collection_noise(tmp_path, monkeypat
         monkeypatch.setattr(training, "train", resume_on_cpu)
         legacy = torch.load(checkpoint, weights_only=True)
         assert legacy["config"].pop("critic_huber_delta") == 5.0
+        assert legacy["config"].pop("policy_microbatch_size") == 3
         legacy_path = tmp_path / "legacy.pt"
         torch.save(legacy, legacy_path)
-        for name, options in (("E1-A", []), ("E1-B", ["--action-noise-after-model-phase", "0"])):
+        for name, options in (
+            ("E1-A", []),
+            ("E1-B", ["--action-noise-after-model-phase", "0"]),
+            ("override", ["--action-noise-after-model-phase", "0", "--policy-microbatch-size", "2"]),
+        ):
             path = legacy_path if name == "E1-A" else checkpoint
             main(["train", "supermimic", "--resume", str(path), "--output", name,
                   "--iterations", "2", "--world-model-only-iterations", "1", *options])

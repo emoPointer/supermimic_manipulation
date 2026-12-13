@@ -26,6 +26,12 @@ Each outer iteration:
    kept) and maximizes the discounted imagined return plus the terminal value.
 4. **Fit the critic** to TD(λ) targets of the same imagined rollouts.
 
+To reduce peak activation memory, use e.g. `--policy-batch-size 4096
+--policy-microbatch-size 1024`. The microbatch size must divide the full batch.
+Each microbatch releases its graph after backward. Gradients are clipped and
+applied once, and the critic still sees the full batch. Resume inherits the
+saved size unless overridden. Set it equal to the full batch to disable splitting.
+
 The first 1,000 iterations train only the world model. The default budget is 10,000
 iterations. Optimizers are Adam (2e-4) with a cosine decay to 3% over
 `--learning-rate-decay-iterations` (default 10,000, the full budget); γ = 0.99, λ = 0.95,

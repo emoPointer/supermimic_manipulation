@@ -21,6 +21,7 @@ class SuperMimicConfig:
     horizon: int = 16
     wm_batch_size: int = 2048
     policy_batch_size: int = 4096
+    policy_microbatch_size: int | None = None
     learning_rate: float = 2e-4
     policy_learning_rate: float | None = None
     optimizer: str = "muon"
@@ -72,6 +73,9 @@ class SuperMimicConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        micro = self.policy_microbatch_size
+        if micro is not None and (type(micro) is not int or micro <= 0 or self.policy_batch_size % micro):
+            raise ValueError("policy_microbatch_size must be a positive divisor of policy_batch_size")
         for name in (
             "learning_rate",
             "policy_learning_rate",

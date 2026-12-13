@@ -232,6 +232,21 @@ class _EndpointConstants(TorchFunctionMode):
         self.tensors = {}
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is torch.Tensor.to:
+            src, *target = args
+            options = dict(kwargs or {})
+            if src.device.type == "cpu" and not src.requires_grad and not options.pop("copy", False):
+                # Tensor.to(other / dtype, ...) has one fewer positional argument
+                # than to(device, dtype, ...). The module parser excludes copy.
+                copy_at = 2 if target and isinstance(target[0], (torch.Tensor, torch.dtype)) else 3
+                if len(target) <= copy_at or not target[copy_at]:
+                    device, dtype, _, layout = torch._C._nn._parse_to(*target[:copy_at], **options)
+                    if device is not None and device.type == "cuda" and layout is None:
+                        key = (id(src), device, dtype or src.dtype)
+                        if key not in self.tensors:
+                            # Retain the CPU constant (e.g. sweep.CORNERS) to pin its identity.
+                            self.tensors[key] = (src, func(*args, **(kwargs or {})))
+                        return self.tensors[key][1]
         if func is torch.Tensor.new_tensor and not kwargs and isinstance(args[1], (list, tuple)):
             like, literal = args
             key = (like.device, like.dtype, tuple(literal))
@@ -276,7 +291,8 @@ class _PolicyStepIO:
         def process():
             self.native_process(self.input)
 
-        process()
+        for _ in range(2):
+            process()
         self.action_graph, _ = _capture_graph(stream, process)
         self.frame_graph = None
         if "frame" in self.manager.active_terms.get("actor", ()):
@@ -287,7 +303,8 @@ class _PolicyStepIO:
                 return self.frame_term.func(env, **self.frame_term.params)
 
             with constants:
-                measure()  # Cache immutable mug-hang offsets outside capture.
+                for _ in range(2):
+                    measure()
                 self.frame_graph, self.frame = _capture_graph(stream, measure)
         # Keep the action manager as the single dispatch and profiling entry point.
         env.action_manager.process_action = self.process_action
@@ -339,11 +356,18 @@ class _EndpointSignals:
         # capture distinct, unreachable stamps (-1 means uninitialized).
         with torch.cuda.stream(stream), patch.object(env, "common_step_counter", -2):
             self.constants = _EndpointConstants()
+            arm = env.action_manager.get_term("arm")
+            # TorchScript profiles the first call and optimizes on the second.
+            # Invalidate cached measurements before the next pass and capture.
             with self.constants:
-                env.termination_manager.compute()
-                env.reward_manager.compute(dt=env.step_dt)
-                # The hinge binding installs its independent replay hold lazily.
-                env.metrics_manager.compute()
+                for _ in range(2):
+                    env.termination_manager.compute()
+                    env.reward_manager.compute(dt=env.step_dt)
+                    env.metrics_manager.compute()
+                    for sensor in env.scene.sensors.values():
+                        sensor._invalidate_cache()
+                    arm.invalidate_policy_frames()
+                    env.common_step_counter -= 1
             # All eight training bindings implement this metric on fixed-size buffers.
             # Free-object and drawer bindings read the completed state; the two hinge
             # bindings also advance their independent clearance hold once here.
@@ -351,11 +375,6 @@ class _EndpointSignals:
             hinge = capture_metrics and env._kuka_transition.hinge_hold is not None
             self.hinge_capture = None
             self.transition_outputs = None
-            for sensor in env.scene.sensors.values():
-                sensor._invalidate_cache()
-            env.common_step_counter = -3
-            arm = env.action_manager.get_term("arm")
-            arm.invalidate_policy_frames()
             # TrainingSuccess requests a Warp graph launch before reading sensors.
             # It executes immediately before the Torch graph on every real step.
             with self.constants, patch.object(env.sim, "forward", lambda: None):

@@ -3170,3 +3170,42 @@ tests/test_kuka_mdp.py` gave 126 passed, 5 GPU cases deselected and
 tests/test_wp5_integration.py::test_reset_cli_and_bank_categories`
 passed in 3.22 s. Both pytest exits printed
 `torch.cuda.is_initialized() = False`.
+
+## 2026-12-13 20:24 JST · Policy microbatches and substep capture (CPU)
+
+On 32c027c, added optional `--policy-microbatch-size` to bound the 16-step
+actor graph. Split starts only, draw ensemble indices in step order, reduce
+disagreement over all surviving steps, backpropagate scaled losses and clip
+and step once. Critic warmup also splits imagination. Both paths restore
+the full time-major critic batch. Resume accepts an absent, saved or
+overridden size. A CPU metadata probe with mocked device and environment
+read back null and 8 from `params/runtime.json` under `agent`.
+
+In simulation, cache constant CPU-to-CUDA transfers with their source
+references. Run endpoint, action and frame warmups twice so TorchScript
+can profile and optimize before capture. CPU traces checked stamps
+−2/−3/−4, restored step counters and matched eager resets including
+hinge tasks and sweep. The mocked sweep constant transferred once for
+two requests. No vendored code changed.
+
+Ran `uv sync --extra dev --frozen`, `uv run ruff check src tests` (passed),
+`uv run pytest -q tests/test_policy_microbatch.py` (8 passed) and
+`uv run pytest -q -m "not gpu"` (498 passed, 21 deselected, 34 warnings
+in 10623.50 s). All ran in bwrap with private devices, CUDA hidden and
+one OpenMP and OpenBLAS thread each. Every pytest exit asserted and
+printed `torch.cuda.is_initialized() == False`.
+
+`uv run pytest -qs tests/test_policy_microbatch.py` compared FP32 batches
+32/16/8, horizon 16, Muon and one or two models. Maximum absolute errors
+were 2.24e-8 for clipped gradients, 1.17e-10 for weights, 1.20e-7 for
+actor loss, rewards, survival and critic inputs, 3.73e-9 for disagreement
+and 1.91e-6 for gradient norm. Dynamo compiled one step graph per case.
+Peak live saved activation bytes excluding inputs and model storage were
+304404/152788/76980 and 468244/236756/121012 respectively.
+
+Additional `PYTHONPATH=tests uv run python` probes used the sweep and
+gear_mesh held-state fixtures with seed 47 and hidden widths 32/32/16
+for model/actor/critic. The same byte counts were 31749752/15918472/8002832
+and 22115616/11094192/5583480. Maximum absolute difference was 1.91e-6
+on sweep loss. Driver 535 capture, CUDA memory and GPU training remain
+unmeasured.

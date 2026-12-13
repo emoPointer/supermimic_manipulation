@@ -60,6 +60,10 @@ def add_arguments(parser):
                         help="comma-separated actor hidden widths (default: 2048,1024,512,256)")
     parser.add_argument("--wm-batch-size", type=int, help="windows per world-model update")
     parser.add_argument("--policy-batch-size", type=int, help="imagined trajectories per actor update")
+    parser.add_argument(
+        "--policy-microbatch-size", type=int, default=None,
+        help="trajectories per imagination backward pass (must divide --policy-batch-size)",
+    )
     parser.add_argument("--policy-learning-rate", type=float, help="initial actor and critic learning rate")
     parser.add_argument("--critic-huber-delta", type=float,
                         help="critic error threshold for linear tails (default: 5, 0 for MSE)")
@@ -126,7 +130,7 @@ def run(args):
         key: getattr(args, key)
         for key in (
             "wm_hidden", "policy_hidden", "wm_batch_size", "policy_batch_size", "optimizer",
-            "policy_learning_rate", "critic_huber_delta", "reset_start_fraction",
+            "policy_microbatch_size", "policy_learning_rate", "critic_huber_delta", "reset_start_fraction",
         )
         if getattr(args, key) is not None
     }

@@ -611,6 +611,8 @@ class SuperMimicRunner:
             "policy_learning_rate": None,
             "critic_huber_delta": self.config.critic_huber_delta,
             **checkpoint["config"],
+            # Execution granularity can change on resume, including for older checkpoints.
+            "policy_microbatch_size": self.config.policy_microbatch_size,
         }
         if saved_config != asdict(self.config):
             raise ValueError("Resume requires the saved algorithm configuration")

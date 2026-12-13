@@ -520,7 +520,7 @@ class SuperMimicAgent:
         "imagined observation",
     )
 
-    def _imagine_step(self, state, obs, context):
+    def _imagine_step(self, state, obs, context, index=None):
         """One imagined transition as a pure tensor function (optionally compiled).
 
         Validity is returned as device flags rather than checked here, so the
@@ -536,7 +536,8 @@ class SuperMimicAgent:
         else:
             # A random member per sample and step (as in MBPO/PETS); the
             # penalty's gradient reaches the action through every member.
-            index = torch.randint(self.cfg.wm_ensemble_size, (state.shape[0],), device=state.device)
+            if index is None:
+                index = torch.randint(self.cfg.wm_ensemble_size, (state.shape[0],), device=state.device)
             delta, disagreement = self.wm.imagine_delta(command, index)
         next_state, reward, done, next_obs = self.mdp.imagine_endpoint(
             state, action, context, obs, delta, setpoint, tendon
@@ -593,7 +594,7 @@ class SuperMimicAgent:
         self.policy_updates += 1
         return metrics
 
-    def _imagine_rollout(self, start):
+    def _imagine_rollout(self, start, indices=None):
         cfg = self.cfg
         state, obs, context = start["s"], start["obs"], start["context"]
         imagine_step = self._compiled_imagine_step
@@ -609,15 +610,15 @@ class SuperMimicAgent:
         in_range = torch.ones((), dtype=torch.bool, device=self.device)
         for step in range(cfg.horizon):
             feature, next_state, reward, done, next_obs, flags, ok_range, disagreement = (
-                imagine_step(state, obs, context)
+                imagine_step(state, obs, context, None if indices is None else indices[step])
             )
             disagreements.append(disagreement)
             if step == 0:  # Static shapes; checking once needs no synchronization.
                 if feature.shape != (state.shape[0], self.mdp.critic_dim):
                     raise ValueError("MDP critic_features must have shape (batch, critic_dim)")
-                if reward.shape != (cfg.policy_batch_size,) or done.shape != reward.shape:
+                if reward.shape != (state.shape[0],) or done.shape != reward.shape:
                     raise ValueError("MDP reward/done must have shape (batch,)")
-                if next_obs.shape != (cfg.policy_batch_size, self.mdp.obs_dim):
+                if next_obs.shape != (state.shape[0], self.mdp.obs_dim):
                     raise ValueError("MDP advance_obs must preserve the observation contract")
             valid = valid & flags
             in_range = in_range & ok_range
@@ -636,8 +637,13 @@ class SuperMimicAgent:
     def update_critic_only(self, buffer):
         with torch.no_grad():
             start = self._sample_starts(buffer)
-            features, rewards, dones, before, _, _, valid, in_range = self._imagine_rollout(start)
-        loss, checks = self._update_critic(torch.stack(features), rewards, dones, before)
+            micro = self.cfg.policy_microbatch_size
+            if micro is None or micro >= start["s"].shape[0]:
+                features, rewards, dones, before, _, _, valid, in_range = self._imagine_rollout(start)
+                inputs = torch.stack(features), rewards, dones, before
+            else:
+                inputs, _, valid, in_range = self._microbatch_update(start, micro, actor=False)
+        loss, checks = self._update_critic(*inputs)
         self._check_policy_update(torch.cat((valid, in_range[None], checks)))
         return {"critic_loss": loss}
 
@@ -650,21 +656,77 @@ class SuperMimicAgent:
         # Preserve non-finite values for the existing update checks.
         return torch.where(value.isfinite(), value.clamp(-limit, limit), value)
 
+    def _policy_loss(self, features, reward_tensor, before, final_survival):
+        cfg = self.cfg
+        discount = cfg.gamma ** torch.arange(cfg.horizon, device=self.device)[:, None]
+        objective = (discount * before * reward_tensor).sum(0)
+        objective = objective + cfg.gamma**cfg.horizon * final_survival * self._bootstrap_value(features[-1])
+        return -objective.mean()
+
+    def _microbatch_update(self, start, micro, *, actor):
+        batch = start["s"].shape[0]
+        # Draw in step-major order, as in the full rollout. Drawing inside each
+        # chunk would assign different models to the same trajectory and step.
+        indices = None
+        if self.cfg.wm_ensemble_size > 1:
+            indices = torch.stack([
+                torch.randint(self.cfg.wm_ensemble_size, (batch,), device=self.device)
+                for _ in range(self.cfg.horizon)
+            ])
+        chunks = batch // micro
+        parts = []
+        valid = torch.ones(len(self._IMAGINATION_CHECKS), dtype=torch.bool, device=self.device)
+        in_range = torch.ones((), dtype=torch.bool, device=self.device)
+        metrics = {}
+        if actor:
+            self.policy_optimizer.zero_grad(set_to_none=True)
+            loss = reward = survival = numerator = denominator = 0
+        for chunk in range(chunks):
+            rows = slice(chunk * micro, (chunk + 1) * micro)
+            sub = {key: value[rows] for key, value in start.items()}
+            features, r, d, before, final, disagreements, ok, bounds = self._imagine_rollout(
+                sub, None if indices is None else indices[:, rows]
+            )
+            if actor:
+                sub_loss = self._policy_loss(features, r, before, final) / chunks
+                sub_loss.backward()
+                loss = loss + sub_loss.detach()
+                survival = survival + final.detach().mean() / chunks
+                reward = reward + (before.detach() * r.detach()).sum(0).mean() / chunks
+                if self.cfg.wm_ensemble_size > 1:
+                    numerator = numerator + (torch.stack(disagreements) * before.detach()).sum()
+                    denominator = denominator + before.detach().sum()
+            x = torch.stack([f.detach() for f in features])
+            parts.append((x, r.detach(), d.detach(), before.detach()))
+            valid &= ok
+            in_range &= bounds
+        if actor:
+            metrics = dict(policy_loss=loss, imagined_reward=reward, imagined_survival=survival)
+            if self.cfg.wm_ensemble_size > 1:
+                disagreement = numerator / denominator.clamp_min(1)
+                metrics["imagined_disagreement"] = disagreement
+                metrics["imagined_uncertainty_penalty"] = self.cfg.uncertainty_penalty * disagreement
+        inputs = tuple(torch.cat(column, dim=1) for column in zip(*parts, strict=True))
+        return inputs, metrics, valid, in_range
+
     def _update_actor(self, start, learning_rate=None):
         cfg = self.cfg
+        micro = cfg.policy_microbatch_size
+        if micro is not None and micro < start["s"].shape[0]:
+            with _fixed_parameters(self.wm, self.critic):
+                inputs, metrics, valid, in_range = self._microbatch_update(start, micro, actor=True)
+                grad = self._step_actor(learning_rate)
+            metrics["policy_grad_norm"] = grad.detach()
+            checks = torch.stack((in_range, torch.isfinite(metrics["policy_loss"]), torch.isfinite(grad)))
+            return inputs, metrics, torch.cat((valid, checks))
         with _fixed_parameters(self.wm, self.critic):
             features, reward_tensor, done_tensor, before, final_survival, disagreements, valid, in_range = (
                 self._imagine_rollout(start)
             )
-            discount = cfg.gamma ** torch.arange(cfg.horizon, device=self.device)[:, None]
-            objective = (discount * before * reward_tensor).sum(0)
-            objective = objective + cfg.gamma**cfg.horizon * final_survival * self._bootstrap_value(features[-1])
-            policy_loss = -objective.mean()
+            policy_loss = self._policy_loss(features, reward_tensor, before, final_survival)
             self.policy_optimizer.zero_grad(set_to_none=True)
             policy_loss.backward()
-            grad = nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.max_grad_norm)
-            nn.utils.clip_grad_value_(self.policy.parameters(), cfg.policy_grad_value_clip)
-            _step_optimizer(self.policy_optimizer, learning_rate)
+            grad = self._step_actor(learning_rate)
         reward_tensor = reward_tensor.detach()
         done_tensor = done_tensor.detach()
         before = before.detach()
@@ -683,6 +745,12 @@ class SuperMimicAgent:
         flags = torch.cat((valid, actor_checks))
         x = torch.stack([feature.detach() for feature in features])
         return (x, reward_tensor, done_tensor, before), metrics, flags
+
+    def _step_actor(self, learning_rate):
+        grad = nn.utils.clip_grad_norm_(self.policy.parameters(), self.cfg.max_grad_norm)
+        nn.utils.clip_grad_value_(self.policy.parameters(), self.cfg.policy_grad_value_clip)
+        _step_optimizer(self.policy_optimizer, learning_rate)
+        return grad
 
     def _fit_imagined_critic(self, rollout, learning_rate=None):
         inputs, metrics, flags = rollout

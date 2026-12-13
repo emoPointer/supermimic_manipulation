@@ -23,6 +23,7 @@ from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.resets import snapshot
 from clab.rl.tasks.drawer.binding import capture_process
 from clab.tasks.drawer import task as drawer
+from clab.tasks.sweep.task import CORNERS
 
 
 @pytest.fixture(autouse=True)
@@ -30,6 +31,35 @@ def _cpu_only():
     assert not torch.cuda.is_initialized()
     yield
     assert not torch.cuda.is_initialized()
+
+
+def test_endpoint_cpu_constants():
+    calls = []
+
+    class MockTransfer(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.to:
+                calls.append(args[0])
+                return args[0].clone()
+            return func(*args, **(kwargs or {}))
+
+    cache = sim._EndpointConstants()
+    device = torch.device("cuda:0")
+    with MockTransfer(), cache:
+        first = CORNERS.to(device)
+        assert CORNERS.to(device=device, dtype=CORNERS.dtype) is first
+        assert len(calls) == 1
+        assert CORNERS.to(device, torch.float64) is not first
+        assert CORNERS.to(device, copy=True) is not first
+        assert CORNERS.to(device, None, False, True) is not first
+        grad = CORNERS.clone().requires_grad_()
+        assert grad.to(device) is not grad.to(device)
+        assert len(calls) == 6
+    assert cache.tensors[id(CORNERS), device, CORNERS.dtype][0] is CORNERS
+    with cache:
+        assert CORNERS.to("cpu") is CORNERS
+        assert CORNERS.to(torch.float64).dtype == torch.float64
+    assert len(cache.tensors) == 2
 
 
 @pytest.mark.parametrize("task", ["box_in_bin", "door_open", "drawer"])
@@ -149,6 +179,7 @@ def _cpu_masked_reset(env):
         "knob_turn",
         "door_open",
         "drawer",
+        "sweep",
     ],
 )
 @torch.no_grad()
@@ -174,7 +205,17 @@ def test_captured_manager_operations(task, monkeypatch):
         monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         monkeypatch.setattr(torch.cuda, "current_stream", lambda _: stream)
         monkeypatch.setattr(sim, "_capture_graph", lambda stream, fn: _cpu_capture(graphed, fn))
+        stamps = []
+        compute = graphed.termination_manager.compute
+
+        def record_stamp():
+            stamps.append(graphed.common_step_counter)
+            return compute()
+
+        counter = graphed.common_step_counter
+        monkeypatch.setattr(graphed.termination_manager, "compute", record_stamp)
         endpoint = graphed._clab_endpoint = sim._EndpointSignals(graphed)
+        assert stamps == [-2, -3, -4] and graphed.common_step_counter == counter
         assert endpoint.transition_outputs is not None
         graphed._clab_policy_io = sim._PolicyStepIO(graphed, stream, endpoint.constants)
         graphed._clab_masked_reset = SimpleNamespace(
