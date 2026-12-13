@@ -339,9 +339,15 @@ class SuperMimicAgent:
             if enabled
             else None
         )
+        # Capturing all microbatches into one CUDA graph retains a private pool
+        # for the entire loop, defeating the activation memory savings.
+        chunked = (
+            self.cfg.policy_microbatch_size is not None
+            and self.cfg.policy_microbatch_size < self.cfg.policy_batch_size
+        )
         self._policy_graph = (
             PolicyUpdateGraph(self.device, self.policy_optimizer.param_groups[0]["lr"])
-            if enabled and self.device.type == "cuda"
+            if enabled and self.device.type == "cuda" and not chunked
             else None
         )
 

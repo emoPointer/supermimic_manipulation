@@ -135,3 +135,16 @@ def test_one_static_imagination_graph(members):
 def test_invalid_microbatch(micro):
     with pytest.raises(ValueError, match="policy_microbatch_size"):
         SuperMimicConfig(policy_batch_size=32, policy_microbatch_size=micro)
+
+
+def test_microbatch_skips_policy_cuda_graph(monkeypatch):
+    from clab.algorithms.supermimic import agent as agent_mod
+
+    sentinel = object()
+    monkeypatch.setattr(agent_mod, "PolicyUpdateGraph", lambda *_args: sentinel)
+    for micro, expected in ((None, sentinel), (32, sentinel), (16, None)):
+        agent = _agent(1, micro)
+        agent.device = torch.device("cuda:0")
+        agent.enable_policy_update_compile(True)
+        assert agent._compiled_imagine_step is not None
+        assert agent._policy_graph is expected
