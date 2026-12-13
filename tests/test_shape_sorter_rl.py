@@ -32,6 +32,7 @@ from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six, six_to_matrix
 from clab.rl.reset_categories import Category, categories_for
 from clab.rl.resets import restore
+from clab.rl.task_geometry import distance_reward
 from clab.rl.tasks.shape_sorter import geometry as geo
 from clab.rl.tasks.shape_sorter.binding import CONTACT_CAPACITY
 from clab.rl.tasks.shape_sorter.capture import BLOCKS, ShapeSorterCapture
@@ -325,6 +326,100 @@ def test_transport_gradients(mdp, i):
         assert (dp[4:6, 2] > 0).all() and (dy[4:] * yaw[4:] < 0).all()
 
 
+def test_waypoint_counts_remaining_descent():
+    # A moving waypoint used to reward drifting off-centre even though its
+    # detached backward pass pointed in the right direction.
+    z = torch.tensor([0.008, 0.012, 0.020, 0.030, 0.045, 0.075, 0.085])
+    x = torch.linspace(0, 0.030, 301)
+    height, lateral = torch.meshgrid(z, x, indexing="ij")
+    offset = torch.stack((lateral, 0 * lateral, height), -1).requires_grad_()
+    travel, alignment = geo.guidance(offset, 0 * height, 0 * height)
+    progress = 0.06 * distance_reward(travel) + 0.035 * alignment
+    grad = torch.autograd.grad(progress.sum(), offset)[0]
+    assert (progress.diff(dim=1) < 0).all()
+    assert (grad[:, 1:, 0] < 0).all()
+    assert (grad[:, x < task.CLEARANCE, 2] < 0).all()
+
+
+@pytest.mark.parametrize("i", range(4), ids=task.SHAPES)
+def test_close_through_first_contact_and_release_in_place(mdp, i):
+    s, c, tcp = scene(mdp, 1)
+    g, h = mdp.state.get, mdp.context.get
+    xy = task.PARTS[task.SHAPES[i]]["grasp_xy"]
+    p = g(s, BLOCKS[i] + "_position")
+    centre = p.clone()
+    p.copy_(tcp - s.new_tensor((*xy, task.HALF_HEIGHT - task.GRASP_BELOW_TOP)))
+    loaded = s.clone()
+    driver = 0.46 if task.SHAPES[i] == "triangle" else 0.41
+    g(loaded, "gripper_q")[:] = driver * s.new_tensor((1, 0, 1, -1) * 2)
+    opened = s.new_zeros(1, 7)
+    opened[:, 6] = 0.5
+    g(s, "previous_action")[:] = opened
+    for post in (s, loaded):
+        a = opened.clone().requires_grad_()
+        reward = mdp.reward(s, a, post, c)[0]
+        assert mdp.reward(s, -opened, post, c)[0] > reward
+        assert torch.autograd.grad(reward.sum(), a)[0][0, 6] < 0
+
+    # Move the fixture and its other three blocks under the loaded gripper.
+    h(c, "fixture_position").add_(p - centre)
+    for j, obj in enumerate(BLOCKS):
+        if j != i:
+            g(loaded, obj + "_position").add_(p - centre)
+    lift = opened.clone()
+    lift[:, 2] = 1.5
+    still = mdp._task_reward(loaded, opened, loaded, c)
+    moving = mdp._task_reward(loaded, lift.requires_grad_(), loaded, c)
+    assert still > moving and still > mdp._task_reward(loaded, -opened, loaded, c)
+    assert torch.autograd.grad(moving.sum(), lift)[0][0, 2] < 0
+    assert not mdp._candidate(loaded, c).any()
+
+    # Keep the grip unchanged. Move the plate down to the low hover, then
+    # sideways or further down. Only a centred low release should pay.
+    h(c, "fixture_position")[:, 2] -= task.BASE_TOP - task.HOLE_FLOOR + 0.002
+    # A saturated wrong command must still receive a gradient. Stop pushing
+    # once the gripper is already commanded open beyond the margin.
+    for raw in (-1.5, 1.5):
+        a = opened.clone()
+        a[:, 6] = raw
+        reward = mdp._task_reward(loaded, a.requires_grad_(), loaded, c)
+        grad = torch.autograd.grad(reward.sum(), a)[0][0, 6]
+        assert (grad > 0) if raw < 0 else (grad == 0)
+    for dx, dz, safe in ((0, 0, True), (0.004, 0, False), (0, -0.004, False)):
+        fixture = c.clone()
+        h(fixture, "fixture_position").add_(s.new_tensor((dx, 0, dz)))
+        release = mdp._task_reward(loaded, opened, loaded, fixture)
+        keep = mdp._task_reward(loaded, -opened, loaded, fixture)
+        assert (release > keep) if safe else (release < keep)
+        assert not mdp._candidate(loaded, fixture).any()
+
+
+def test_aperture_requires_angular_alignment():
+    offset = torch.tensor([[0.0, 0.0, 0.030]]).expand(3, -1)
+    tilt = torch.tensor([0.0, 0.2, 0.0])
+    yaw = torch.tensor([0.0, 0.0, -0.2])
+    assert geo.in_aperture(offset, tilt, yaw).tolist() == [True, False, False]
+
+
+def test_lifted_grip_drift_keeps_partial_guidance(mdp):
+    s, c, tcp = scene(mdp, 4)
+    g = mdp.state.get
+    p = g(s, "object_position")
+    p.copy_(tcp - s.new_tensor((0, 0.005, 0.022)))
+    p[1, 1] -= 0.030  # away from the hand
+    h = mdp.context.get(c, "fixture_position")
+    h[2, 2] = p[2, 2] - task.HALF_HEIGHT  # on the table
+    g(s, "gripper_q")[:3] = 0.41 * s.new_tensor((1, 0, 1, -1) * 2)
+    poses = mdp._poses(s, c)
+    _, wrist = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    points, _ = geo.grasps(*poses[:2], wrist)
+    held, _, opening = mdp._pinches(mdp._hand(s), *poses[:2], points)
+    assert not held[:, 0].any()
+    grip = mdp._transport_grip(held, opening, (tcp[:, None] - points).norm(dim=-1), poses)
+    assert 0 < grip[0, 0] < 1 and not grip[1:, 0].any()
+    assert not mdp._candidate(s, c).any()
+
+
 def test_active_pinches_and_gradients(mdp):
     s, c, tcp = scene(mdp, 7)
     g = mdp.state.get
@@ -377,6 +472,11 @@ def test_candidate_limits_and_streak(mdp):
     p[13, 2] -= 0.006
     valid = s.new_zeros(len(s))
     valid[[0, 13]] = 1
+    margins = mdp.candidate_margins(s, c)
+    passed = torch.stack(
+        [v > 0 if k in mdp.strict_margins else v >= 0 for k, v in margins.items()]
+    )
+    assert torch.equal(passed.all(0), valid.bool())
     a = s.new_zeros(len(s), 7)
     obs = mdp.observe(s, c).repeat(1, 5)
     delta = s.new_zeros(len(s), mdp.delta_dim)

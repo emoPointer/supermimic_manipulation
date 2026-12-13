@@ -33,6 +33,19 @@ def _cpu_only():
     assert not torch.cuda.is_initialized()
 
 
+def test_endpoint_nested_constants():
+    cache = sim._EndpointConstants()
+    like = torch.empty(0)
+    centres = [[0.01, 0.02], [-0.01, -0.02]]
+    with cache:
+        first = like.new_tensor(centres)
+        assert like.new_tensor(((0.01, 0.02), [-0.01, -0.02])) is first
+        centres[0][0] = 0.03
+        assert like.new_tensor(centres) is not first
+    torch.testing.assert_close(first, torch.tensor([[0.01, 0.02], [-0.01, -0.02]]))
+    assert len(cache.tensors) == 2
+
+
 def test_endpoint_cpu_constants():
     calls = []
 

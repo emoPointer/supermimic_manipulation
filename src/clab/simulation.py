@@ -248,8 +248,11 @@ class _EndpointConstants(TorchFunctionMode):
                             self.tensors[key] = (src, func(*args, **(kwargs or {})))
                         return self.tensors[key][1]
         if func is torch.Tensor.new_tensor and not kwargs and isinstance(args[1], (list, tuple)):
+            def freeze(x):
+                return tuple(map(freeze, x)) if isinstance(x, (list, tuple)) else x
+
             like, literal = args
-            key = (like.device, like.dtype, tuple(literal))
+            key = (like.device, like.dtype, freeze(literal))
             if key not in self.tensors:
                 self.tensors[key] = func(*args)
             return self.tensors[key]

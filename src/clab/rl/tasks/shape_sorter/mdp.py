@@ -15,9 +15,10 @@ from clab.rl.task_geometry import distance_reward, pad_pinch_segment, straight_t
 from clab.rl.tasks.shape_sorter import geometry as geo
 from clab.rl.tasks.shape_sorter.capture import BLOCKS, EXTRA, PREDICTED, ShapeSorterCapture
 from clab.rl.tasks.shape_sorter.release import clearance, piece_gaps
-from clab.tasks.shape_sorter.task import SHAPES, TASK
+from clab.tasks.shape_sorter.task import CLEARANCE, HALF_HEIGHT, SHAPES, TASK
 
 _HORIZON = round(TASK.horizon_s / POLICY_DT)
+_CLOSE_DISTANCE = 0.025
 
 
 class ShapeSorterMDP(FreeObjectMDP):
@@ -28,6 +29,7 @@ class ShapeSorterMDP(FreeObjectMDP):
     delta = Fields((key, 3 if key.endswith("_rotation") else width) for key, width in PREDICTED)
     state_dim = state.size
     delta_dim = delta.size
+    strict_margins = ("released",)
     early_release_penalty = 0.5
     hold_cost = 0.2
     # Triangle pinches run from the vertex to the opposite face.
@@ -98,14 +100,31 @@ class ShapeSorterMDP(FreeObjectMDP):
         width = self._gate(opening - low, 0.002) * self._closed_on_object(opening, high)
         return between * self._gate(0.002 - gap, 0.002) * width, between, opening
 
-    def _released(self, s, hand, poses, landed, offset):
+    def _release_margins(self, s, hand, poses, offset):
         velocity = self._blocks(s, "velocity")
-        clear = clearance(hand, *poses[:2])
+        return {
+            "support": 0.001 - offset[..., 2],
+            "linear_slow": self.rest_linear - velocity[..., :3].norm(dim=-1),
+            "angular_slow": self.rest_angular - velocity[..., 3:].norm(dim=-1),
+            "released": clearance(hand, *poses[:2]),
+        }
+
+    def candidate_margins(self, s, c):
+        """Worst signed margin over all four blocks. Only clearance is strict."""
+        poses = self._poses(s, c)
+        errors = geo.errors(*poses)
+        margins = geo.seat_margins(*errors)
+        margins.update(self._release_margins(s, self._hand(s), poses, errors[0]))
+        return {name: value.amin(1) for name, value in margins.items()}
+
+    def _released(self, s, hand, poses, landed, offset):
+        margins = self._release_margins(s, hand, poses, offset)
+        clear = margins["released"]
         return (
             landed
-            * self._gate(0.001 - offset[..., 2], 0.002)
-            * self._gate(self.rest_linear - velocity[..., :3].norm(dim=-1))
-            * self._gate(self.rest_angular - velocity[..., 3:].norm(dim=-1), 0.1)
+            * self._gate(margins["support"], 0.002)
+            * self._gate(margins["linear_slow"])
+            * self._gate(margins["angular_slow"], 0.1)
             * straight_through_gate(clear > 0, clear, 0.002)
         )
 
@@ -114,19 +133,47 @@ class ShapeSorterMDP(FreeObjectMDP):
         errors = geo.errors(*poses)
         return self._released(s, self._hand(s), poses, geo.seated(*errors), errors[0]).prod(1)
 
-    def _command_cost_before(self, s, a, c):
+    def _transport_grip(self, held, opening, distance, poses):
+        # At a loaded width, model drift can lose a pad while the lifted block
+        # still follows the TCP. Retain partial guidance, never release credit.
+        low, high = opening.new_tensor(self.held_band).unbind(1)
+        lifted = poses[0][..., 2] - poses[2][:, 2:3] > HALF_HEIGHT + CLEARANCE
+        near = lifted & (distance < _CLOSE_DISTANCE) & (opening >= low) & (opening <= high)
+        return torch.maximum(held, near * distance_reward(distance))
+
+    def _command_terms(self, s, a, c, post_opening):
         with torch.no_grad():
             poses = self._poses(s, c)
             (tcp, wrist), hand = self._tcp_and_hand(s)
             points, _ = geo.grasps(*poses[:2], wrist)
-            held, between, _ = self._pinches(hand, *poses[:2], points)
-            landed = geo.seated(*geo.errors(*poses))
-            active = geo.active(poses[0], tcp, held, landed)
+            held, between, opening = self._pinches(hand, *poses[:2], points)
+            errors = geo.errors(*poses)
+            landed = geo.seated(*errors)
             distance = (tcp[:, None] - points).norm(dim=-1)
+            grip = self._transport_grip(held, opening, distance, poses).bool()
+            active = geo.active(poses[0], tcp, grip, landed)
+            low, high = opening.new_tensor(self.held_band).unbind(1)
+            aligned = active & between.bool() & (distance < _CLOSE_DISTANCE) & (opening >= low)
             distance = torch.where(active & between.bool(), distance, torch.inf).amin(1)
-            carrying = (held * active).sum(1)
-            releasing = (held * landed).amax(1)
-        return self._gripper_command_cost(a, carrying, releasing, distance)
+            carrying = (grip & active).any(1).to(s.dtype)
+            releasing = (grip & landed).any(1).to(s.dtype)
+            aligned_drop = (grip & active & geo.in_aperture(*errors)).any(1)
+        cost = self._gripper_command_cost(a, carrying, releasing, distance)
+        # At the aperture both a controlled descent and a stationary release
+        # work. The opening credit stays below the closed-seat increment.
+        # Use the hinge on the wrong decision, even for saturated commands.
+        opened = 1 - self._commands_closed(a)
+        cost = torch.where(aligned_drop, -0.02 * opened, cost)
+        # Opening takes several ticks. Moving the loaded jaws pulls a seated
+        # block back out. Penalize raw commands even beyond actuator saturation.
+        steady = releasing + aligned_drop * opened.detach()
+        cost = cost + self.hold_cost * steady * a[:, :6].square().mean(1)
+        # Share empty-hand reach with closing, through the first contact tick
+        # when the pre-command hold penalty is still inactive.
+        travel = 0.5 * (post_opening - high).relu()
+        close = (aligned * distance_reward(travel)).sum(1) * (1 - self._commands_open(a))
+        weight = torch.where(carrying.bool(), 1.0, 0.5 + 0.5 * close)
+        return cost, weight
 
     def _imagined_terms(self, s, a, s1, c, frames, tcp):
         hand = self.gripper.from_flange(
@@ -137,12 +184,14 @@ class ShapeSorterMDP(FreeObjectMDP):
         landed = geo.seated(*errors)
         points, targets = geo.grasps(*poses[:2], tcp[1])
         held, between, opening = self._pinches(hand, *poses[:2], points)
-        active = geo.active(poses[0], tcp[0], held, landed)
+        distances = (tcp[0][:, None] - points).norm(dim=-1)
+        grip = self._transport_grip(held, opening, distances, poses)
+        active = geo.active(poses[0], tcp[0], grip, landed)
         row = torch.arange(len(s1), device=s1.device)
         index = active.int().argmax(1)
         grasp = points[row, index]
-        holding = (held * active).sum(1)
-        ready = ((tcp[0] - grasp).norm(dim=-1) < 0.025) & between[row, index].bool()
+        holding = (grip * active).sum(1)
+        ready = (distances[row, index] < _CLOSE_DISTANCE) & between[row, index].bool()
         high = opening.new_tensor(self.held_band)[index, 1]
         reach = self._approach_reaching(
             *tcp,
@@ -158,11 +207,13 @@ class ShapeSorterMDP(FreeObjectMDP):
         released = self._released(s1, hand, poses, landed, errors[0])
         # Banked credit must not pull on an idle block through its support or speed.
         release = torch.where(held.bool(), released, released.detach())
-        # A pick pays at most 0.175/s, less than a closed seat (0.40 - 0.20).
+        # Even opening at the aperture pays at most 0.175 + 0.02 per second,
+        # less than a closed seat (0.40 - 0.20).
         # Recompute milestones so dislodging a block costs its credit. Four
         # released blocks pay 1.92/s, worth 9.6 at gamma 0.99.
-        score = 0.08 * reach + carry + 0.40 * landed.sum(1) + 0.08 * release.sum(1)
-        return released.prod(1), POLICY_DT * (score - self._command_cost_before(s, a, c))
+        cost, weight = self._command_terms(s, a, c, opening)
+        score = 0.08 * reach * weight + carry + 0.40 * landed.sum(1) + 0.08 * release.sum(1)
+        return released.prod(1), POLICY_DT * (score - cost)
 
     def _task_reward(self, s, a, s1, c):
         frames = IiwaKinematics.frames(self.state.get(s1, "arm_q"))

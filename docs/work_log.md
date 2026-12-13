@@ -3337,3 +3337,71 @@ with the eager full-graph backend.
 deselected. Matched node IDs to final collection with no omissions
 or duplicates. Every batch exited zero and asserted CUDA uninitialized.
 SHA-256 matched for the checkpoint, evaluation and both input banks.
+
+## 2026-12-14 03:18 JST · WP6 shape_sorter v1 at iteration 2501 (CPU)
+
+From `0b3167d`, replayed frozen checkpoints 2000 and 2501 in a read-only
+bwrap namespace with a private /dev, hidden CUDA and one thread per math
+library. The external probes used `uv run python` with CUDA exit assertions.
+`real.py` used the first 16 held-out rows per class and 16 fresh home
+layouts. In 160 steps at 2501 both native MuJoCo and stock Warp CPU
+with FP64 impedance control gave 14/16 wins from inserted_3, 1/16 from
+carry_3 and none from the other starts. Both failed on the same two
+squares after the hand lifted them during opening. At carry_3 the actor
+lowered the block but mean horizontal error grew from 5.83 to 32.66 mm
+in 16 steps on MuJoCo. A 16-step expert prefix followed by the actor won
+0/16, followed by zero pose increments and opening it won 16/16 on both
+backends. The first three starts issued no close in 7580 valid actions.
+
+In `exp.py` the absolute expert won 160/160. All 144 intervals to the
+next class exceeded the 16-step model horizon. From carry_3 it took
+35–42 steps to inserted_3 and 55–73 to win. Closing after alignment
+needed only 12–14 steps to reach both pads. All four rounds admitted
+a stable release after 16 expert insertion steps. Kept all nine classes,
+both banks, the native task and the training settings unchanged.
+
+In imagination, split empty-hand reach between approach and aligned
+closing through first contact. Count the descent remaining below the
+moving waypoint and use a half-height angular lever arm to approximate
+rim error. Keep partial guidance near the lifted grasp at a loaded
+opening when the model loses a pad. Reward opening at the aligned low
+hover and penalize moving the loaded hand during release. An intermediate
+opening hinge lost its gradient on 15/16 saturated wrong commands at
+handover. Using the closed-command hinge restored all 16. Expose the
+worst per-condition margins across the four blocks without changing the
+candidate. Recursively freeze nested endpoint constants in simulation.
+The nested-list regression raised TypeError on the baseline. Equivalent
+lists and tuples now return the same tensor.
+
+`static.py` changed aligned close preference from 0/4256 to 4256/4256
+at pre_grasp_0. `slope.py` eliminated increasing reward for worsening
+lateral, tilt and yaw errors (143/629/629 to 0/0/0 in 2100 intervals per
+axis). `audit.py` and `paired.py` found 176/176 strict increases for the
+12 states and 240/240 for all 16 on both expert interfaces. Relative
+hover and release values were 7.87556 and 9.59950 at gamma 0.99.
+Absolute expert recall stayed 166/170 with 10/17718 extra positives
+and no contact extras in 9901 frames. The actor stayed at 161/171 and
+18/23443. In `accuracy.py`, 615/1024 strict predicted grips in early
+insertion retained their exact labels, with guidance on 1009/1024.
+
+`study.py`, `terms.py` and `compare.py` paired 2240 windows including
+1312 model rollouts. After 16 expert steps the mean 16-step objective
+for stationary opening minus actor changed from -0.015082 to +0.261497.
+At pre_grasp_0 close minus open reward changed from -0.003897 to
++0.019132, but the old discounted bootstrap gap was -0.237839.
+In `feedback.py` the FP32 handover grip derivative became +0.000759
+with future commands fixed. With old policy feedback it was -0.073767,
+including -0.051212 from later off-target opening penalties. The model
+still misses releases. No retraining or GPU capture was performed.
+
+At 04:09 JST, `checks.py` results and `suite_review.py` receipts confirmed
+`uv run ruff check src tests` passed and `uv run pytest -q -m "not gpu"`
+passed 510/510 across seven disjoint groups with 21 GPU tests deselected
+and 34 warnings. The 22 sorter tests took 5298.61 s and the 14 simulation
+tests took 83.16 s. Reran the three early groups on the final code.
+Node IDs matched collection exactly. Source hashes and both CUDA exit
+checks matched in every batch. On 64 measured endpoints, eager and
+fullgraph eager-backend reward, done, action and post-state derivatives
+agreed with zero maximum absolute difference. `sha256sum -c` verified
+both models and both banks. `git diff --check` passed. Only the two
+sorter modules and the endpoint cache changed under src.

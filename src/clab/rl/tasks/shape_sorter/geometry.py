@@ -65,26 +65,48 @@ def errors(positions, rotations, base, basis):
     return offset, tilt, torch.where(period > 0, yaw, 0.0)
 
 
+def _rim_error(lateral, tilt, yaw):
+    # Approximate rim displacement using one half-height as the angular lever arm.
+    return torch.stack((lateral, task.HALF_HEIGHT * tilt, task.HALF_HEIGHT * yaw), -1).norm(dim=-1)
+
+
+def in_aperture(offset, tilt, yaw):
+    """A centred block can finish the drop from the expert's low hover."""
+    miss = _rim_error(offset[..., :2].norm(dim=-1), tilt, yaw)
+    height = offset[..., 2]
+    return (
+        (miss < task.CLEARANCE)
+        & (height >= 0)
+        & (height <= task.BASE_TOP - task.HOLE_FLOOR + task.HOVER)
+    )
+
+
 def guidance(offset, tilt, yaw):
-    """Raise a misaligned block above even the tops of previously seated neighbours."""
+    """Count both the trip to the safe waypoint and the descent still to go."""
     lateral = offset[..., :2].norm(dim=-1)
-    miss = (lateral / 0.007).square() + (tilt / 0.10).square() + (yaw / 0.10).square()
-    alignment = (1 + miss).reciprocal().square()
-    # A high block cannot improve transport by deliberately becoming misaligned
-    # to bring the target back up. Alignment has its own positive gradient.
-    lift = (task.BASE_TOP + task.HALF_HEIGHT + task.CARRY - SEAT) * (1 - alignment.detach())
-    distance = torch.stack((lateral, offset[..., 2] - lift), -1).norm(dim=-1)
-    return distance, alignment
+    miss = _rim_error(lateral, tilt, yaw)
+    # Within the physical clearance the goal stays on the floor. Outside it,
+    # raising the waypoint cannot shorten the path, even above the sorter.
+    lift = (task.BASE_TOP - task.HOLE_FLOOR + task.CARRY) * (
+        (miss - task.CLEARANCE) / (2 * task.CLEARANCE)
+    ).clamp(0, 1)
+    travel = torch.stack((lateral, offset[..., 2] - lift), -1).norm(dim=-1) + lift
+    return travel, (1 + (miss / 0.007).square()).rsqrt()
+
+
+def seat_margins(offset, tilt, yaw):
+    return {
+        "lateral": 0.007 - offset[..., :2].norm(dim=-1),
+        "depth": 0.007 - offset[..., 2].abs(),
+        "tilt": math.radians(10) - tilt,
+        "yaw": math.radians(10) - yaw.abs(),
+    }
 
 
 def seated(offset, tilt, yaw):
     """Tolerate model drift at the floor. Success also requires support and release."""
-    return (
-        (offset[..., :2].norm(dim=-1) <= 0.007)
-        & (offset[..., 2].abs() <= 0.007)
-        & (tilt <= math.radians(10))
-        & (yaw.abs() <= math.radians(10))
-    )
+    margins = seat_margins(offset, tilt, yaw)
+    return torch.stack(tuple(margins.values()), -1).amin(-1) >= 0
 
 
 @torch.no_grad()
