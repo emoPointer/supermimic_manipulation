@@ -3405,3 +3405,64 @@ fullgraph eager-backend reward, done, action and post-state derivatives
 agreed with zero maximum absolute difference. `sha256sum -c` verified
 both models and both banks. `git diff --check` passed. Only the two
 sorter modules and the endpoint cache changed under src.
+
+## 2026-12-14 04:32 JST · Drawer v6 approach and grasp handoff (CPU)
+
+Inspected `drawer_planB_v6` at iteration 4000 on base `c99c056`. Temporary
+probes and tests ran in bwrap with a private /dev, CUDA hidden and one
+thread per math library. `stock.py actor` replayed 16 held-out rows each
+from pre_grasp, approach and full_task on Warp CPU. In 320 steps per row
+the actor never closed (0/15,360 commands). Mean pre_grasp distance grew
+from 1.32 to 51.50 mm in 16 steps. `stock.py force` held position and
+closed for 16 steps, then returned control. All 16 episodes succeeded,
+as did 16/16 in `stock.py expert`. Grip-only intervention confirmed 2/16.
+
+`xray.py before` and `after` replayed the frozen 16-step BF16 objective
+and its action derivatives, with a separate FP32 sum check. Native
+bilateral contact started at step 12 and confirmation at 17. The WM
+predicted both one step early. Its terminal V was 4.083 for fixed closure
+and 0.375 for the actor. The 557-column critic audit found zero action
+gradient through the two discrete grasp witnesses. The discounted value
+contributed +0.000979 to the actor's initial vertical derivative of
++0.001102. The gripper derivative already favored closing at −0.002285.
+
+Score clipped translation toward a fixed pre-step waypoint before contact,
+charge aligned opening, and gate unconfirmed lift credit by bilateral
+grasp. An initial pressure regression led to disabling the translation
+term above 60% peak spring load. Under geometric approach guidance from
+home, choosing the nearest equivalent wrist pose led to 9/16 openings
+at handoff. Keeping the expert wrist branch gave 0/16 and 16/16 lifts.
+With only yaw commands reversed in WM replay, the count preferring the
+expert direction by reward rose from 5/16 to 11/16. Use that orientation
+for Drawer reach. The final pre_grasp vertical and gripper derivatives
+were −0.006678 and −0.007705. Real control and native milestones are
+unchanged.
+
+Append `closing_on_table` ten steps past pick_descend. In `transfer.py`,
+four more fixed close commands from step 8 and step 10 yielded 5/16 and
+16/16 confirmations after handoff. `hold.py` passed all 160 half-second
+holds on seeds 0–15. `uv run clab resets collect --task drawer --device
+cpu --seed-start 16 --num-envs 4 --per-category 4 --out "$D/validated_k10.pt"`
+passed another 40/40. Use a fresh ten-class training bank and include
+these starts in WM training. At the restored step-10 start the old WM
+predicted 5/16 lost grasps by step 16 versus 0/16 in `beyond.py`.
+
+`stages/recheck` found 33,790/33,790 positive adjacent differences
+on the two existing banks with live starts. The new bank passed 144/144
+internal comparisons. Including live starts gave 159/160 in both versions
+because seed 0 incurred a larger workspace cost at approach. Kept the
+safety cost. `physical.py` found identical candidates on 27,788 transitions
+and zero reward change on 10,018 transitions after confirmation or lift.
+Dynamic candidate recall was 374/377 with 21/27,411 false positives.
+Clearance excluded three native positives. The existing speed tolerances
+explained all 21 extras. No production collection, training or autonomous
+success estimate for a new policy.
+
+Four focused regressions failed before their corresponding changes.
+`uv run ruff check src tests` passed. `uv run pytest -q -m "not gpu"
+tests/test_drawer_rl.py` passed 33/33. Five disjoint batches of
+`uv run pytest -q -m "not gpu"` passed 511/511 with 31 warnings and
+21 GPU exclusions. `verify_suite.py` matched the final node IDs exactly.
+All five batches asserted CUDA uninitialized. `graph_check.py` matched
+eager and full-graph CPU rewards, terminal flags and both gradients on
+64 endpoints. SHA-256 matched for the checkpoint and both input banks.

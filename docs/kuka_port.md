@@ -232,6 +232,17 @@ that half by the near and far reach kernels on each pad's remaining travel, half
 the excess opening above the loaded band. A smaller opening earns no further
 credit once the band is reached. Score the close command through the first
 predicted grasp so the following step's hold cost takes over without a gap.
+Score the approach against the expert wrist orientation. Exchanging the jaws
+by a half turn preserves the pinch but changes the posture for the handoff to carry.
+An empty hand in stage 0 also pays 0.2/s for commanding open while aligned,
+matching the cost of premature closing beyond 40 mm. Score the reduction in
+distance to the pre-step waypoint requested by the clipped relative translation,
+in units of the position scale, clamped to ±1 at 0.2/s. Once aligned, aim
+directly at the grasp pose. This gives a retreat or overshoot an immediate
+cost even before the arm responds. Disable this displacement term when the
+pre-step peak spring load exceeds 60%. Before confirmation, multiply lift
+progress by the predicted bilateral grasp. Keep all six contact samples for
+confirmation and the 40 mm lift for entry into stage 1.
 Stage 1 splits placement credit equally between
 the pod and TCP. The TCP target retains up to 60 mm carry height as lateral error grows.
 For a seated pod, the imagined grasp ends above the nominal 48.6 mm width. Keep the
@@ -360,8 +371,14 @@ Append `lowering_into_open_drawer` at the midpoint of `place_lower` with the sam
 hold as the hover, then `releasing_in_open_drawer` two open commands past the end of
 `place_lower`. The latter hold continues opening in stage 1 with the pod inside the open
 tray and between the pads. Require bilateral contact or a positive native release count.
-Both rows retain the measured gripper target and all process fields. Collect a new training
-bank for these starts. Evaluation can keep the original seven-category bank.
+Append `closing_on_table` last (category 10), ten close commands after `pick_descend`.
+This starts before contact, about seven steps from confirmation in a 16-step rollout.
+The restored tendon target is partway through its stroke and the saved goal is closed.
+Require zero initial grasp count, the stationary pod between the pads in stage 0,
+and confirmed bilateral contact by the end of the 0.5 s hold. Retain the measured
+gripper target and process fields for every category. Collect a fresh ten-category
+training bank to include this start. Existing seven- and nine-category banks keep
+their indices and remain usable for evaluation.
 
 Grasp points and goals for `reaching` / `transport` come from each task's expert (`grasp(ctx)`, `goal(ctx)`), so
 the dense rewards point where the scripted expert goes. For the articulated tasks `transport` becomes progress of

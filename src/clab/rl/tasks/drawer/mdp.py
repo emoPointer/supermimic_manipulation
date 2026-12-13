@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import torch
 
 from clab.cell.control import POLICY_DT
+from clab.control.arm import rotation_vector
 from clab.rl.kinematics import IiwaKinematics, spring_load
 from clab.rl.kuka_mdp import (
     _ANALYTIC_FIELDS,
@@ -25,7 +26,7 @@ from clab.rl.kuka_mdp import (
     actor_frame,
     six_to_matrix,
 )
-from clab.rl.task_geometry import imagined_grasp_angle, straight_through_gate
+from clab.rl.task_geometry import straight_through_gate
 from clab.rl.tasks.drawer import geometry as geo
 from clab.tasks.drawer import task as native
 
@@ -34,6 +35,16 @@ _MODEL = _PREDICTED + _ANALYTIC_FIELDS
 _PROCESS = tuple((key, 1) for key in geo.PROCESS_FIELDS)
 _HORIZON = round(native.TASK.horizon_s / POLICY_DT)
 _CLOSE_DISTANCE = 0.025
+
+
+def _pick_waypoint(tcp, rotation, grasp, grasp_rotation):
+    xy = (tcp[:, :2] - grasp[:, :2]).norm(dim=-1)
+    # A half turn swaps the pads but puts the arm outside the expert carry
+    # postures. Keep the same wrist orientation from approach through lift.
+    angle = rotation_vector(grasp_rotation @ rotation.mT).norm(dim=-1)
+    lift = 0.08 * (1 - torch.exp(-((xy / 0.04).square() + (angle / 0.35).square())))
+    target = grasp + torch.stack((torch.zeros_like(lift), torch.zeros_like(lift), lift), -1)
+    return target, lift, angle
 
 
 def _panel_reach(tcp, end, stage):
@@ -334,10 +345,7 @@ class DrawerMDP(KukaMDP):
         stage = self.state.get(s1, "stage").squeeze(-1)
         tcp_p, tcp_R = tcp
         grasp, grasp_R = geo.drawer_grasp_pose(end.pod, end.fixture_rotation)
-        xy = (tcp_p[:, :2] - grasp[:, :2]).norm(dim=-1)
-        angle = imagined_grasp_angle(tcp_R, grasp_R)
-        lift = 0.08 * (1 - torch.exp(-((xy / 0.04).square() + (angle / 0.35).square())))
-        target = grasp + torch.stack((torch.zeros_like(lift), torch.zeros_like(lift), lift), -1)
+        target, lift, angle = _pick_waypoint(tcp_p, tcp_R, grasp, grasp_R)
         # Include the remaining descent at both moving waypoints. Otherwise
         # drifting sideways raises the waypoint towards the hand and earns credit.
         distances = torch.stack(((tcp_p - target).norm(dim=-1) + lift, 0.15 * angle), -1)
@@ -354,6 +362,10 @@ class DrawerMDP(KukaMDP):
         progress = geo.stage_progress(
             stage, end.pod[:, 2], self.state.get(s1, "pod_z0").squeeze(-1), end.pod, goal, end.slide
         )
+        # A displaced pod can rise before either pad has touched it. Give
+        # credit for lifting through the grasp proxy, without waiting for
+        # six consecutive samples or changing the native confirmation rule.
+        progress = torch.where(~seen, end.held * progress, progress)
         # In a held descent the model tracks the TCP much better than the pod.
         # Share the placement credit, keeping the expert hover height during carry.
         lateral = (tcp_p[:, :2] - goal[:, :2]).norm(dim=-1)
@@ -385,11 +397,15 @@ class DrawerMDP(KukaMDP):
             was_alive = ~self.state.get(s, "failed").squeeze(-1).bool()
             outside = pre_held * was_alive * ((previous == 0) | ((previous == 1) & ~seated.bool()))
             inside = was_alive * (previous == 1) * seated
-            pre_tcp, _ = IiwaKinematics.tcp_from_frames(frames)
-            pre_grasp, _ = geo.drawer_grasp_pose(pre_pod, end.fixture_rotation)
+            pre_tcp, pre_R = IiwaKinematics.tcp_from_frames(frames)
+            pre_grasp, pre_grasp_R = geo.drawer_grasp_pose(pre_pod, end.fixture_rotation)
             pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
             aligned = pre_between & (pre_distance < _CLOSE_DISTANCE)
-            approach = was_alive & (previous == 0) & (pre_held == 0) & (pre_distance > 0.04)
+            empty = was_alive & (previous == 0) & (pre_held == 0)
+            approach = empty & (pre_distance > 0.04)
+            waypoint, _, _ = _pick_waypoint(pre_tcp, pre_R, pre_grasp, pre_grasp_R)
+            aim = torch.where(aligned[:, None], pre_grasp, waypoint)
+            offset = (pre_tcp - aim) / self.cfg.position_scale
             withdrawing = was_alive & (previous == 2) & (pre_distance < 0.04)
 
             # The predicted endpoint can miss the first contact spike. Charge
@@ -413,8 +429,13 @@ class DrawerMDP(KukaMDP):
         grip_credit = 0.5 + 0.5 * aligned * (1 - command_open) * self._reach(pad_travel)
         reach = torch.where(acquiring, reach * grip_credit, reach)
 
-        # Only the clipped translation reaches the controller.
-        into_load = (direction * a[:, :3].clamp(-1, 1)).sum(-1).relu()
+        # Score the requested displacement against the same fixed target
+        # before and after the command. Once aligned, retreat and overshoot
+        # both lose credit, even before the impedance controller responds.
+        step = a[:, :3].clamp(-1, 1)
+        # Never trade extra spring pressure for a closer command target.
+        advance = (pressure == 0) * (offset.norm(dim=-1) - (offset + step).norm(dim=-1))
+        into_load = (direction * step).sum(-1).relu()
         # Pay opening beyond the loaded band, with a derivative from the first
         # decompression of the pads. Later stages retain the completed release credit.
         low, high = geo.HELD_BAND[0], geo.POD_WIDTH
@@ -429,6 +450,7 @@ class DrawerMDP(KukaMDP):
             - self.outside_release_penalty * outside * command_open
             - self.inside_hold_cost * (inside + withdrawing) * self._commands_closed(a)
             - 0.2 * approach * self._commands_closed(a)
+            + 0.2 * empty * (advance.clamp(-1, 1) - aligned * command_open)
             - 0.5 * pressure * into_load.square()
         )
 

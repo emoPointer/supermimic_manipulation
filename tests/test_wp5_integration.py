@@ -44,7 +44,7 @@ def test_reset_cli_and_bank_categories(capsys):
         args = parser.parse_args(["--task", task, "--per-category", "1", "--out", "bank.pt"])
         assert args.task == task
         categories = categories_for(task)
-        assert len(categories) == {"drawer": 9, "square": 6}.get(task, 5)
+        assert len(categories) == {"drawer": 10, "square": 6}.get(task, 5)
         assert list(categories).index("approach") == list(categories).index("pre_grasp") - 1
         assert categories["approach"] == Category(
             "pick_approach", "approach", alternate_midpoint="pick_descend"

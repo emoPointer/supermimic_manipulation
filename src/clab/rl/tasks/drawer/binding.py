@@ -13,6 +13,7 @@ from mjlab.managers.observation_manager import ObservationTermCfg
 from mjlab.utils.noise.noise_cfg import UniformNoiseCfg
 
 from clab.control.actions import arm_term
+from clab.env.make import success_steps
 from clab.env.task import robot_touches
 from clab.rl import terms
 from clab.rl.adapter import KukaAdapter, capture_state
@@ -38,6 +39,9 @@ RESET_CATEGORIES = {
     # Two opening commands bring release within the horizon while keeping the
     # ten-step validation hold clear of the pod's impact with the drawer floor.
     "releasing_in_open_drawer": Category("place_lower", "releasing_inside", after_steps=2),
+    # The first bilateral sample precedes confirmation by five ticks. Start
+    # before contact so the policy must finish closing without that witness.
+    "closing_on_table": Category("pick_descend", "closing_on_table", after_steps=10),
 }
 HALF_CLOSED_SLIDE = 0.07  # First crossing in push, in metres along housing x.
 CONTACT_CAPACITY = (64, 224)
@@ -45,6 +49,7 @@ VALIDATION_NOTES = {
     "approach": "Open hand approaching a stationary object without robot contact.",
     "live": "Native random layout, stage 0, measured pod_z0 and all other witnesses zero.",
     "pre_grasp": "Stage 0, open pads straddle the resting pod before close.",
+    "closing_on_table": "Ten close commands in, then confirm bilateral contact during the hold.",
     "grasped_on_table": "Stage 0, preserve the stable two-finger count, confirmation and pod_z0.",
     "grasped_in_air": "Stage 1, lift witnessed, bilateral grasp maintained above the table.",
     "held_above_open_drawer": "Stage 1, bilateral grasp maintained over the drawer footprint.",
@@ -126,6 +131,24 @@ def category_ok(env, category, contacts, start):
                 (arm.tcp_pose()[0] - pod - pod.new_tensor((0, 0, native.GRASP_Z))).norm(dim=-1)
                 < 0.03
             )
+        )
+    if checking == "closing_on_table":
+        arm = arm_term(env)
+        target = arm._gripper_target[:, 0]
+        partial = (target > arm.cfg.gripper_open) & (target < arm.cfg.gripper_closed)
+        # A restored hold starts at tick zero. The pod must stay on the
+        # table while the saved target keeps advancing toward full closure.
+        tick = env.episode_length_buf
+        return (
+            (proc.stage == 0)
+            & ~proc.failed
+            & opened
+            & between
+            & ((pod - start).norm(dim=-1) < DRIFT_LIMIT)
+            & ((pod[:, 2] - proc.pod_z0).abs() < DRIFT_LIMIT)
+            & (arm._gripper_goal[:, 0] == arm.cfg.gripper_closed)
+            & ((tick > 0) | (partial & ~proc.confirmed & (proc.grasp_count == 0)))
+            & ((tick < success_steps()) | (proc.confirmed & (contacts.touches == 3)))
         )
     grasped = between & (contacts.touches == 3) & proc.confirmed & ~proc.failed & opened
     if checking == "grasped_on_table":

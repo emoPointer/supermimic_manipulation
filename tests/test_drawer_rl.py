@@ -311,7 +311,7 @@ def test_release_reset_preserves_bank_order_and_requires_a_live_release(monkeypa
     assert list(categories) == [
         "grasped_on_table", "grasped_in_air", "held_above_open_drawer",
         "released_in_open_drawer", "partly_closed", "approach", "pre_grasp",
-        "lowering_into_open_drawer", "releasing_in_open_drawer",
+        "lowering_into_open_drawer", "releasing_in_open_drawer", "closing_on_table",
     ]
     assert categories["lowering_into_open_drawer"] == Category(
         "place_lower", "held_over_opening", midpoint=True
@@ -344,6 +344,57 @@ def test_release_reset_preserves_bank_order_and_requires_a_live_release(monkeypa
     contacts = SimpleNamespace(pad_ids=[0, 1, 2, 3], touches=torch.tensor([3, 0, 0, 3, 3, 3, 3]))
     ok = binding.category_ok(env, release, contacts, pod)
     assert ok.tolist() == [True, True, False, False, False, False, False]
+
+
+def test_closing_reset_requires_partial_stroke_then_confirmed_contact(monkeypatch):
+    from clab.env.make import success_steps
+    from clab.rl.reset_categories import Category
+    from clab.rl.tasks.drawer import binding
+
+    closing = binding.RESET_CATEGORIES["closing_on_table"]
+    assert closing == Category("pick_descend", "closing_on_table", after_steps=10)
+    n = 8
+    pod = torch.tensor([[0.4, 0.0, 0.023]]).repeat(n, 1)
+    pads = pod[:, None].repeat(1, 4, 1)
+    pads[:, :2, 1] -= 0.03
+    pads[:, 2:, 1] += 0.03
+    pads[4, :, 1] += 0.08
+    env = SimpleNamespace(
+        extras={}, num_envs=n, device="cpu", episode_length_buf=torch.zeros(n, dtype=torch.long),
+        scene={"pod": SimpleNamespace(data=SimpleNamespace(root_link_pos_w=pod))},
+        sim=SimpleNamespace(data=SimpleNamespace(geom_xpos=pads)),
+    )
+    arm = SimpleNamespace(
+        _gripper_goal=torch.full((n, 1), 0.8), _gripper_target=torch.full((n, 1), 0.4),
+        cfg=SimpleNamespace(gripper_open=0.0, gripper_closed=0.8),
+    )
+    arm._gripper_goal[1] = 0.0
+    arm._gripper_target[2] = 0.0
+    arm._gripper_target[3] = 0.8
+    monkeypatch.setattr(binding, "arm_term", lambda env: arm)
+    monkeypatch.setattr(native, "_pod_in_housing", lambda env: (pod, pod[:, 0]))
+    proc = native.process(env)
+    proc.pod_z0.copy_(pod[:, 2])
+    proc.failed[5] = True
+    proc.grasp_count[6] = 1
+    start = pod.clone()
+    start[7, 0] += 0.006
+    contacts = SimpleNamespace(pad_ids=[0, 1, 2, 3], touches=torch.zeros(n, dtype=torch.long))
+
+    def valid():
+        return binding.category_ok(env, closing, contacts, start)
+
+    assert valid().tolist() == [True] + [False] * 7
+    env.episode_length_buf.fill_(success_steps() - 1)
+    assert valid()[0]
+    env.episode_length_buf.add_(1)
+    contacts.touches.fill_(3)
+    assert not valid()[0]
+    proc.confirmed.fill_(True)
+    proc.grasp_count.fill_(native.GRASP_STEPS)
+    assert valid()[0]
+    contacts.touches[0] = 1
+    assert not valid()[0]
 
 
 def test_native_frame_and_exactly_one_predicate_call(record_property):
@@ -726,9 +777,65 @@ def test_first_predicted_contact_keeps_the_close_gradient(mdp):
     assert slope[0, 6] < 0
 
 
+def test_drawer_approach_keeps_the_expert_wrist_branch(mdp):
+    # Swapping the jaws preserves the pinch but changes the arm posture
+    # handed to the carry policy. Correct even errors beyond a quarter turn.
+    s, c = _states(mdp, 3)
+    g = mdp.state.get
+    g(s, "object_position").copy_(s.new_tensor((0.45, 0, 0.10)))
+    end = mdp._endpoint(s, c, IiwaKinematics.frames(g(s, "arm_q")))
+    target, rot = geometry.drawer_grasp_pose(end.pod, end.fixture_rotation)
+    yaw = s.new_tensor([0, 1.8, torch.pi], requires_grad=True)
+    a = s.new_zeros(3, 7)
+    a[:, 6] = 1
+    pose = target + s.new_tensor([0, 0, 0.08]), rotation_z(yaw) @ rot
+    r = mdp._shaping(s, a, s, pose, end)
+    (slope,) = torch.autograd.grad(r.sum(), yaw)
+    assert r[0] > r[1] > r[2]
+    assert slope.isfinite().all() and slope[1] < 0
+
+
+def test_empty_hand_aims_at_pod_before_contact_and_stops_at_target(mdp):
+    # The 4k actor starts aligned but commands +z with open pads. Freeze
+    # the endpoint to isolate feedback available before the arm responds.
+    s, c = _states(mdp, 5)
+    g = mdp.state.get
+    p, _ = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    pod = g(s, "object_position")
+    pod.copy_(p)
+    pod[:, 2] -= native.GRASP_Z + s.new_tensor([0, 0, 0, 0.01, 0.01])
+    g(s, "pod_z0").copy_(pod[:, 2:])
+    a = s.new_zeros(5, 7)
+    a[:, 2] = s.new_tensor([0.6, 0, 0, -0.25, -0.8])
+    a[:, 6] = s.new_tensor([1.05, 1.05, -1, -1, -1])
+    r = mdp._task_reward(s, a.requires_grad_(), s, c)
+    (grad,) = torch.autograd.grad(r.sum(), a)
+    assert r[0] < r[1] < r[2]
+    assert grad[0, 2] < 0 and grad[3, 2] < 0 < grad[4, 2]
+    assert grad[0, 6] < -0.005
+
+
+def test_unheld_pod_height_is_not_lift_progress(mdp):
+    # Vary the table reference only. A knock or a WM height drift must
+    # not earn lift credit when the fingers are still open.
+    s, c = _states(mdp, 2)
+    g = mdp.state.get
+    p, _ = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    pod = g(s, "object_position")
+    pod.copy_(p - s.new_tensor((0, 0, native.GRASP_Z)))
+    g(s, "pod_z0").copy_(pod[:, 2:])
+    g(s, "pod_z0")[1] -= 0.02
+    a = s.new_zeros(2, 7)
+    a[:, 6] = -1
+    r = mdp._task_reward(s, a, s, c)
+    torch.testing.assert_close(r[0], r[1], atol=0, rtol=0)
+
+
 def test_loaded_spring_discourages_only_further_pressure(mdp):
     s, c = _states(mdp, 6)
     g = mdp.state.get
+    # Isolate the pressure cost from the pre-grasp command target.
+    g(s, "stage").fill_(2)
     g(s, "setpoint_position")[:, 0] += 0.006
     # Joint 1 reaches its spring cap at 30 mrad. The first four rows are at 80% load.
     g(s, "q_des")[:4, 0] += 0.024
@@ -740,6 +847,15 @@ def test_loaded_spring_discourages_only_further_pressure(mdp):
     assert da[0, 0] == 0 and da[2, 0] < 0
     assert torch.equal(shaped[3:], shaped[3].expand(3))
     assert torch.all(da[3:, 0] == 0)
+
+    # Even when the grasp target is ahead, pressure must win over approach.
+    g(s, "stage").zero_()
+    p, _ = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    g(s, "object_position").copy_(p + s.new_tensor([0.015, 0, -native.GRASP_Z]))
+    shaped = mdp._task_reward(s, a, s, c)
+    (da,) = torch.autograd.grad(shaped.sum(), a)
+    assert shaped[0] == shaped[1] < shaped[2] < shaped[3]
+    assert da[0, 0] == da[3, 0] == 0 and da[2, 0] < 0 < da[4, 0]
 
 
 def test_panel_push_then_retreat_after_closing(mdp, record_property):
