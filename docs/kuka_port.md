@@ -223,8 +223,14 @@ Banana and shelf place allow a 15 mm landing gap with a 10 mm sigmoid width. Sup
 an open command in the drop zone. Drawer pays 0.25/s while alive from seating in stage 1 through stages 2–3.
 These credits keep a closed grasp rewarding across the boundary while the fingers take time to open.
 
-Drawer splits stage 1 placement credit equally between the pod and TCP. The TCP target
-retains up to 60 mm carry height as lateral error grows. Charge opening while held
+Drawer counts the remaining descent in the distance via each raised waypoint, both
+before grasp and during placement. This prevents a lateral error from bringing the
+waypoint closer and earning more credit. Before contact, reserve the last quarter of
+empty-hand reach for a close command when the pod is between the pads and the TCP
+is within 5 mm of the grasp point. Stage 1 splits placement credit equally between
+the pod and TCP. The TCP target retains up to 60 mm carry height as lateral error grows.
+For a seated pod, the imagined grasp ends above the nominal 48.6 mm width. Keep the
+extra 2 mm tilt allowance during carry. Charge opening while held
 until the pod is inside, then charge closing through the first 40 mm of withdrawal
 from the grasp pose. In stage 2 the TCP approaches a waypoint 110 mm above the housing
 origin before descending outside the rim. Its target moves from 20 mm in front of the
@@ -342,6 +348,15 @@ Square banks store `approach`, `pre_grasp`, `grasped_on_table`, `grasped_in_air`
 During the 0.5 s hold, `threaded` requires both pads on the handle, native threading geometry
 and a nut centre within 5 mm of the expert release height (−17 mm in the peg frame).
 Evaluation uses the categories stored in the bank, so older five-category banks remain valid.
+
+Drawer preserves the first seven bank entries in order (`grasped_on_table`, `grasped_in_air`,
+`held_above_open_drawer`, `released_in_open_drawer`, `partly_closed`, `approach`, `pre_grasp`).
+Append `lowering_into_open_drawer` at the midpoint of `place_lower` with the same bilateral
+hold as the hover, then `releasing_in_open_drawer` two open commands past the end of
+`place_lower`. The latter hold continues opening in stage 1 with the pod inside the open
+tray and between the pads. Require bilateral contact or a positive native release count.
+Both rows retain the measured gripper target and all process fields. Collect a new training
+bank for these starts. Evaluation can keep the original seven-category bank.
 
 Grasp points and goals for `reaching` / `transport` come from each task's expert (`grasp(ctx)`, `goal(ctx)`), so
 the dense rewards point where the scripted expert goes. For the articulated tasks `transport` becomes progress of

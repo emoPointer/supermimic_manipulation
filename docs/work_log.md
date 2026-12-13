@@ -3118,3 +3118,55 @@ passed 93 tests with 2 warnings in 4572.19 s.
 At 07:47 JST `uv run pytest -q -m "not gpu"` finished with 470 passed,
 21 deselected and 41 warnings in 8901.24 s. Both pytest processes
 confirmed `torch.cuda.is_initialized() == False` at exit.
+
+## 2026-12-13 11:21 JST · Drawer v4 descent and release (CPU)
+
+On 7ab37e7, `funnel/funnel.py 4000` and `6000` replayed 16 held-out T3
+starts and eight each from T0–T2 per checkpoint with MuJoCo FP64 and hard
+stops. Before failure, neither policy seated the pod or opened at T3. At
+16 steps TCP descent averaged +1.25 / −43.61 mm. The 14 / 6 failures lost
+bilateral contact outside the tray in stage 1. Hard stops were 0 / 13.
+All 16 T1 lifts crossed into stage 1 in 11–13 steps.
+
+Temporary `real.py`, `pairscore.py before` and `after` compared the same
+16 commands, γ=0.99. Expert vs hold J on real states was 2.436 vs 2.342
+and 2.761 vs 2.629. Both WMs missed all 16 seats. Their expert vs hold J
+was 0.634 vs 2.229 and 0.547 vs 2.469. Predicted finger gaps were 9.32 /
+6.51 mm vs 39.43 mm measured. The frozen high-start ranking persists.
+T3 to stage 2 took 32–36 steps. Append the lowering midpoint and the
+second opening step in Drawer only. End-of-lower resets took up to 17
+steps to release. A four-step delay failed penetration checks on all four
+rows. Keep the original hold, native process and physical thresholds.
+
+In Drawer imagination, count remaining descent at both moving waypoints,
+reserve 25% of empty reach for closing within 5 mm between pads, and drop
+the carry tilt allowance from the seated width. Wrong lateral slopes fell
+from 16/16 to 0/16 at T3 and 8/8 to 0/8 on approach. In continuous expert
+windows starting two commands into opening, 16-step WM stage 2 rose from
+0/16 to 13/16 and 16/16. J rose 6.130 → 6.572 and 6.804 → 7.336.
+`expert/score.py after` on four complete native successes gave 50/50
+positive steps and 0/800 contact false positives. Three extra no-contact
+positives remain under the existing imagined speed limits.
+
+Ran all commands in bwrap with private devices, CUDA hidden and one
+OpenMP and OpenBLAS thread each. `uv run clab resets collect --task
+drawer --num-envs 4 --per-category 4 --device cpu --out "$D/validated.pt"`
+passed 36/36 holds on seeds 0–3 (405.69 s). `verify_bank.py mj` from the
+new release rows reached stage 2 in 15/15/15/15 steps opening and
+14/14/15/15 with +1 mm z. Both WMs changed from 17 to 16 on all eight.
+`verify_bank.py warp` gave identical release timings. Opening prematurely
+at the midpoint failed on 8/8 MuJoCo and 7/8 Warp trials, while both
+frozen WMs overvalued it. Continuing the expert from that midpoint
+reached stage 2 in 26–27 steps on both real backends. Recheck this gap
+after training. `compat.py` restored matching qpos and process fields
+for 14/14 original bank rows and ran both actors. Use a new nine-category
+training bank and fresh WM pretraining for v5. No production collection
+or training was run.
+
+`uv run ruff check src tests` passed. With `PYTEST_ADDOPTS="-m 'not gpu'"`,
+`uv run pytest -q tests/test_drawer_rl.py tests/test_reward_gradients.py
+tests/test_kuka_mdp.py` gave 126 passed, 5 GPU cases deselected and
+13 warnings in 30.95 s. `uv run pytest -q
+tests/test_wp5_integration.py::test_reset_cli_and_bank_categories`
+passed in 3.22 s. Both pytest exits printed
+`torch.cuda.is_initialized() = False`.

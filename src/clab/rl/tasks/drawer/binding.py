@@ -33,6 +33,11 @@ RESET_CATEGORIES = {
     "partly_closed": Category("push", "partly_closed", hinge_midpoint=True),
     "approach": Category("pick_approach", "approach", alternate_midpoint="pick_descend"),
     "pre_grasp": Category("pick_descend", "pregrasp"),
+    # T3 to the release snapshot spans 17–21 steps on the held-out descents.
+    "lowering_into_open_drawer": Category("place_lower", "held_over_opening", midpoint=True),
+    # Two opening commands bring release within the horizon while keeping the
+    # ten-step validation hold clear of the pod's impact with the drawer floor.
+    "releasing_in_open_drawer": Category("place_lower", "releasing_inside", after_steps=2),
 }
 HALF_CLOSED_SLIDE = 0.07  # First crossing in push, in metres along housing x.
 CONTACT_CAPACITY = (64, 224)
@@ -43,6 +48,8 @@ VALIDATION_NOTES = {
     "grasped_on_table": "Stage 0, preserve the stable two-finger count, confirmation and pod_z0.",
     "grasped_in_air": "Stage 1, lift witnessed, bilateral grasp maintained above the table.",
     "held_above_open_drawer": "Stage 1, bilateral grasp maintained over the drawer footprint.",
+    "lowering_into_open_drawer": "Stage 1, halfway down with bilateral contact over the open tray.",
+    "releasing_in_open_drawer": "Stage 1, opening around the seated pod in the open tray.",
     "released_in_open_drawer": "Stage 2, pod inside and released; preserve measured close_q and pushed.",
     "partly_closed": "Stage 2, push contact witnessed and slide crossed 0.07 m; preserve close_q and pushed.",
 }
@@ -126,6 +133,20 @@ def category_ok(env, category, contacts, start):
     held = grasped & (proc.stage == 1) & (pod[:, 2] >= start[:, 2] - DRIFT_LIMIT)
     if checking == "held_over_opening":
         return held & over
+    if checking == "releasing_inside":
+        # The hold continues opening. After bilateral contact ends, require
+        # the native release witness instead of insisting on both pads.
+        arm = arm_term(env)
+        return (
+            (proc.stage == 1)
+            & proc.confirmed
+            & ~proc.failed
+            & opened
+            & inside
+            & between
+            & (arm._gripper_goal[:, 0] == arm.cfg.gripper_open)
+            & ((contacts.touches == 3) | (proc.release_count > 0))
+        )
     return held & (pod[:, 2] - proc.pod_z0 >= native.MIN_POD_LIFT)
 
 

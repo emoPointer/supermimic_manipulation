@@ -6,6 +6,7 @@ in iiwa_link_0, rotations use radians, and a tick is 50 ms.
 """
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -302,6 +303,49 @@ def test_delayed_release_penalizes_the_applied_command(mdp):
     torch.testing.assert_close(latest_frame[:, 9:16], issued, atol=0, rtol=0)
 
 
+def test_release_reset_preserves_bank_order_and_requires_a_live_release(monkeypatch):
+    from clab.rl.reset_categories import Category
+    from clab.rl.tasks.drawer import binding
+
+    categories = binding.RESET_CATEGORIES
+    assert list(categories) == [
+        "grasped_on_table", "grasped_in_air", "held_above_open_drawer",
+        "released_in_open_drawer", "partly_closed", "approach", "pre_grasp",
+        "lowering_into_open_drawer", "releasing_in_open_drawer",
+    ]
+    assert categories["lowering_into_open_drawer"] == Category(
+        "place_lower", "held_over_opening", midpoint=True
+    )
+    release = categories["releasing_in_open_drawer"]
+    assert release == Category("place_lower", "releasing_inside", after_steps=2)
+
+    # The ten-step hold spans both bilateral contact and the first free samples.
+    n = 7
+    pod = torch.tensor([[native.INITIAL_SLIDE, 0.0, 0.036]]).repeat(n, 1)
+    pod[3, 2] = 0.08
+    pads = pod[:, None, :].repeat(1, 4, 1)
+    pads[:, :2, 1] -= 0.02
+    pads[:, 2:, 1] += 0.02
+    env = SimpleNamespace(
+        extras={}, num_envs=n, device="cpu",
+        scene={"pod": SimpleNamespace(data=SimpleNamespace(root_link_pos_w=pod))},
+        sim=SimpleNamespace(data=SimpleNamespace(geom_xpos=pads)),
+    )
+    arm = SimpleNamespace(_gripper_goal=torch.zeros(n, 1), cfg=SimpleNamespace(gripper_open=0.0))
+    arm._gripper_goal[6] = 0.8
+    monkeypatch.setattr(binding, "arm_term", lambda env: arm)
+    monkeypatch.setattr(native, "_pod_in_housing", lambda env: (pod, pod[:, 0]))
+    proc = native.process(env)
+    proc.stage.fill_(1)
+    proc.confirmed.fill_(True)
+    proc.release_count[1] = 1
+    proc.failed[4] = True
+    proc.stage[5] = 2
+    contacts = SimpleNamespace(pad_ids=[0, 1, 2, 3], touches=torch.tensor([3, 0, 0, 3, 3, 3, 3]))
+    ok = binding.category_ok(env, release, contacts, pod)
+    assert ok.tolist() == [True, True, False, False, False, False, False]
+
+
 def test_native_frame_and_exactly_one_predicate_call(record_property):
     from clab.rl.tasks.drawer.binding import RESET_CATEGORIES, DrawerAdapter
 
@@ -579,6 +623,44 @@ def test_descent_release_withdrawal_and_push_path(mdp):
     assert torch.all(ds[3:] < 0)
 
 
+@pytest.mark.parametrize("stage", [0, 1])
+def test_alignment_above_grasp_and_tray_improves_reward(mdp, stage):
+    # A sideways error raises the intermediate waypoint. Counting only the
+    # distance to that waypoint used to reward drifting away from the target.
+    s, c = _states(mdp, 3)
+    g = mdp.state.get
+    g(s, "stage").fill_(stage)
+    g(s, "object_position").copy_(s.new_tensor((0.45, 0, 0.10)))
+    end = mdp._endpoint(s, c, IiwaKinematics.frames(g(s, "arm_q")))
+    target, rot = geometry.drawer_grasp_pose(end.pod, end.fixture_rotation)
+    if stage == 1:
+        goal = geometry.drawer_goal(end.fixture, end.fixture_rotation, end.slide)
+        target, rot = geometry.drawer_grasp_pose(goal, end.fixture_rotation)
+    offset = s.new_tensor([[0, 0, 0.08], [0.01, 0, 0.08], [0.02, 0, 0.08]], requires_grad=True)
+    a = s.new_zeros(3, 7)
+    a[:, 6] = 1 if stage == 0 else -1
+    reward = mdp._shaping(s, a, s, (target + offset, rot), end)
+    (grad,) = torch.autograd.grad(reward.sum(), offset)
+    assert reward[0] > reward[1] > reward[2]
+    assert (grad[1:, 0] < 0).all() and (grad[:, 2] < 0).all()
+
+
+def test_pregrasp_prefers_closing_before_contact(mdp):
+    s, c = _states(mdp, 3)
+    g = mdp.state.get
+    tcp, _ = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    pod = g(s, "object_position")
+    pod.copy_(tcp - s.new_tensor((0, 0, native.GRASP_Z)))
+    pod[2, 2] -= 0.08
+    g(s, "pod_z0").copy_(pod[:, 2:])
+    a = s.new_zeros(3, 7)
+    a[:, 6] = s.new_tensor([1.5, -0.5, -0.5])
+    reward = mdp._task_reward(s, a.requires_grad_(), s, c)
+    (grad,) = torch.autograd.grad(reward.sum(), a)
+    assert reward[1] > reward[0]
+    assert (grad[:2, 6] < 0).all() and grad[2, 6] > 0
+
+
 def test_loaded_spring_discourages_only_further_pressure(mdp):
     s, c = _states(mdp, 6)
     g = mdp.state.get
@@ -853,6 +935,15 @@ def test_stage_crossing_and_release_reward(mdp):
     end = mdp._endpoint(poses, below_c, IiwaKinematics.frames(g(poses, "arm_q")))
     assert end.held.tolist() == [1, 1, 0]
     assert end.inside.tolist() == [0, 1, 1]
+    # A 49.7 mm aperture can still carry a tilted pod. Once seated, it
+    # should already count towards the six consecutive release samples.
+    opening = poses[:2].clone()
+    g(opening, "gripper_q").copy_(state.new_tensor((0.36, 0, 0.36, -0.36) * 2))
+    frames = IiwaKinematics.frames(g(opening, "arm_q"))
+    at_rim = mdp._endpoint(opening, below_c, frames)
+    assert (at_rim.opening > geometry.POD_WIDTH).all()
+    assert (at_rim.opening < geometry.HELD_BAND[1]).all()
+    assert at_rim.held.tolist() == [1, 0]
     check_placement_rewards(mdp, above, lifted, released, below_c, below_c, below_c)
 
     # The endpoint earns placement immediately. The command cost starts one tick later.

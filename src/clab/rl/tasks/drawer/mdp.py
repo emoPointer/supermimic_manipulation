@@ -228,6 +228,9 @@ class DrawerMDP(KukaMDP):
             *IiwaKinematics.flange_from_frames(frames), self.state.get(s, "gripper_q")
         )
         held, opening, between = self._pod_grasp(pod, pod_R, hand)
+        # Allow tilt during carry. Once seated, the extra 2 mm would count
+        # an open hand as still holding for another release sample.
+        held = held * (~inside.bool() | (opening <= geo.POD_WIDTH))
         return _Endpoint(
             pod, pod_R, fixture, fixture_R, slide, inside, held, opening, between, hand.collision_boxes()
         )
@@ -329,7 +332,9 @@ class DrawerMDP(KukaMDP):
         angle = imagined_grasp_angle(tcp_R, grasp_R)
         lift = 0.08 * (1 - torch.exp(-((xy / 0.04).square() + (angle / 0.35).square())))
         target = grasp + torch.stack((torch.zeros_like(lift), torch.zeros_like(lift), lift), -1)
-        distances = torch.stack(((tcp_p - target).norm(dim=-1), 0.15 * angle), -1)
+        # Include the remaining descent at both moving waypoints. Otherwise
+        # drifting sideways raises the waypoint towards the hand and earns credit.
+        distances = torch.stack(((tcp_p - target).norm(dim=-1) + lift, 0.15 * angle), -1)
         near = 1 - torch.tanh(distances / 0.10)
         far = 1 - torch.tanh(distances / self.far_reaching_scale)
         grasp_reach = (near + far).mean(-1) * 0.5
@@ -350,7 +355,8 @@ class DrawerMDP(KukaMDP):
         lateral = (tcp_p[:, :2] - goal[:, :2]).norm(dim=-1)
         hover = 0.06 * (1 - torch.exp(-(lateral / 0.04).square()))
         dz = tcp_p[:, 2] - goal[:, 2] - native.GRASP_Z - hover
-        hand_progress = (-10 * torch.stack((lateral, dz), -1).norm(dim=-1)).exp()
+        hand_distance = torch.stack((lateral, dz), -1).norm(dim=-1) + hover
+        hand_progress = (-10 * hand_distance).exp()
         progress = stage + torch.where(stage == 1, 0.5 * (progress + hand_progress), progress)
         alive = ~self.state.get(s1, "failed").squeeze(-1).bool()
 
@@ -366,7 +372,7 @@ class DrawerMDP(KukaMDP):
             pre_hand = self.gripper.from_flange(
                 *IiwaKinematics.flange_from_frames(frames), self.state.get(s, "gripper_q")
             )
-            pre_held, _, _ = self._pod_grasp(pre_pod, pre_rotation, pre_hand)
+            pre_held, _, pre_between = self._pod_grasp(pre_pod, pre_rotation, pre_hand)
             _, seated = geo.pod_regions(
                 geo.housing_local(pre_pod, end.fixture, end.fixture_rotation),
                 self.state.get(s, "slide_q").squeeze(-1),
@@ -378,6 +384,7 @@ class DrawerMDP(KukaMDP):
             pre_tcp, _ = IiwaKinematics.tcp_from_frames(frames)
             pre_grasp, _ = geo.drawer_grasp_pose(pre_pod, end.fixture_rotation)
             pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
+            aligned = pre_between & (pre_distance < 0.005)
             approach = was_alive & (previous == 0) & (pre_held == 0) & (pre_distance > 0.04)
             withdrawing = was_alive & (previous == 2) & (pre_distance < 0.04)
 
@@ -390,11 +397,19 @@ class DrawerMDP(KukaMDP):
             lag = self.state.get(s, "setpoint_position") - pre_tcp
             direction = torch.nn.functional.normalize(lag, dim=-1)
 
+        # Confirmation takes 17 commands from open. Reserve the last quarter
+        # of empty-hand reach for closing on the pod, without a cost on entry.
+        empty = ~seen & (pre_held == 0) & (held == 0)
+        # Differentiate through the wrong command even for a saturated open hand.
+        command_open = self._commands_open(a)
+        grip_credit = 0.75 + 0.25 * aligned * (1 - command_open)
+        reach = torch.where(empty, reach * grip_credit, reach)
+
         # Only the clipped translation reaches the controller.
         into_load = (direction * a[:, :3].clamp(-1, 1)).sum(-1).relu()
         # Pay opening beyond the loaded band, with a derivative from the first
         # decompression of the pads. Later stages retain the completed release credit.
-        low, high = geo.HELD_BAND
+        low, high = geo.HELD_BAND[0], geo.POD_WIDTH
         opening = end.opening
         fraction = ((opening - high) / 0.002).clamp(0, 1)
         release_end = high + 0.002
@@ -403,7 +418,7 @@ class DrawerMDP(KukaMDP):
         return POLICY_DT * (
             0.2 * ((reach + progress + release) * alive)
             + 0.25 * placed_pod * alive
-            - self.outside_release_penalty * outside * self._commands_open(a)
+            - self.outside_release_penalty * outside * command_open
             - self.inside_hold_cost * (inside + withdrawing) * self._commands_closed(a)
             - 0.2 * approach * self._commands_closed(a)
             - 0.5 * pressure * into_load.square()
