@@ -53,7 +53,9 @@ class WorldModelUpdateGraph:
                 sample_into(self.batches)
                 if self.graph is None:
                     self.graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(self.graph, stream=self.stream):
+                    with torch.cuda.graph(
+                        self.graph, stream=self.stream, capture_error_mode="thread_local"
+                    ):
                         self.metrics = fit(self.batches, self.learning_rate)
                 self.graph.replay()
                 # The runner accumulates per-update metrics for the entire iteration.
@@ -94,12 +96,17 @@ class PolicyUpdateGraph:
                 if self.actor_graph is None:
                     self.start = {name: value.clone() for name, value in start.items()}
                     self.actor_graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(self.actor_graph, stream=self.stream):
+                    with torch.cuda.graph(
+                        self.actor_graph, stream=self.stream, capture_error_mode="thread_local"
+                    ):
                         rollout = actor(self.start, self.learning_rate)
                     # Ordered, non-concurrent replay lets critic reuse freed actor scratch.
                     self.critic_graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(
-                        self.critic_graph, pool=self.actor_graph.pool(), stream=self.stream
+                        self.critic_graph,
+                        pool=self.actor_graph.pool(),
+                        stream=self.stream,
+                        capture_error_mode="thread_local",
                     ):
                         self.metrics, self.flags = critic(rollout, self.learning_rate)
                 else:
