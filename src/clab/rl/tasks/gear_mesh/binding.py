@@ -84,8 +84,8 @@ class GearMeshMeasurements(FreeObjectMeasurements):
 TASK_BINDING = TaskBinding(
     GearMeshMDP, GearMeshCapture.context_widths, GearMeshCapture, GearMeshMeasurements
 )
-# Raised from (192, 640) after 1024-world GPU training hit 219 physics overflows by iter 700.
-CONTACT_CAPACITY = (320, 1152)
+# Raised to native (512, 2048) after (320, 1152) hit 247 physics overflows by iter 200.
+CONTACT_CAPACITY = (512, 2048)
 
 RESET_CATEGORIES = {
     "approach": Category("pick_approach", "approach", alternate_midpoint="pick_descend"),
