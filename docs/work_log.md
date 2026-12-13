@@ -3209,3 +3209,72 @@ for model/actor/critic. The same byte counts were 31749752/15918472/8002832
 and 22115616/11094192/5583480. Maximum absolute difference was 1.91e-6
 on sweep loss. Driver 535 capture, CUDA memory and GPU training remain
 unmeasured.
+
+## 2026-12-13 21:49 JST · Drawer v5 grasp acquisition (CPU)
+
+Investigated drawer_planB_v5 at 9b33c4f. The temporary CPU probes used
+`real.py actor`, `real.py force`, `real.py expert`, `offset.py delay` and
+`offset.py pulse` with the first 16 held-out rows or equivalent full-task
+seeds. With FP64 MuJoCo physics and impedance control the frozen 6k actor
+issued no close commands in 15,360 actions from pre-grasp, approach and
+full-task starts. Holding pose and closing for 16 steps before handing
+back to the same actor gave 15/16 successes. Stock Warp CPU with the FP64
+controller also gave 15/16 (`stock.py force`). In `boundary.py`, both
+forced and expert actions produced bilateral contact at step 12 and
+passed the on-table predicate at step 17 in all 16 rows. The model
+predicted the grasp one step early. Swapping just the two witness features
+in `critic_probe.py` reduced the forced terminal value from 3.965 to
+1.907. Closing still beat the actor on 16/16 imagined returns.
+
+Four steps of retreat put all 16 pods outside the old 5 mm command gate
+but still between the pads. All 16 could still be grasped. The action
+rate cost favoured staying open. The first predicted grasp also removed
+the close credit one tick before the hold cost started. In Drawer
+imagination only, use the existing 25 mm readiness distance and split
+empty-hand reach evenly between approach and aligned closing. Score each
+pad's remaining travel with the reach kernels up to the loaded band.
+Continue scoring through first contact. Keep the native task, other tasks,
+control, reset banks and all trained weights unchanged.
+
+Compared `score.py`, `grad.py`, `stages/windows.py` and `stages/replay.py`
+before and after. At four steps the mean close-minus-open reward at
+commands ±0.5 went from −0.000103 to +0.004178. Closure preference on
+observed lifts rose from 26/70 to 70/70. With fixed endpoints
+`check_signal.py` found negative gripper derivatives on 512/512 forced
+and expert transitions, up from 480. The 16-step imagined reward gap
+rose from 0.050955 to 0.080473. Closed-loop initial objective derivatives
+favoured closing on 16/16 rows. The fixed close sequence still had only
+9/16 negative initial objective derivatives with the frozen critic.
+Approach gradients weakened but preserved direction. Class comparisons
+passed 240/240 and local directions 272/272. Static grasp recall was
+128/128 with 0/144 false positives. Dynamic contact proxies still had
+69 extra positives. In `replay.py`, rewards matched exactly on 7,373
+post-confirmation steps. No retraining or new autonomous success estimate.
+
+The released-start evaluation went from one guard stop at 4k to 42
+infeasible stops at 6k. In `stops/replay.py` all 40 reproduced 6k
+MuJoCo stops exceeded the negative J6 spring displacement limit when
+the right pad pressed the panel. `stops/warp_probe.py` confirmed the
+same four early stops among the first 16 rows. No safety thresholds
+or panel rewards changed.
+
+At 22:38 JST, `stock_stats.py` showed 0/48 stage-1 entries over 160
+steps for the unassisted starts and 16/16 expert successes on Warp CPU.
+The forced-minus-actor reward gap there increased from 0.051091 to
+0.080310. The first extra on-table predicate probe passed a 16-row
+slice to a 32-row inference wrapper. Running inference on the full
+batch before slicing fixed the probe. Input SHA-256 checks passed for
+both checkpoints and banks.
+
+Added three Drawer regressions for the command window, pad travel and
+first contact. In bwrap with private devices, hidden CUDA and one thread
+per math library, `uv run ruff check src tests` passed. The focused
+`uv run pytest -q -m "not gpu"` run on test_drawer_rl, test_reward_gradients,
+test_kuka_mdp and test_wp5_integration passed 168 tests in 91.07 s.
+The full `uv run pytest -q -m "not gpu"` run passed 502 tests in five
+disjoint file groups (441, 28, 10, 8, 15), with 21 GPU tests deselected
+and 31 warnings. `verify_suite.py` matched the union of node IDs to the
+final collection. Each pytest session asserted CUDA was uninitialized.
+`graph_check.py` compared 64 endpoints with fullgraph eager compilation.
+Reward, done and both gradients had maximum absolute difference zero.
+`git diff --check` passed and the vendored core diff was empty.

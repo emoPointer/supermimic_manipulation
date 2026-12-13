@@ -225,9 +225,14 @@ These credits keep a closed grasp rewarding across the boundary while the finger
 
 Drawer counts the remaining descent in the distance via each raised waypoint, both
 before grasp and during placement. This prevents a lateral error from bringing the
-waypoint closer and earning more credit. Before contact, reserve the last quarter of
-empty-hand reach for a close command when the pod is between the pads and the TCP
-is within 5 mm of the grasp point. Stage 1 splits placement credit equally between
+waypoint closer and earning more credit. Split empty-hand reach equally between
+approach and closing. A close command earns the second half when the pod starts
+between the pads and the TCP is within the same 25 mm used for readiness. Scale
+that half by the near and far reach kernels on each pad's remaining travel, half
+the excess opening above the loaded band. A smaller opening earns no further
+credit once the band is reached. Score the close command through the first
+predicted grasp so the following step's hold cost takes over without a gap.
+Stage 1 splits placement credit equally between
 the pod and TCP. The TCP target retains up to 60 mm carry height as lateral error grows.
 For a seated pod, the imagined grasp ends above the nominal 48.6 mm width. Keep the
 extra 2 mm tilt allowance during carry. Charge opening while held

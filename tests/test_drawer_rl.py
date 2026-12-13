@@ -661,6 +661,71 @@ def test_pregrasp_prefers_closing_before_contact(mdp):
     assert (grad[:2, 6] < 0).all() and grad[2, 6] > 0
 
 
+def test_close_through_the_reachable_descent_despite_previous_open(mdp):
+    # A retreat of just four ticks left the pod between the pads but outside
+    # the old 5 mm command gate. Action-rate cost then favoured staying open.
+    s, c = _states(mdp, 6)
+    g = mdp.state.get
+    tcp, _ = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    pod = g(s, "object_position")
+    pod.copy_(tcp)
+    pod[:, 2] -= native.GRASP_Z + s.new_tensor([0.0, 0.008, 0.013, 0.018, 0.026, 0.080])
+    g(s, "pod_z0").copy_(pod[:, 2:])
+    g(s, "previous_action")[:, 6] = 1.0
+    end = mdp._endpoint(s, c, IiwaKinematics.frames(g(s, "arm_q")))
+    assert end.between[:4].all() and not end.held.any()
+    action = s.new_zeros(6, 7)
+    action[:, 6] = 0.5
+    opened = mdp.reward(s, action.requires_grad_(), s, c)[0]
+    closed = mdp.reward(s, -action, s, c)[0]
+    (slope,) = torch.autograd.grad(opened.sum(), action)
+    assert (closed[:4] > opened[:4]).all() and (slope[:4, 6] < 0).all()
+    assert (closed[4:] < opened[4:]).all() and (slope[4:, 6] > 0).all()
+
+
+def test_closing_on_pod_rewards_pad_travel_only_until_loaded(mdp):
+    s, c = _states(mdp, 4)
+    g = mdp.state.get
+    frames = IiwaKinematics.frames(g(s, "arm_q"))
+    tcp = IiwaKinematics.tcp_from_frames(frames)
+    pod = g(s, "object_position")
+    pod.copy_(tcp[0] - s.new_tensor((0, 0, native.GRASP_Z)))
+    g(s, "pod_z0").copy_(pod[:, 2:])
+    end = mdp._endpoint(s, c, frames)
+    assert end.between.all() and not end.held.any()
+    width = s.new_tensor([0.085, 0.065, geometry.HELD_BAND[1], 0.041], requires_grad=True)
+    action = s.new_zeros(4, 7)
+    action[:, 6] = -1
+    reward = mdp._shaping(s, action, s, tcp, replace(end, opening=width))
+    (slope,) = torch.autograd.grad(reward.sum(), width)
+    assert reward[0] < reward[1] < reward[2] == reward[3]
+    assert (slope[:2] < 0).all() and (slope[2:] == 0).all()
+
+
+def test_first_predicted_contact_keeps_the_close_gradient(mdp):
+    # Pad overlap can precede bilateral contact by one tick. The previous
+    # state is still empty and the hold cost only starts on the next tick.
+    s, c = _states(mdp, 1)
+    g = mdp.state.get
+    q = g(s, "arm_q")
+    frames = IiwaKinematics.frames(q)
+    direction = s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_q").copy_(0.33 * direction)
+    g(s, "previous_action")[:, 6] = -1
+    hand = mdp.gripper(q, 0.37 * direction[None])
+    pod = g(s, "object_position")
+    pod.copy_(hand.geom_position[:, list(mdp.gripper.pad_box_indices)].mean(1))
+    g(s, "pod_z0").copy_(pod[:, 2:])
+    post = s.clone()
+    g(post, "gripper_q").copy_(0.37 * direction)
+    assert not mdp._endpoint(s, c, frames).held.item()
+    assert mdp._endpoint(post, c, frames).held.item()
+    a = g(s, "previous_action").clone().requires_grad_()
+    reward = mdp.reward(s, a, post, c)[0]
+    (slope,) = torch.autograd.grad(reward.sum(), a)
+    assert slope[0, 6] < 0
+
+
 def test_loaded_spring_discourages_only_further_pressure(mdp):
     s, c = _states(mdp, 6)
     g = mdp.state.get

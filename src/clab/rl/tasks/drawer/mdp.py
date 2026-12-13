@@ -33,6 +33,7 @@ _PREDICTED = _ROBOT_FIELDS + _OBJECT_FIELDS + (("slide_q", 1), ("slide_dq", 1)) 
 _MODEL = _PREDICTED + _ANALYTIC_FIELDS
 _PROCESS = tuple((key, 1) for key in geo.PROCESS_FIELDS)
 _HORIZON = round(native.TASK.horizon_s / POLICY_DT)
+_CLOSE_DISTANCE = 0.025
 
 
 def _panel_reach(tcp, end, stage):
@@ -324,6 +325,11 @@ class DrawerMDP(KukaMDP):
         tcp = IiwaKinematics.tcp_from_frames(frames)
         return self._shaping(s, a, s1, tcp, self._endpoint(s1, c, frames))
 
+    def _reach(self, distance):
+        near = 1 - torch.tanh(distance / 0.10)
+        far = 1 - torch.tanh(distance / self.far_reaching_scale)
+        return 0.5 * (near + far)
+
     def _shaping(self, s, a, s1, tcp, end):
         stage = self.state.get(s1, "stage").squeeze(-1)
         tcp_p, tcp_R = tcp
@@ -335,11 +341,9 @@ class DrawerMDP(KukaMDP):
         # Include the remaining descent at both moving waypoints. Otherwise
         # drifting sideways raises the waypoint towards the hand and earns credit.
         distances = torch.stack(((tcp_p - target).norm(dim=-1) + lift, 0.15 * angle), -1)
-        near = 1 - torch.tanh(distances / 0.10)
-        far = 1 - torch.tanh(distances / self.far_reaching_scale)
-        grasp_reach = (near + far).mean(-1) * 0.5
+        grasp_reach = self._reach(distances).mean(-1)
         opened = self._gate(end.opening - geo.HELD_BAND[1], 0.002).detach()
-        closing = ((tcp_p - grasp).norm(dim=-1) < 0.025) & end.between
+        closing = ((tcp_p - grasp).norm(dim=-1) < _CLOSE_DISTANCE) & end.between
         ready = 0.25 + 0.75 * torch.where(closing, 1.0, opened)
         seen = self.state.get(s1, "confirmed").squeeze(-1).bool() | (stage >= 1)
         held = end.held.detach()
@@ -384,7 +388,7 @@ class DrawerMDP(KukaMDP):
             pre_tcp, _ = IiwaKinematics.tcp_from_frames(frames)
             pre_grasp, _ = geo.drawer_grasp_pose(pre_pod, end.fixture_rotation)
             pre_distance = (pre_tcp - pre_grasp).norm(dim=-1)
-            aligned = pre_between & (pre_distance < 0.005)
+            aligned = pre_between & (pre_distance < _CLOSE_DISTANCE)
             approach = was_alive & (previous == 0) & (pre_held == 0) & (pre_distance > 0.04)
             withdrawing = was_alive & (previous == 2) & (pre_distance < 0.04)
 
@@ -397,13 +401,17 @@ class DrawerMDP(KukaMDP):
             lag = self.state.get(s, "setpoint_position") - pre_tcp
             direction = torch.nn.functional.normalize(lag, dim=-1)
 
-        # Confirmation takes 17 commands from open. Reserve the last quarter
-        # of empty-hand reach for closing on the pod, without a cost on entry.
-        empty = ~seen & (pre_held == 0) & (held == 0)
-        # Differentiate through the wrong command even for a saturated open hand.
+        # Split empty-hand reach equally between approach and closing. Use the
+        # same alignment as readiness, before the command can move the pod.
+        # Each pad travels half the remaining gap. Stop at the loaded band so
+        # squeezing through the pod cannot increase the credit.
+        # On first predicted contact the hold cost is not active yet.
+        # Keep scoring the close command until that cost takes over.
+        acquiring = ~seen & (pre_held == 0)
         command_open = self._commands_open(a)
-        grip_credit = 0.75 + 0.25 * aligned * (1 - command_open)
-        reach = torch.where(empty, reach * grip_credit, reach)
+        pad_travel = 0.5 * (end.opening - geo.HELD_BAND[1]).relu()
+        grip_credit = 0.5 + 0.5 * aligned * (1 - command_open) * self._reach(pad_travel)
+        reach = torch.where(acquiring, reach * grip_credit, reach)
 
         # Only the clipped translation reaches the controller.
         into_load = (direction * a[:, :3].clamp(-1, 1)).sum(-1).relu()
