@@ -3609,3 +3609,67 @@ collection out of 553. The three early independent groups matched all
 552 unaffected source and test hashes. Rechecked all 555 final hashes,
 both original banks and ten downloaded inputs. Each batch asserted
 CUDA was uninitialized. `git diff --check` passed.
+
+## 2026-12-14 · WP6 Color Sort, repeated grasp and transport (CPU)
+
+At 12:57 JST, investigated color_sort_planB_v2 from 8ed1662 using frozen
+iterations 2000 and 3501. Ran all Python and uv commands in a private
+bwrap device namespace with CUDA and NVML hidden. Checked all ten local
+input hashes with `sha256sum -c inputs.sha`.
+
+On Warp CPU, `forks.py 3501 2000` replayed the first 16 starts per
+category for 160 steps with FP64 impedance. T7/T8 improved from 1/16
+and 8/16 to 13/16 and 14/16. At 3501 the five empty-hand starts issued
+no close command in 80 episodes. T3 and T5 each placed the held cube
+in 13/16 but never pinched the next one. In `relay.py`, T6 handoffs
+at pre-grasp, lift start and lift completion gave 0/16 each. Handoff
+over the tray gave 14/16. T2 lost all 16 forced grasps seven steps
+after handoff.
+
+Median held-out intervals across T2–3, T4–5 and T6–7 were 107.5, 200
+and 208 steps. Appended ten categories, preserving the old eight.
+Recollect both splits separately for 18 bank categories plus live home.
+Use the original held-out file for historical comparisons. On 16 varied
+expert episodes, all 48 first bilateral contacts occurred at close
+step 12. Sample grasped at step 16 and alternate lift completion with
+mid-carry by seed parity. Of 288 new intervals, 192 still exceed 16 steps.
+
+The first 4-world collection passed 71/72. At pre_grasp_1 a seated
+cube briefly reached 0.010638 m/s on restore. For the two new later
+pre-grasps require matching support, geometry, clearance and drift at
+every tick, with native rest at restore and through the last five ticks.
+Keep the old categories unchanged. At 12:44 JST a fresh
+`uv run clab resets collect --task color_sort --num-envs 4 --per-category 4 --seed-start 0 --device cpu --out "$D/bridge_verified.pt"`
+passed 72/72 on the same seeds with no stops, penetration failures,
+condition failures or replacement rows.
+
+In imagination, guide aligned closure, lift, transport, descent and
+withdrawal. Bound small predicted slip and spontaneous motion of remote
+resting cubes. Preserve externally displaced poses, which the first
+projection incorrectly erased in test_history_and_integration. After
+restricting the projection to local motion, maximum reconstruction
+error there fell from 1.965 to 4.18e-7 or less. Require both pad
+contacts and use tighter follower geometry and native speed thresholds.
+On 81,714 captured endpoints, `contact_main.py` counted 921 native
+positives. False positives fell from 198 to zero with no misses.
+The projection changed no measured plant target by more than 1e-6.
+
+`bptt.py result one` and `quantify.py result extra` compared 16-step
+returns with frozen 3501 networks and policy feedback. Across T0 and
+T2–T6, mean expert minus actor objective became positive in six of six
+groups on both measured and predicted paths. Individual WM preferences
+rose from 23/96 to 74/96. Aligned WM grip misses fell from 383/1104 to
+6/1104. The terminal critic still reversed some gradients, including
+gripper credit on the T2 expert path. On the extra T6 carry window,
+median expert endpoint position error increased from 9.7 to 21.0 mm.
+A privileged one-step geometry controller completed 16/16 home episodes.
+`servo_check.py servo` reproduced all 8,034 choices with the final score.
+No production bank replacement, retraining or GPU evaluation.
+
+At 13:42 JST, `uv run ruff check src tests` and `git diff --check` passed.
+Seven disjoint CPU batches of `uv run pytest -m "not gpu"` passed
+550/550, including 28 Color Sort tests. `suite_verify.py --revision 2`
+matched every selected node to collection (571 total, 21 GPU exclusions,
+34 warnings). Verified the four early task groups against unaffected
+source hashes and the final batches against all 555 tracked source and
+test files. Each batch asserted that CUDA was uninitialized.

@@ -303,21 +303,42 @@ def _shape_ok(env, category, contacts, start):
 
 
 def _sort_ok(env, category, contacts, start):
-    drift = (_sort_positions(env, sort.TASK.objects) - start).norm(dim=-1)
+    positions = _sort_positions(env, sort.TASK.objects)
+    drift = (positions - start).norm(dim=-1)
     stable = (drift < DRIFT_LIMIT).all(1)
     sorted_now = torch.stack([sort.sorted_cube(env, c) for c in sort.COLORS], 1)
-    completed = {
-        "pick_0_approach": 0,
-        "pick_0_descend": 0,
-        "place_0_hover": 0,
-        "place_0_retreat": 1,
-        "place_1_hover": 1,
-        "place_1_retreat": 2,
-        "place_2_hover": 2,
-        "place_2_lower": 2,
-    }
-    stable &= sorted_now.sum(1) == completed[category.phase]
+    # Expert phase names encode the zero-based round. Only after retreat
+    # has the current cube joined the previous rounds' released cubes.
+    _, index, phase = category.phase.split("_")
+    completed = int(index) + (phase == "retreat")
     touching = torch.stack([robot_touches(env, name) for name in sort.TASK.objects], 1)
+    if category.condition == "pregrasp" and completed:
+        # At later picks a seated cube can briefly exceed the native speed
+        # limit on restore. Require native rest initially and throughout
+        # the second half of the hold (ticks 6–10). Always keep the
+        # same cubes seated, supported and free of the hand at every tick.
+        from clab.env.make import success_steps
+
+        tick = env.episode_length_buf
+        require_rest = (tick == 0) | (tick > success_steps() // 2)
+        trays = [env.scene[f"tray_{c}"].data for c in sort.COLORS]
+        centres = torch.stack([tray.root_link_pos_w for tray in trays], 1)
+        rotations = torch.stack([tray.root_link_quat_w for tray in trays], 1)
+
+        def seated(points):
+            local = quat_apply_inverse(rotations, points - centres)
+            inside = (local[..., :2].abs() < sort.INNER_HALF).all(-1)
+            return inside & ((local[..., 2] - sort.TRAY_FLOOR - sort.CUBE_HALF).abs() < 0.01)
+
+        initial = seated(start)
+        support = torch.stack(
+            [env.scene[f"{c}_support"].data.found.flatten(1).any(1) for c in sort.COLORS], 1
+        )
+        stable &= initial.sum(1) == completed
+        stable &= ((seated(positions) & support) == initial).all(1)
+        stable &= ~require_rest | (sorted_now == initial).all(1)
+    else:
+        stable &= sorted_now.sum(1) == completed
     if category.condition == "grasped":
         return stable & (_pinched(env, sort.TASK.objects, contacts) & touching).any(1)
     empty = (arm_term(env)._gripper_goal[:, 0] == 0) & ~touching.any(1)

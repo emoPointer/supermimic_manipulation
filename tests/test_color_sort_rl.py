@@ -457,6 +457,109 @@ def test_transport_guidance_does_not_certify_a_grasp(mdp):
     assert grad[0, 0] < 0 and grad[1:].abs().sum() == 0
 
 
+def test_close_without_retreat_or_rotation(mdp):
+    # At the grasp point all six pose commands should stop and the
+    # seventh component should close, even if the actuator has not moved.
+    s, c, tcp = scene(mdp, 3)
+    for i, obj in enumerate(OBJECTS):
+        mdp.state.get(s, obj + "_position")[i] = tcp[i] - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    a = s.new_tensor((0.25, -0.4, 0.8, -0.3, 0.2, -0.4, 1.3)).repeat(3, 1)
+    a[1, :6].neg_()
+    reward = mdp.reward(s, a.requires_grad_(), s, c)[0]
+    grad = torch.autograd.grad(reward.sum(), a)[0]
+    assert (grad * a < 0).all()
+    still = torch.zeros_like(a)
+    still[:, 6] = -1
+    assert (mdp.reward(s, still, s, c)[0] > reward).all()
+
+
+def test_loaded_projection_does_not_invent_a_grasp(mdp):
+    # One loaded crossing per colour. Misses, opening, an eccentric
+    # pinch and an empty closed hand must keep their learned deltas.
+    s, c, tcp = scene(mdp, 7)
+    g = mdp.state.get
+    q = s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_q")[:] = 0.36 * q
+    g(s, "gripper_target").fill_(0.44)
+    for i, obj in enumerate(OBJECTS):
+        p = g(s, obj + "_position")
+        p[i] = tcp[i] - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    p = g(s, "object_position")
+    p[3:] = tcp[3:] - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    p[3, 0] += 0.04
+    p[5] += 0.004 * IiwaKinematics.tcp_pose(g(s, "arm_q"))[1][5, :, 1]
+    g(s, "gripper_q")[5] = 0.405 * q
+    g(s, "gripper_q")[6] = 0.6 * q
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = -1
+    a[4, 6] = 1
+    prediction = s.clone()
+    g(prediction, "gripper_q")[:] = 0.55 * q
+    corrected = mdp.integrate(s, mdp.targets(s, prediction), a, c)
+    held, _, width = mdp._pinches(mdp._hand(corrected), mdp._pairs(corrected, c))
+    assert torch.equal(held[:3], torch.eye(3)) and not held[3:].any()
+    assert ((width[:3] - 0.04445).abs() < 0.0001).all()
+    torch.testing.assert_close(g(corrected, "gripper_q")[3:], g(prediction, "gripper_q")[3:])
+    assert (g(corrected, "gripper_target")[:3] > g(s, "gripper_target")[:3]).all()
+
+
+def test_bounce_defers_regrasp_without_placement_credit(mdp):
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    g(s, "object_position")[:, 2] += s.new_tensor([-0.014, 0.011, -0.014])
+    g(s, "object_velocity")[:2, 4] = 2
+    g(s, "cube_green_position")[:, 0] += 0.15
+    pairs = mdp._pairs(s, c)
+    target = mdp._target(s, pairs, mdp._hand(s), IiwaKinematics.tcp_pose(g(s, "arm_q")))
+    assert not target.landed[:, 0].any() and not mdp._candidate(s, c).any()
+    assert target.settling[:, 0].tolist() == [True, False, False]
+    assert torch.equal(target.approach[0, :2], tcp[0, :2] - pairs[1][0][0, :2])
+    assert torch.equal(target.approach[1:, :2], tcp[1:, :2] - pairs[0][0][1:, :2])
+
+
+def test_lift_follows_fingers_despite_lagging_cube_velocity(mdp):
+    s, c, tcp = scene(mdp, 1)
+    g = mdp.state.get
+    p = g(s, "cube_green_position")
+    p[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    g(s, "gripper_q")[:] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target").fill_(0.7)
+    a = s.new_zeros(1, 7)
+    a[:, 2], a[:, 6] = 1, -1
+    q = g(s, "arm_q").clone().requires_grad_()
+    dz = torch.autograd.grad(IiwaKinematics.tcp_pose(q)[0][:, 2].sum(), q)[0]
+    prediction = s.clone()
+    g(prediction, "arm_q").add_(0.005 * dz / dz.square().sum())
+    post = mdp.integrate(s, mdp.targets(s, prediction), a, c)
+    rise = g(post, "cube_green_position")[:, 2] - p[:, 2]
+    assert 0.0045 < rise < 0.0055
+    assert mdp._pinches(mdp._hand(post), mdp._pairs(post, c))[0][0, 1]
+
+
+def test_isolated_cube_cannot_take_off_with_another_colour(mdp):
+    from clab.cell.workspace import TABLE_Z
+
+    s, c, tcp = scene(mdp, 5)
+    g, h = mdp.state.get, mdp.context.get
+    cube = g(s, "cube_brown_position")
+    tray = h(c, "tray_brown_position")
+    tray[:, 2] = TABLE_Z
+    cube[:, 2] = TABLE_Z + geo.HEIGHT - 0.0001
+    # Already in motion, off support, a neighbour in range, or ordinary
+    # compression on the floor: none of these permits immobilization.
+    g(s, "cube_brown_velocity")[1, 0] = 0.02
+    cube[2, 2] += 0.04
+    g(s, "cube_green_position")[3] = cube[3] + s.new_tensor((0.06, 0, 0))
+    assert ((tcp - cube).norm(dim=-1) > 0.1).all()
+    prediction = s.clone()
+    g(prediction, "cube_brown_position")[:, 2] += s.new_tensor([0.005] * 4 + [-0.0005])
+    g(prediction, "cube_brown_velocity")[:, 2] = 0.1
+    post = mdp.integrate(s, mdp.targets(s, prediction), s.new_zeros(len(s), 7), c)
+    for key in ("cube_brown_position", "cube_brown_velocity"):
+        torch.testing.assert_close(g(post, key)[0], g(s, key)[0])
+        torch.testing.assert_close(g(post, key)[1:], g(prediction, key)[1:])
+
+
 def check_expert_staircase(mdp, rows, trace):
     # Freeze actual postures, remove residual spring/velocity and rate costs,
     # keep action L2 and workspace costs. Exclude the one-time terminal event.
@@ -538,23 +641,72 @@ def bank(tmp_path_factory):
         "after_second",
         "over_tray_2",
         "lowered_2",
+        "pre_grasp_1",
+        "pre_grasp_2",
+        "grasped_0",
+        "grasped_1",
+        "grasped_2",
+        "lifted_0",
+        "lifted_1",
+        "lifted_2",
+        "lowered_0",
+        "lowered_1",
     ]
     with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
         rows, trace = expert_trace(env)
         check_trace(KukaAdapter(env).mdp, trace)
         check_expert_staircase(KukaAdapter(env).mdp, rows, trace)
+
+        phase_names = [phase.name for phase in task.expert(env).phases]
+
+        def steps(name):
+            row = rows[name]
+            return row["step"][row["seed"].argsort()]
+
+        for k in range(3):
+            grasped = steps(f"grasped_{k}")
+            gap = grasped - steps(f"pre_grasp_{k}")
+            assert categories[f"grasped_{k}"].after_steps == 16
+            assert (gap == 16).all()
+            lifted = steps(f"lifted_{k}")
+            hover = steps(f"over_tray_{k}")
+            assert ((grasped < lifted) & (lifted < hover)).all()
+            assert (hover < steps(f"lowered_{k}")).all()
+            # Both lift completion and the odd-seed carry midpoint are in carry.
+            carry = f"place_{k}_carry"
+            assert categories[f"lifted_{k}"].alternate_midpoint == carry
+            assert (rows[f"lifted_{k}"]["phase"] == phase_names.index(carry)).all()
+
         for name in categories:
             row = rows[name]
             assert row["seed"].sort().values.tolist() == list(range(4))
             report = collect.validate_detailed(env, row, name)
             assert report["accepted"].all(), (name, report)
-        print("32/32 held")
+        print(f"{len(categories) * 4} holds passed")
         meta = dict(
             controller="imp", physics_dt=env.physics_dt, policy_dt=env.step_dt, seeds=list(range(4))
         )
     path = tmp_path_factory.mktemp("sort") / "bank.pt"
     torch.save(dict(task="color_sort", categories=list(categories), states=rows, meta=meta), path)
     return path
+
+
+@torch.no_grad()
+def test_legacy_bank(bank, tmp_path):
+    saved = torch.load(bank, weights_only=True)
+    old = saved["categories"][:8]
+    saved["categories"] = old
+    saved["states"] = {name: saved["states"][name] for name in old}
+    path = tmp_path / "legacy.pt"
+    torch.save(saved, path)
+    cfg = make_train_env_cfg(
+        "color_sort", 8, path, play=True, forced_category=list(range(1, 9)), episode_seeds=[0] * 8
+    )
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        env.reset()
+        expected = torch.stack([saved["states"][name]["qpos"][0] for name in old])
+        assert torch.equal(env.sim.data.qpos[:], expected)
+        assert env.extras["reset_category"].tolist() == list(range(1, 9))
 
 
 @torch.no_grad()
@@ -589,7 +741,8 @@ def test_random_capacity(bank, worlds):
     cfg = make_train_env_cfg("color_sort", worlds, bank, seed=17, forced_category=0)
     generator = torch.Generator().manual_seed(42)
     with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
-        for label, category in (("live", 0), ("mixed", torch.arange(worlds) % 9)):
+        total = 1 + len(categories_for("color_sort"))
+        for label, category in (("live", 0), ("mixed", torch.arange(worlds) % total)):
             env.event_manager.get_term_cfg("reset_from_bank").params["category"] = category
             env.reset()
             assert (env.extras["reset_category"] == category).all()
@@ -618,7 +771,7 @@ def test_eval_policy(bank, checkpoint, tmp_path):
             "--clab-seeds",
             "0",
             "--num-envs",
-            "9",
+            str(1 + len(categories_for("color_sort"))),
             "--device",
             "cpu",
             "--cuda-graph-mode",
@@ -671,3 +824,99 @@ def test_contact_scan(bank):
             negatives += int(contact.any(1).sum())
         print("near-contact negatives rejected", negatives)
         assert negatives > 0
+
+
+def test_candidate_native_rest_and_exact_support(mdp):
+    from clab.env.task import REST_ANGULAR, REST_LINEAR
+
+    s, c, _ = scene(mdp, 13)
+    g = mdp.state.get
+    for i, obj in enumerate(OBJECTS):
+        v = g(s, obj + "_velocity")
+        v[0, 0] = REST_LINEAR
+        v[0, 5] = REST_ANGULAR
+        v[1 + i, 1] = REST_LINEAR + 1e-4
+        v[4 + i, 3] = REST_ANGULAR + 1e-4
+        p = g(s, obj + "_position")
+        p[7 + i, 2] += 0.0005  # Air gap within the native height band.
+        q = g(s, OBJECTS[(i + 1) % 3] + "_position")
+        p[10 + i], q[10 + i] = q[0], p[0]
+    assert (mdp._candidate(s, c) == (torch.arange(len(s)) == 0)).all()
+
+
+def test_pinch_requires_both_pad_faces(mdp):
+    # All openings are in the loaded band. First centre, then graze just
+    # one pad, then centre again with a small air gap to both pads.
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    _, wrist = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    q = s.new_tensor((0.405, 0.405, 0.40))
+    g(s, "gripper_q").copy_(q[:, None] * s.new_tensor((1, 0, 1, -1) * 2))
+    p = g(s, "cube_brown_position")
+    p.copy_(tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT)))
+    p[1] += 0.001 * wrist[1, :, 1]
+    held, between, op = mdp._pinches(mdp._hand(s), mdp._pairs(s, c))
+    assert ((op > mdp.held_band[0]) & (op < mdp.held_band[1])).all()
+    assert between[:, 2].all() and held[:, 2].tolist() == [1, 0, 0]
+
+
+def test_release_beside_sloping_follower(mdp):
+    # Place a cube corner across a plane that supports the true follower
+    # hull. The mesh's principal box extends beyond this slanted side.
+    s, c, _ = scene(mdp, 2)
+    hand = mdp._hand(s)
+    slots, vertices = hand.mesh_hulls[-1]
+    normal = s.new_tensor((0, 1, 0.1))
+    normal = normal / normal.norm()
+    vertex = vertices[(vertices @ normal).argmax()]
+    rotation = hand.geom_rotation[:, slots[0]]
+    face = hand.geom_position[:, slots[0]] + rotation @ vertex
+    axis = rotation @ normal
+    cube = face + task.CUBE_HALF * axis.sign() + s.new_tensor([[0.0015], [-0.0015]]) * axis
+    _, basis, tray, frame = mdp._pairs(s, c)[0]
+    _, clear = geo.contact_margins(hand, (cube, basis, tray, frame))
+    assert clear[0] > 0.0014 and clear[1] < 0
+
+
+@pytest.mark.parametrize("k", [1, 2])
+def test_later_pregrasp_requires_same_seated_cubes(monkeypatch, k):
+    from types import SimpleNamespace
+
+    from clab.rl import reset_validation as rv
+
+    # Only transient motion during the first half of the hold is allowed.
+    ticks = torch.tensor([0, 1, 5, 6, 10, 1, 1, 1, 1])
+    n = len(ticks)
+    env = SimpleNamespace(scene={}, episode_length_buf=ticks)
+    arm = SimpleNamespace(_gripper_goal=torch.zeros(n, 1))
+    monkeypatch.setattr(rv, "arm_term", lambda env: arm)
+    monkeypatch.setattr(rv, "_between_pads", lambda env, name, ids: torch.ones(n, dtype=torch.bool))
+
+    def entity(**data):
+        return SimpleNamespace(data=SimpleNamespace(**data))
+
+    for i, color in enumerate(task.COLORS):
+        tray = torch.tensor([0.4, 0.2 * i, 0.0]).repeat(n, 1)
+        point = tray + torch.tensor([0.0 if i < k else 0.2, 0.0, geo.HEIGHT])
+        env.scene[f"tray_{color}"] = entity(
+            root_link_pos_w=tray, root_link_quat_w=yaw_quaternion(torch.zeros(n))
+        )
+        env.scene[f"cube_{color}"] = entity(
+            root_link_pos_w=point,
+            root_link_lin_vel_w=torch.zeros_like(point),
+            root_link_ang_vel_w=torch.zeros_like(point),
+        )
+        env.scene[f"{color}_support"] = entity(found=torch.full((n, 1), i < k))
+        env.scene[f"robot_cube_{color}"] = entity(found=torch.zeros(n, 1, dtype=torch.bool))
+    start = rv._sort_positions(env, task.TASK.objects)
+    env.scene["cube_red"].data.root_link_lin_vel_w[:5, 0] = 0.011
+    env.scene["red_support"].data.found[5] = False
+    env.scene["robot_cube_red"].data.found[6] = True
+    env.scene["cube_red"].data.root_link_pos_w[7, 0] += 0.006
+    contacts = SimpleNamespace(pad_ids=[])
+    categories = categories_for("color_sort")
+    ok = rv._sort_ok(env, categories[f"pre_grasp_{k}"], contacts, start)
+    assert ok.nonzero().flatten().tolist() == [1, 2, 8]
+    previous = "after_first" if k == 1 else "after_second"
+    strict = rv._sort_ok(env, categories[previous], contacts, start)
+    assert strict.nonzero().flatten().tolist() == [8]
