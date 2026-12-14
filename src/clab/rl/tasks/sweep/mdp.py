@@ -7,8 +7,9 @@ Positions and left rotation increments are in iiwa_link_0, metres and radians.
 import torch
 
 from clab.cell.control import POLICY_DT
+from clab.env.task import REST_ANGULAR, REST_LINEAR
 from clab.rl.free_object_mdp import FreeObjectMDP
-from clab.rl.kinematics import _rotation_from_vector
+from clab.rl.kinematics import _rotation_from_vector, spring_load
 from clab.rl.kuka_mdp import (
     _ANALYTIC_FIELDS,
     _BOOKKEEPING,
@@ -20,8 +21,9 @@ from clab.rl.kuka_mdp import (
     rotation_vector,
     six_to_matrix,
 )
+from clab.rl.task_geometry import distance_reward
 from clab.rl.tasks.sweep import geometry as geo
-from clab.tasks.sweep.task import CUBES, TASK
+from clab.tasks.sweep.task import CARRY, CUBES, GRASP_BELOW_TOP, SWEEP_SPEED, TASK
 
 _HORIZON = round(TASK.horizon_s / POLICY_DT)
 _BODIES = ("object", *CUBES)
@@ -39,11 +41,10 @@ class SweepMDP(FreeObjectMDP):
     delta = Fields((k, 3 if k.endswith("_rotation") else w) for k, w in _PREDICTED)
     state_dim = state.size
     delta_dim = delta.size
-    strict_margins = ("broom_clear", "hand_clear")
+    strict_margins = ("on_table", "broom_clear", "hand_clear")
     gate_widths = {"linear_slow": 0.01, "angular_slow": 0.1}
     early_release_penalty = 0.5
     hold_cost = 0.0
-    placed_weight = 0.5
     held_band = (0.023, 0.027)  # 25 mm square handle plus pad compression tolerance
 
     def __init__(self, gripper, context_fields, *, max_steps=_HORIZON, **settings):
@@ -94,9 +95,9 @@ class SweepMDP(FreeObjectMDP):
         tool, hand = geo.clearance(self._hand(s), broom, rotation, cubes, rotations)
         return dict(
             inside=inside.amin(-1),
-            on_table=table.amin(-1),
-            linear_slow=self.rest_linear - v[..., :3].norm(dim=-1).amax(-1),
-            angular_slow=self.rest_angular - v[..., 3:].norm(dim=-1).amax(-1),
+            on_table=table.amin(-1) - 0.005,
+            linear_slow=REST_LINEAR - v[..., :3].norm(dim=-1).amax(-1),
+            angular_slow=REST_ANGULAR - v[..., 3:].norm(dim=-1).amax(-1),
             broom_clear=tool,
             hand_clear=hand,
         )
@@ -109,20 +110,71 @@ class SweepMDP(FreeObjectMDP):
         material, between = geo.handle_grasp(self._pads(hand), *pose[:2])
         return material * self._closed_on_object(opening, self.held_band[1]), opening, between
 
-    @staticmethod
-    def _aligned(tcp, grasp, between):
-        return ((tcp - grasp).norm(dim=-1) < 0.025) & (between > 0.5)
+    def _tight(self, s):
+        # The 25 mm handle first touches both pads one tick beyond a
+        # 16-step rollout. Allow two more ticks of preload before lifting.
+        return self.state.get(s, "gripper_target")[:, 0] >= (
+            self.cfg.gripper_closed - self.cfg.gripper_speed * POLICY_DT
+        )
 
-    def _command_cost_before(self, s, a, c):
+    def _transport_grip(self, s, held, opening, between, distance):
+        # Predicted pads can drift a few mm off the handle during a push.
+        # Keep partial guidance only at a loaded width with the tendon tight.
+        low, high = self.held_band
+        near = self._tight(s) & (opening >= low) & (opening <= high) & (distance < 0.015)
+        return torch.maximum(held, near * between * distance_reward(distance))
+
+    def _commands(self, s, a, c, opening):
+        """Score the command at a fixed pre-step target, before contact can drift."""
         with torch.no_grad():
             pose = self._pose(s, c)
-            (tcp, _), hand = self._tcp_and_hand(s)
-            held, _, between = self._grasp_from_hand(pose, hand)
-            aligned = self._aligned(tcp, geo.grasp_pose(*pose[:2])[0], between)
-        # The expert keeps the tool in hand even after the last stroke.
-        return self.early_release_penalty * held * self._commands_open(a) + (
-            0.2 * (1 - held) * ~aligned * self._commands_closed(a)
-        )
+            broom, rotation, square, axes = pose
+            (tcp, wrist), hand = self._tcp_and_hand(s)
+            held, width, between = self._grasp_from_hand(pose, hand)
+            grasp, target = geo.grasp_pose(broom, rotation)
+            _, approach, angle = geo.approach(tcp, wrist, grasp, target)
+            distance = (tcp - grasp).norm(dim=1)
+            # Require a precise first close. Predicted TCP drift during the
+            # next 16 ticks must not penalize closing on a handle still between the pads.
+            closing = self.state.get(s, "gripper_target")[:, 0] > self.cfg.gripper_open
+            tolerance = torch.where(closing, GRASP_BELOW_TOP, 0.004)
+            aligned = (distance < tolerance) & (angle < 0.15) & between.bool()
+            carrying = self._transport_grip(s, held, width, between, distance).bool()
+            cubes, rotations, _ = self._cubes(s)
+            inside, _ = geo.placement(cubes, rotations, square, axes)
+            move, turn, push, _ = geo.stroke(broom, rotation, cubes, square, inside)
+            # Clear the 30 mm cubes before lateral travel or a wrist turn.
+            lift = move[:, 2] > CARRY - 0.035
+            move = torch.cat((move[:, :2] * ~lift[:, None], move[:, 2:]), 1)
+            turn = turn * ~lift[:, None]
+            loaded = carrying & self._tight(s)
+            move = torch.where(loaded[:, None], move, approach * ~aligned[:, None])
+            turn = torch.where(loaded[:, None], turn, geo.grasp_turn(wrist, target))
+            scale = self.cfg.position_scale
+            # Two ticks of lead at the expert speed. Regulate the bristle
+            # height independently even when the end of the stroke is far away.
+            lead = 2 * POLICY_DT * SWEEP_SPEED
+            along = move[:, :2] / move[:, :2].norm(dim=1, keepdim=True).clamp_min(lead)
+            sweep = torch.cat((lead * along, move[:, 2:]), 1)
+            move = torch.where((loaded & push)[:, None], sweep, move)
+            move = move / move.norm(dim=1, keepdim=True).clamp_min(scale)
+            turn = turn / turn.norm(dim=1, keepdim=True).clamp_min(self.cfg.orientation_scale)
+            load = spring_load(
+                self.state.get(s, "arm_q"), self.state.get(s, "q_des"), self.state.get(s, "qdot_des")
+            ).amax(1)
+        step = a[:, :6].clamp(-1, 1)
+        advance = move.norm(dim=1) - (move - step[:, :3]).norm(dim=1)
+        rotate = turn.norm(dim=1) - (turn - step[:, 3:6]).norm(dim=1)
+        motion = (load <= 0.6) * (0.25 * advance + 0.08 * rotate)
+        # Reward the first close and every millimetre of pad travel through
+        # contact. The pre-step hold penalty takes over on the following tick.
+        travel = 0.5 * (opening - self.held_band[1]).relu()
+        opened = self._commands_open(a)
+        close = aligned * (1 - opened) * distance_reward(travel)
+        weight = torch.where(carrying, 1.0, 0.4 + 0.6 * close)
+        cost = self.early_release_penalty * carrying * opened
+        cost = cost + 0.2 * (~carrying & ~aligned) * self._commands_closed(a)
+        return weight, motion - cost
 
     def _task_reward(self, s, a, s1, c):
         pose = self._pose(s1, c)
@@ -130,24 +182,21 @@ class SweepMDP(FreeObjectMDP):
         (tcp, wrist), hand = self._tcp_and_hand(s1)
         grasp, target = geo.grasp_pose(broom, rotation)
         held, opening, between = self._grasp_from_hand(pose, hand)
-        reach = self._approach_reaching(
-            tcp,
-            wrist,
-            grasp,
-            target,
-            self._gate(opening - self.held_band[1], 0.002),
-            held,
-            torch.zeros_like(held),
-            closing=self._aligned(tcp, grasp, between),
+        held = self._transport_grip(s1, held, opening, between, (tcp - grasp).norm(dim=1))
+        approach, _, _ = geo.approach(tcp, wrist, grasp, target)
+        ready = (opening >= self.held_band[1]) | (
+            ((tcp - grasp).norm(dim=1) < 0.025) & between.bool()
         )
+        reach = torch.where(held.bool(), 1.0, approach * (0.25 + 0.75 * ready))
+        weight, command = self._commands(s, a, c, opening)
         cubes, rotations, _ = self._cubes(s1)
         inside, table = geo.placement(cubes, rotations, square, axes)
-        swept = self._gate(inside, 0.005) * self._gate(table, 0.003)
-        # A change of target can lose at most half of one cube's entry bonus.
-        transport = geo.progress(cubes, square) + swept.sum(-1)
-        guide = geo.guidance(broom, cubes, square, inside)
+        _, _, _, guide = geo.stroke(broom, rotation, cubes, square, inside)
+        # The entry gain exceeds the entire cost of aiming at the next cube.
+        swept = geo.entry(inside) * self._gate(table, 0.003)
         return POLICY_DT * (
-            0.2 * (reach + held * (transport + 0.5 * guide))
-            + self.placed_weight * swept.prod(-1)
-            - self._command_cost_before(s, a, c)
+            0.2 * reach * weight
+            + held * (0.2 * geo.progress(cubes, square) + 0.15 * guide)
+            + 0.36 * swept.sum(-1)
+            + command
         )

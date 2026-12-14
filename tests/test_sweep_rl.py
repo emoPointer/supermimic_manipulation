@@ -144,6 +144,130 @@ def test_grip_and_sweep_gradients(mdp):
     assert dx[0] < 0 and dx[0].item() == pytest.approx(dx[1].item() / 4)
 
 
+def test_aligned_first_close_and_first_contact(mdp):
+    contact, c = _held(mdp)
+    empty = contact.clone()
+    mdp.state.get(empty, "gripper_q").zero_()
+    for post in (empty, contact):
+        values, slope = command_slopes(mdp, empty, post, c, (-1.0, 1.0, 2.0))
+        assert values[0] > values[1] and (slope < 0).all()
+    action = torch.zeros(1, 7)
+    action[:, 6] = -1
+    still = mdp._task_reward(empty, action, empty, c)
+    for axis in range(3):
+        moving = action.clone()
+        moving[:, axis] = 0.5
+        assert mdp._task_reward(empty, moving, empty, c) < still
+    # A centimetre of model drift must not trigger a premature close, nor
+    # reverse one already in progress while the handle remains between the pads.
+    mdp.state.get(empty, "object_position")[:, 2] += 0.010
+    _, slope = command_slopes(mdp, empty, empty, c, (-0.5,))
+    assert slope.item() > 0
+    mdp.state.get(empty, "gripper_target").fill_(0.4)
+    _, slope = command_slopes(mdp, empty, empty, c, (-0.5,))
+    assert slope.item() < 0
+
+
+def test_approach_cannot_gain_by_raising_the_waypoint():
+    yaw = torch.arange(360).deg2rad()
+    outward = torch.stack((yaw.cos(), yaw.sin()), 1)
+    target = top_down(yaw)
+    grasp = torch.zeros(len(yaw), 3)
+    torch.testing.assert_close(geo.grasp_turn(top_down(yaw + torch.pi), target), grasp)
+    for z in (0.02, 0.06, 0.10):
+        tcp = torch.cat((0.01 * outward, torch.full((len(yaw), 1), z)), 1).requires_grad_()
+        reach, _, _ = geo.approach(tcp, target, grasp, target)
+        (slope,) = torch.autograd.grad(reach.sum(), tcp)
+        assert ((slope[:, :2] * outward).sum(1) < 0).all()
+
+
+def test_carry_over_the_cube_then_push_past_contact():
+    # The other block becomes farther out during the stroke. Keep this one
+    # in front of the teeth until it is safely inside the square.
+    positions = torch.tensor([
+        [0.10, 0, 0.003], [0.10, 0, 0.050], [0.23, 0, 0.050],
+        [0.23, 0, 0.003], [0.216, 0, 0.003], [0.142, 0, 0.003],
+    ])
+    positions[:, 2] += TABLE_Z
+    positions.requires_grad_()
+    n = len(positions)
+    rot = rotation_z(torch.full((n,), torch.pi / 2))
+    square = torch.zeros_like(positions)
+    cubes = torch.zeros(n, 3, 3)
+    cubes[:, :, 2] = TABLE_Z + task.CUBE_HALF
+    cubes[:, 0, 0] = 0.184
+    cubes[-1, 0, 0] = 0.11
+    cubes[:, 1, 1] = 0.15
+    axes = torch.eye(3).expand(n, 3, 3)
+    inside, _ = geo.placement(cubes, axes[:, None], square, axes)
+    move, turn, push, guide = geo.stroke(positions, rot, cubes, square, inside)
+    assert move[0, 2] > 0 and move[1, 0] > 0 and move[2, 2] < 0
+    assert push.tolist() == [False] * 3 + [True] * 3
+    assert (move[3:, 0] < 0).all() and (guide.diff() > 0).all()
+    assert turn.abs().max() < 1e-6
+    (slope,) = torch.autograd.grad(guide.sum(), positions)
+    assert (slope[3:, 0] < 0).all()
+    # A lagging model cube can overlap the moving bristles. Never descend
+    # on top of it or push it back out from the wrong side.
+    lag = positions[:3].detach().clone()
+    lag[:, 0] = torch.tensor([0.190, 0.190, 0.178])
+    lag[2, 2] = lag[0, 2]
+    move, _, push, _ = geo.stroke(lag, rot[:3], cubes[:3], square[:3], inside[:3])
+    assert push.tolist() == [True, False, False]
+    assert move[0, 0] < 0 and move[1, 2].abs() < 1e-6 and move[2, 2] > 0
+
+
+def test_sweep_turn_and_entered_cube_protection():
+    # A face parallel to the push direction must turn before descending.
+    # A seated cube near the tape is no longer a target after back-off.
+    square = torch.zeros(3, 3)
+    cubes = torch.zeros(3, 3, 3)
+    cubes[:, :, 2] = TABLE_Z + task.CUBE_HALF
+    cubes[:, 0, 0] = torch.tensor([0.18, 0.049, 0.049])
+    cubes[:, 1, 1] = torch.tensor([0.15, 0.15, 0.035])
+    cubes[:, 2, 1] = -0.035
+    axes = torch.eye(3).expand(3, 3, 3)
+    inside, _ = geo.placement(cubes, axes[:, None], square, axes)
+    broom = torch.tensor([[0.226, 0, 0.05], [0.13, 0, 0.003], [0.13, 0, 0.003]])
+    broom[:, 2] += TABLE_Z
+    move, turn, push, _ = geo.stroke(broom, axes, cubes, square, inside)
+    assert not push.any() and turn[0, 2].abs() > 1.5 and move[0, 2].abs() < 1e-6
+    assert move[1, 1] > 0.15 and move[1, 2] > 0
+    assert not move[2, :2].any() and move[2, 2] > 0 and not turn[2].any()
+
+
+def test_tape_crossing_blends_into_next_stroke(mdp):
+    s, c = _held(mdp, 43)
+    # A 0.25 mm nudge across either edge of the 10 mm band should change
+    # the score by at most a small fraction of one cube, including handoff.
+    square = mdp.context.get(c, "fixture_position")
+    mdp.state.get(s, "cube_0_position")[:, 0] = square[:, 0] + torch.linspace(0.05525, 0.04475, 43)
+    mdp.state.get(s, "cube_1_position")[:, 0] += 0.15
+    a = torch.zeros(len(s), 7)
+    a[:, 6] = -1
+    increments = mdp._task_reward(s, a, s, c).diff()
+    assert (increments > 0).all() and increments.max() < 0.001
+
+
+def test_transport_drift_preserves_guidance_only_at_a_loaded_width(mdp):
+    s, _ = _held(mdp, 5)
+    mdp.state.get(s, "gripper_target")[:4] = 0.8
+    held = torch.zeros(5)
+    opening = torch.tensor([0.025, 0.019, 0.025, 0.025, 0.025])
+    between = torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0])
+    distance = torch.tensor([0.005, 0.005, 0.005, 0.020, 0.005])
+    guide = mdp._transport_grip(s, held, opening, between, distance)
+    assert 0 < guide[0] < 1 and not guide[1:].any()
+
+
+def test_native_height_and_rest_limits(mdp):
+    s, c = _held(mdp, 4)
+    mdp.state.get(s, "cube_0_position")[1, 2] += 0.006
+    mdp.state.get(s, "cube_1_velocity")[2, 0] = 0.011
+    mdp.state.get(s, "cube_2_velocity")[3, 3] = 0.11
+    assert mdp._candidate(s, c).tolist() == [1, 0, 0, 0]
+
+
 def test_candidate_limits_and_streak(mdp):
     s, c = _held(mdp, 7)
     g = mdp.state.get
@@ -264,6 +388,8 @@ def test_expert_candidates_holds_and_success(tmp_path):
         "after_stroke_1",
         "before_last_stroke",
         "all_swept",
+        "mid_stroke_0",
+        "mid_stroke_1",
     ]
     seeds = list(range(4))
     with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
@@ -307,6 +433,12 @@ def test_expert_candidates_holds_and_success(tmp_path):
             fields = rows[name]
             indices = fields["phase"][fields["seed"].argsort()]
             assert [phases[i] for i in indices] == [f"{phase}_{k}" for k in (2, 2, 1, 1)]
+        for i in range(2):
+            fields = rows[f"mid_stroke_{i}"]
+            assert fields["phase"].eq(phases.index(f"sweep_{i}")).all()
+            # The collector samples before stepping. Frame zero is the
+            # first completed step, so inspect the preceding endpoint.
+            assert contact.view(-1, 4)[fields["step"] - 1, fields["seed"]].all()
         for name, fields in rows.items():
             assert sorted(fields["seed"].tolist()) == seeds
             report = validate_detailed(env, fields, name)
@@ -314,6 +446,17 @@ def test_expert_candidates_holds_and_success(tmp_path):
         meta = dict(controller="imp", physics_dt=env.physics_dt, policy_dt=env.step_dt)
     bank = tmp_path / "bank.pt"
     torch.save(dict(task="sweep", categories=list(categories), states=rows, meta=meta), bank)
+    starts = [8, 9, 8, 9]
+    cfg = make_train_env_cfg("sweep", 4, bank, play=True, forced_category=starts, episode_seeds=seeds)
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        env.reset()
+        for i, category in enumerate(starts):
+            assert torch.equal(env.sim.data.qpos[i], rows[list(categories)[category - 1]]["qpos"][i])
+
+    # Evaluation may keep its original seven-category bank.
+    legacy = {name: rows[name] for name in list(categories)[:7]}
+    bank = tmp_path / "legacy.pt"
+    torch.save(dict(task="sweep", categories=list(legacy), states=legacy, meta=meta), bank)
     cfg = make_train_env_cfg("sweep", 4, bank, play=True, forced_category=7, episode_seeds=seeds)
     with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
         env.reset()
@@ -329,5 +472,5 @@ def test_expert_candidates_holds_and_success(tmp_path):
             steps[(steps == 0) & success] = step
             if steps.all():
                 break
-        print("accepted 28/28, all_swept seeds and steps", rows["all_swept"]["seed"], steps)
+        print("accepted 36/36, all_swept seeds and steps", rows["all_swept"]["seed"], steps)
         assert (steps >= 10).all()

@@ -28,6 +28,10 @@ RESET_CATEGORIES = {
     # One pass can push two cubes inside. Other layouts need a spare stroke.
     "before_last_stroke": Category(tuple(f"lower_{k}" for k in range(STROKES)), "grasped"),
     "all_swept": Category(tuple(f"free_{k}" for k in range(STROKES)), "grasped"),
+    # The long pushes rarely reach the tape within an imagination window.
+    # Start with the bristles already driving a cube. Keep old bank IDs intact.
+    "mid_stroke_0": Category("sweep_0", "grasped", midpoint=True),
+    "mid_stroke_1": Category("sweep_1", "grasped", midpoint=True),
 }
 
 CONTACT_CAPACITY = (48, 176)

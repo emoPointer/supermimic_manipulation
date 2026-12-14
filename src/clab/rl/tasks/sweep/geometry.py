@@ -9,9 +9,10 @@ from torch.nn.functional import normalize
 
 from clab.cell.workspace import TABLE_Z
 from clab.expert import fold_yaw, top_down
-from clab.rl.kuka_mdp import _pose_in
+from clab.rl.kuka_mdp import _pose_in, rotation_vector
 from clab.rl.task_geometry import (
     distance_reward,
+    imagined_grasp_angle,
     pad_gaps_at_pose,
     pad_pinch_segment,
     pad_segment_overlap,
@@ -72,18 +73,82 @@ def progress(cubes, square):
     return distance_reward((cubes[..., :2] - square[:, None, :2]).norm(dim=-1)).mean(-1)
 
 
-def guidance(broom, cubes, square, inside):
-    """Guide the head behind the farthest unswept cube, then lift above the cubes."""
-    # Moving a cube away from the tape must never improve the guidance gradient.
+def approach(tcp, wrist, grasp, target):
+    """Count the descent too, so drifting sideways cannot shorten the reach."""
+    angle = imagined_grasp_angle(wrist, target)
+    delta = grasp - tcp
+    lateral = delta[:, :2].norm(dim=-1)
+    lift = 0.06 * (1 - torch.exp(-((lateral / 0.04).square() + (angle / 0.35).square())))
+    offset = torch.cat((delta[:, :2], delta[:, 2:] + lift[:, None]), 1)
+    reach = 0.5 * (distance_reward(offset.norm(dim=1) + lift) + distance_reward(0.15 * angle))
+    return reach, offset, angle
+
+
+def grasp_turn(wrist, target):
+    """Choose the same jaw symmetry as imagined_grasp_angle."""
+    xy = target[:, :, :2]
+    opposite = (xy * wrist[:, :, :2]).sum((1, 2)) < 0
+    nearest = torch.where(opposite[:, None, None], -xy, xy)
+    return rotation_vector(torch.cat((nearest, target[:, :, 2:]), 2) @ wrist.mT)
+
+
+def entry(inside):
+    """Fraction of the band from 5 mm outside to the expert's 5 mm inset."""
+    return (0.5 + 0.5 * inside / task.INSIDE_MARGIN).clamp(0, 1)
+
+
+def stroke(broom, rotation, cubes, square, inside):
+    """Bristle displacement (m), world turn (rad), push mask and path score."""
+    height = broom[:, 2] - TABLE_Z
+    # Keep a cube already in front of the teeth as it overtakes the next
+    # farthest cube. Moving the cube itself must not improve the aiming score.
     with torch.no_grad():
         delta = cubes[..., :2] - square[:, None, :2]
-        distances = delta.norm(dim=-1).masked_fill(inside >= 0, -1)
-        far = distances.argmax(-1)
-        outward = delta.gather(1, far[:, None, None].expand(-1, 1, 2)).squeeze(1)
+        outward = normalize(delta, dim=-1)
+        relative = broom[:, None, :2] - cubes[..., :2]
+        along = (relative * outward).sum(-1)
+        lateral = (relative - along[..., None] * outward).norm(dim=-1)
+        face = (rotation[:, None, :2, 1] * outward).sum(-1)
+        # Leave room to lower. Once down, the model can lag the real cube
+        # by a full half-width. Keep pushing only while still on the outer side.
+        low = height[:, None] < 0.010
+        clearance = torch.where(low, 0.0, task.COMB_HALF)
+        behind = (along > clearance) & (along < 0.060) & (lateral < task.CUBE_HALF)
+        lined_up = behind & (face.abs() > 0.98)
+        # Finish a push a few mm inside the tape, but never return for a
+        # marginally seated cube once the head has moved away.
+        engaged = lined_up & low
+        remaining = (inside < 0) | (engaged & (inside < task.INSIDE_MARGIN))
+        priority = delta.norm(dim=-1) + lined_up
+        index = priority.masked_fill(~remaining, -1).argmax(1)
+        row = torch.arange(len(broom), device=broom.device), index
+        active = remaining.any(1)
+        order = priority.argsort(dim=1, descending=True)
         offset = task.CUBE_RADIUS + task.COMB_HALF + task.STANDOFF[0]
-        start = square[:, :2] + outward + offset * normalize(outward, dim=-1)
-    height = broom[:, 2] - TABLE_Z
-    error = torch.cat((broom[:, :2] - start, (height - task.SWEEP_GAP)[:, None]), -1)
-    return distance_reward(
-        torch.where((inside >= 0).all(-1), (height - task.CARRY).abs(), error.norm(dim=-1))
-    )
+        start = cubes[..., :2] + offset * outward
+        end = square[:, None, :2] + (task.GOAL_R + task.CUBE_HALF + task.COMB_HALF) * outward
+        # Either long face can push. Keep the bristles level with the table.
+        normal = torch.where((face < 0)[..., None], -outward, outward)
+        zero = torch.zeros_like(face)
+        x, y = normal.unbind(-1)
+        target = torch.stack((y, x, zero, -x, y, zero, zero, zero, zero + 1), -1)
+
+    turn = rotation_vector(target.unflatten(-1, (3, 3)) @ rotation[:, None].mT)
+    xy = torch.where(engaged[..., None], end, start) - broom[:, None, :2]
+    dz = torch.where(lined_up, task.SWEEP_GAP, task.CARRY) - height[:, None]
+    # Include the unfinished descent and stroke before the waypoint switches.
+    # Once down, the target stays at the end of the stroke, never behind the head.
+    travel = xy.norm(dim=-1) + task.HEAD_HALF[0] * turn.norm(dim=-1)
+    travel = travel + (~engaged) * (end - start).norm(dim=-1)
+    path = dz.abs() + travel + (~lined_up) * (task.CARRY - task.SWEEP_GAP)
+    # Fade from this stroke to the next across the tape, without a score
+    # jump at either edge. Only the command needs one discrete target.
+    lift = task.CARRY - height
+    guide = distance_reward(lift.abs())
+    scores = distance_reward(path).gather(1, order)
+    swept = entry(inside).gather(1, order)
+    for i in reversed(range(len(task.CUBES))):
+        guide = torch.lerp(scores[:, i], guide, swept[:, i])
+    move_z = torch.where(active, dz[row], lift)
+    move = torch.cat((xy[row] * active[:, None], move_z[:, None]), 1)
+    return move, turn[row] * active[:, None], engaged[row] & active, guide
