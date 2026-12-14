@@ -52,7 +52,7 @@ _CONTACT_CAPACITY = {
     "banana": (40, 160),
     "door_open": (48, 176),
     "shelf_place": (112, 360),
-    "knob_turn": (28, 120),
+    "knob_turn": (64, 256),
     "square": square_binding.CONTACT_CAPACITY,
     "sweep": sweep_binding.CONTACT_CAPACITY,
     "mug_hang": mug_hang_binding.CONTACT_CAPACITY,
