@@ -31,7 +31,7 @@ from clab.rl.export import DeployedKukaPolicy
 from clab.rl.kinematics import GripperKinematics, IiwaKinematics
 from clab.rl.kuka_mdp import Fields, matrix_to_six, six_to_matrix
 from clab.rl.reset_categories import Category, categories_for
-from clab.rl.resets import restore
+from clab.rl.resets import restore, snapshot
 from clab.rl.task_geometry import distance_reward
 from clab.rl.tasks.shape_sorter import geometry as geo
 from clab.rl.tasks.shape_sorter.binding import CONTACT_CAPACITY
@@ -401,6 +401,126 @@ def test_aperture_requires_angular_alignment():
     assert geo.in_aperture(offset, tilt, yaw).tolist() == [True, False, False]
 
 
+def test_pick_uses_central_wrist_branch(mdp):
+    s, c, tcp = scene(mdp, 4)
+    _, wrist = IiwaKinematics.tcp_pose(mdp.state.get(s, "arm_q"))
+    wrist = rotation_z(s.new_full((4,), 2.8)) @ wrist
+    _, r, _, _ = mdp._poses(s, c)
+    move, turn, lift = geo.approach(tcp, wrist, tcp, r[:, 0], torch.arange(4))
+    assert (turn[:, 2] < -2.7).all() and (lift > 0.09).all()
+    torch.testing.assert_close(move[:, 2], lift)
+
+
+@pytest.mark.parametrize("i", range(4), ids=task.SHAPES)
+def test_guide_closes_lifts_and_centres_before_release(mdp, i):
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    xy = task.PARTS[task.SHAPES[i]]["grasp_xy"]
+    p = g(s, BLOCKS[i] + "_position")
+    p.copy_(tcp - s.new_tensor((*xy, task.HALF_HEIGHT - task.GRASP_BELOW_TOP)))
+    # Same grasp geometry. Open, loaded over the table, loaded 5 mm
+    # right of the aperture and one carry height above the sorter.
+    base = mdp.context.get(c, "fixture_position")
+    base[:2, 2] = p[:2, 2] - task.HALF_HEIGHT
+    base[2] = p[2] - s.new_tensor((*task.HOLES[task.SHAPES[i]]["centre"], geo.SEAT))
+    base[2, 0] -= 0.005
+    base[2, 2] -= task.BASE_TOP - task.HOLE_FLOOR + task.CARRY
+    driver = 0.46 if task.SHAPES[i] == "triangle" else 0.41
+    g(s, "gripper_q")[1:] = driver * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[1:] = mdp.cfg.gripper_closed
+    action = s.new_zeros(3, 7)
+    action[0, 2] = 0.5
+    action[0, 6] = 1.5
+    score = mdp._task_reward(s, action.requires_grad_(), s, c)
+    grad = torch.autograd.grad(score.sum(), action)[0]
+    assert (grad[:, 6] < 0).all()
+    assert grad[0, 2] < 0 < grad[1, 2]
+    assert grad[2, 0] < 0 and grad[2, 2] < 0
+    # Newly touching pads do not yet have the preload for a lift.
+    g(s, "gripper_target")[1] = 0.56
+    assert not mdp._waypoint(s, c)[0][1].any()
+
+
+def test_predicted_closure_cannot_pass_through_a_centred_block(mdp):
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    g(s, "object_position")[:2] = tcp[:2] - s.new_tensor((0, 0, 0.022))
+    hinges = s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_q")[:] = 0.39 * hinges
+    g(s, "gripper_target")[:] = 0.50
+    delta = s.new_zeros(len(s), mdp.delta_dim)
+    mdp.delta.get(delta, "gripper_q")[:] = 0.08 * hinges
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = s.new_tensor((-1, 1, -1))
+    post = mdp.integrate(s, delta, a, c)
+    width = mdp.gripper.opening(mdp._hand(post))
+    assert mdp.held_band[0][0] < width[0] < mdp.held_band[0][1]
+    # Keep unconstrained dynamics on opening or a missed approach.
+    torch.testing.assert_close(g(post, "gripper_q")[1:], (0.47 * hinges).expand(2, -1))
+    assert g(post, "gripper_target")[0] > g(s, "gripper_target")[0]
+
+
+@pytest.mark.parametrize("obj", BLOCKS)
+def test_candidate_rejects_hover_floor_penetration_and_slow_motion(mdp, obj):
+    s, c, _ = scene(mdp, 6)
+    g = mdp.state.get
+    p = g(s, obj + "_position")
+    p[1, 2] += 0.0001
+    p[2, 2] -= 0.0011
+    p[3, 0] += 0.0051
+    g(s, obj + "_velocity")[4, 0] = 0.011
+    g(s, obj + "_velocity")[5, 5] = 0.11
+    assert mdp._candidate(s, c).tolist() == [1, 0, 0, 0, 0, 0]
+
+
+def test_seating_beats_hover_even_if_neighbours_move(mdp):
+    s, c, tcp = scene(mdp, 1)
+    g = mdp.state.get
+    delta = tcp - s.new_tensor((0, 0, 0.022)) - g(s, "square_position")
+    mdp.context.get(c, "fixture_position").add_(delta)
+    for obj in BLOCKS:
+        g(s, obj + "_position").add_(delta)
+    g(s, "gripper_q")[:] = 0.41 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[:] = mdp.cfg.gripper_closed
+    a = s.new_zeros(1, 7)
+    a[:, 6] = 1
+    hover = s.clone()
+    g(hover, "square_position")[:, 2] += task.DEPTH_TOL + 0.0001
+    assert mdp._waypoint(hover, c)[5].all()  # aligned low release
+    assert mdp._waypoint(s, c)[4].all()  # still held on the seat
+    for obj in BLOCKS:
+        if obj != "square":
+            g(s, obj + "_velocity")[:, 0] = 0.011
+    assert mdp._task_reward(s, -a, s, c) > mdp._task_reward(hover, a, hover, c)
+    assert not mdp._candidate(s, c).any()
+
+
+def test_tilted_support_requires_contact_at_the_low_edge(mdp):
+    s, c, _ = scene(mdp, 2)
+    g = mdp.state.get
+    angle = s.new_tensor(0.08)
+    turn = s.new_zeros(2, 3)
+    turn[:, 0] = angle
+    g(s, "square_rotation").copy_(matrix_to_six(rotation_from_vector(turn)))
+    # A tilted square can touch the floor while its centre is well above
+    # the nominal seat. Raise the second by another 0.1 mm to lose contact.
+    height = task.HALF_HEIGHT * (angle.cos() - 1) + 0.0225 * angle.sin()
+    g(s, "square_position")[:, 2] += height + s.new_tensor((0, 0.0001))
+    assert mdp._candidate(s, c).tolist() == [1, 0]
+
+
+def test_bilateral_pinch_can_slip_off_the_nominal_midline(mdp):
+    s, c, tcp = scene(mdp, 2)
+    g = mdp.state.get
+    g(s, "square_position").copy_(tcp - s.new_tensor((0.010, 0, 0.022)))
+    g(s, "gripper_q")[:] = s.new_tensor([0.41, 0.39])[:, None] * s.new_tensor((1, 0, 1, -1) * 2)
+    (_, wrist), hand = mdp._tcp_and_hand(s)
+    p, r, *_ = mdp._poses(s, c)
+    points, _ = geo.grasps(p, r, wrist)
+    held, between, _ = mdp._pinches(hand, p, r, points)
+    assert not between[:, 1].any() and held[:, 1].tolist() == [1, 0]
+
+
 def test_lifted_grip_drift_keeps_partial_guidance(mdp):
     s, c, tcp = scene(mdp, 4)
     g = mdp.state.get
@@ -471,7 +591,7 @@ def test_candidate_limits_and_streak(mdp):
     p[13, 0] += 0.006
     p[13, 2] -= 0.006
     valid = s.new_zeros(len(s))
-    valid[[0, 13]] = 1
+    valid[0] = 1  # Row 13 is both outside the native aperture and through the floor.
     margins = mdp.candidate_margins(s, c)
     passed = torch.stack(
         [v > 0 if k in mdp.strict_margins else v >= 0 for k, v in margins.items()]
@@ -586,9 +706,7 @@ def expert_trace(env, categories):
         frames.append((*adapter.read(), won, touches))
         return won
 
-    extra = {
-        key: Category(key, "grasped") for key in ("insert_0", "insert_1", "insert_2", "carry_2")
-    }
+    extra = {key: Category(key, "grasped") for key in ("insert_0", "insert_1", "insert_2")}
     rows, outcomes, retry, _ = collect._episode_batch(
         env, replace(task.TASK, success=observe), categories | extra, list(range(4))
     )
@@ -598,6 +716,11 @@ def expert_trace(env, categories):
     check_trace(adapter.mdp, trace)
     check_expert_staircase(adapter.mdp, rows, trace)
     check_contact_scan(env, rows)
+    steps = {key: row["step"][row["seed"].argsort()] for key, row in rows.items()}
+    for k in range(3):
+        start, end = steps[f"carry_{k}"], steps[f"insert_{k}"]
+        expected = torch.where(torch.arange(4) % 2 == 0, end, (start + end) // 2)
+        assert torch.equal(steps[f"lowering_{k}"], expected)
     return {name: rows[name] for name in categories}
 
 
@@ -615,6 +738,9 @@ def bank(tmp_path_factory):
         "after_third",
         "carry_3",
         "inserted_3",
+        "carry_2",
+        *(f"lowering_{k}" for k in range(4)),
+        *(f"pickup_{k}" for k in range(4)),
     ]
     with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
         rows = expert_trace(env, categories)
@@ -623,13 +749,40 @@ def bank(tmp_path_factory):
             report = collect.validate_detailed(env, row, name)
             assert report["accepted"].all(), (name, report)
             rows[name] = collect._rows(row, row["seed"].argsort())
-        print("36/36 held")
+        assert len(rows) == 18
+        print("72/72 held")
+        for k in range(4):
+            pickup = rows[f"pickup_{k}"]
+            torch.testing.assert_close(
+                pickup["gripper_target"][::2], torch.full_like(pickup["gripper_target"][::2], 0.64)
+            )
+            assert ((pickup["gripper_goal"][1::2] > 0) == (k == 0)).all()
+            lower = rows[f"lowering_{k}"]["step"] - rows[f"carry_{k}"]["step"]
+            assert (lower > 0).all()
+            if k == 3:
+                assert (lower == 16).all()
         meta = dict(
             controller="imp", physics_dt=env.physics_dt, policy_dt=env.step_dt, seeds=list(range(4))
         )
     path = tmp_path_factory.mktemp("sorter") / "bank.pt"
     torch.save(dict(task="shape_sorter", categories=list(categories), states=rows, meta=meta), path)
     return path
+
+
+@torch.no_grad()
+def test_restored_starts(bank):
+    rows = torch.load(bank, weights_only=True)["states"]
+    categories = torch.arange(1, len(rows) + 1).repeat_interleave(2)
+    cfg = make_train_env_cfg(
+        "shape_sorter", len(categories), bank, play=True, forced_category=categories,
+        episode_seeds=[0, 1] * len(rows),
+    )
+    with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
+        env.reset()
+        actual = snapshot(env, torch.arange(len(categories)))
+        assert torch.equal(env.extras["reset_category"], categories)
+        for key in ("qpos", "gripper_goal", "gripper_target"):
+            assert torch.equal(actual[key], torch.cat([row[key][:2] for row in rows.values()]))
 
 
 @pytest.mark.parametrize("lift", [0.0, 0.05])
@@ -669,7 +822,7 @@ def test_random_capacity(bank, worlds):
     cfg = make_train_env_cfg("shape_sorter", worlds, bank, seed=17, forced_category=0)
     generator = torch.Generator().manual_seed(42)
     with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
-        for label, category in (("live", 0), ("mixed", torch.arange(worlds) % 10)):
+        for label, category in (("live", 0), ("mixed", torch.arange(worlds) % 19)):
             env.event_manager.get_term_cfg("reset_from_bank").params["category"] = category
             env.reset()
             assert (env.extras["reset_category"] == category).all()
@@ -682,6 +835,12 @@ def test_random_capacity(bank, worlds):
 
 
 def test_eval_policy(bank, checkpoint, tmp_path):
+    # Old held-out banks retain the original ten evaluation starts, including home.
+    original = torch.load(bank, weights_only=True)
+    original["categories"] = original["categories"][:9]
+    original["states"] = {k: original["states"][k] for k in original["categories"]}
+    legacy_bank = tmp_path / "legacy.pt"
+    torch.save(original, legacy_bank)
     report = tmp_path / "eval.json"
     main(
         [
@@ -692,7 +851,7 @@ def test_eval_policy(bank, checkpoint, tmp_path):
             "--checkpoint",
             str(checkpoint),
             "--bank",
-            str(bank),
+            str(legacy_bank),
             "--episodes-per-category",
             "1",
             "--clab-seeds",
@@ -708,7 +867,7 @@ def test_eval_policy(bank, checkpoint, tmp_path):
         ]
     )
     results = json.loads(report.read_text())["held_out"]
-    assert list(results) == ["full_task", *categories_for("shape_sorter")]
+    assert list(results) == ["full_task", *original["categories"]]
     assert all(row["episodes"] == 1 and not row["nonfinite"] for row in results.values())
 
 

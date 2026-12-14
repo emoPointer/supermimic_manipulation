@@ -238,19 +238,11 @@ def _shape_rotations(env):
 
 
 def _shape_start(env, category):
-    completed = {
-        "pick_0_approach": 0,
-        "pick_0_descend": 0,
-        "carry_0": 0,
-        "retreat_0": 1,
-        "carry_1": 1,
-        "retreat_1": 2,
-        "retreat_2": 3,
-        "carry_3": 3,
-        "insert_3": 3,
-    }
+    # A round's block counts only after release, never during insertion.
+    phase, k, *_ = category.phase.split("_")
+    completed = int(k) + int(phase == "retreat")
     inserted = shape.inserted(env)
-    count_ok = inserted.sum(1) == completed[category.phase]
+    count_ok = inserted.sum(1) == completed
     return _sort_positions(env, shape.SHAPES), _shape_rotations(env), inserted, count_ok
 
 
@@ -273,18 +265,40 @@ def _shape_ok(env, category, contacts, start):
         [env.scene[f"{name}_support"].data.found.flatten(1).any(1) for name in shape.SHAPES], 1
     )
     stable &= ((inside & supported & ~touching) == inserted).all(1)
-    if category.condition == "grasped":
+    if category.condition in ("grasped", "lowering"):
         # A held block cannot satisfy native inserted(), which requires release.
-        if category.phase == "insert_3":
+        if category.condition == "lowering":
+            near = (
+                (lateral < shape.CLEARANCE + 0.002)
+                & (depth > -0.001)
+                & (bottom < shape.HOVER + DRIFT_LIMIT)
+            )
+        elif category.phase == "insert_3":
             near = inside
         else:
             # The expert ends carry within 8 mm, before the precision alignment.
             near = torch.hypot(lateral, bottom - shape.CARRY) < 0.008 + DRIFT_LIMIT
         return stable & (near & touching & _pinched(env, shape.SHAPES, contacts)).any(1)
-    empty = (arm_term(env)._gripper_goal[:, 0] == 0) & ~touching.any(1) & ~robot_touches(env, "base")
-    if category.condition == "pregrasp":
-        between = [_between_pads(env, name, contacts.pad_ids) for name in shape.SHAPES]
-        empty &= torch.stack(between, 1).any(1)
+    arm = arm_term(env)
+    empty = (arm._gripper_goal[:, 0] == 0) & ~touching.any(1) & ~robot_touches(env, "base")
+    if category.condition in ("pregrasp", "pickup"):
+        between = torch.stack([_between_pads(env, name, contacts.pad_ids) for name in shape.SHAPES], 1)
+        if category.condition == "pickup":
+            # A distant block can project between the jaws after retreat.
+            # Allow the 15 mm approach jitter, 8 mm tolerance and triangle offset.
+            tcp = arm.tcp_pose()[0]
+            near = (positions[..., :2] - tcp[:, None, :2]).norm(dim=-1) < 0.030
+            between &= near & ~inserted
+        empty &= between.any(1)
+    if category.condition == "pickup":
+        # Only the first pickup mixes two loaded starts (table and carry).
+        # Later pickups mix the table pinch with the open descent.
+        pinched = _pinched(env, shape.SHAPES, contacts) & touching
+        closed = arm._gripper_goal[:, 0] == arm.cfg.gripper_closed
+        if category.phase == "pick_0_descend":
+            return stable & closed & pinched.any(1)
+        on_table = (bottom + shape.BASE_TOP).abs() < DRIFT_LIMIT
+        return stable & (empty | (closed & (pinched & on_table).any(1)))
     return stable & empty
 
 

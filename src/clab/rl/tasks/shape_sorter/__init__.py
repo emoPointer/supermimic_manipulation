@@ -16,4 +16,26 @@ RESET_CATEGORIES = {
     "after_third": Category("retreat_2", "approach"),
     "carry_3": Category("carry_3", "grasped"),
     "inserted_3": Category("insert_3", "grasped"),
+    # Preserve all nine original indices. Each carry ends above the matching
+    # hole, before the expert starts its precision insertion servo.
+    "carry_2": Category("carry_2", "grasped"),
+    # Even seeds end insertion before opening, odd seeds sample mid-descent.
+    # Round 3 already has the end, so bridge it from carry at one horizon.
+    **{
+        f"lowering_{k}": Category(f"insert_{k}", "lowering", alternate_midpoint=f"insert_{k}")
+        for k in range(3)
+    },
+    "lowering_3": Category("carry_3", "lowering", after_steps=16),
+    # All close phases share a name. Count from the preceding descent to
+    # catch a bilateral pinch with the first lift still in view. Odd seeds
+    # sample the open descent, or mid-carry where pre_grasp_0 already exists.
+    **{
+        f"pickup_{k}": Category(
+            f"pick_{k}_descend",
+            "pickup",
+            after_steps=16,
+            alternate_midpoint=f"pick_{k}_descend" if k else "carry_0",
+        )
+        for k in range(4)
+    },
 }

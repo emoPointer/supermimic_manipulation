@@ -11,7 +11,7 @@ import torch
 
 from clab.env.task import rotation_z
 from clab.rl.task_geometry import part_boxes_on, safe_atan2
-from clab.tasks.shape_sorter.task import SHAPES
+from clab.tasks.shape_sorter.task import HALF_HEIGHT, SHAPES
 
 
 def _bounds(probes, position, axes, hull):
@@ -31,11 +31,78 @@ def _slanted(rotation):
     return rotation @ rotation.new_tensor(((a, -a, 0), (0.5, 0.5, 0), (0, 0, 1)))
 
 
+def _edge_gap(name, axes, delta, half, pad):
+    """Project the pad against rim edges and vertical sides in block axes."""
+    # Face normals alone can still overlap as a tilted pad leaves the upper rim.
+    # Work in block axes, with the origin at the collider bounds' centre.
+    if name == "cross":
+        # A tilted cross can catch the pads by either end of a narrow arm.
+        basis = torch.eye(3, device=axes.device, dtype=axes.dtype)
+        directions = torch.linalg.cross(axes.unsqueeze(-2), basis[None, None, None]).flatten(2, 3)
+    else:
+        width = axes[..., 0, :]
+        zero = torch.zeros_like(width[..., 0])
+        radial = torch.stack((width[..., 1], -width[..., 0], zero), -1)
+        length = axes[..., 2, :]
+        back = torch.stack((zero, length[..., 2], -length[..., 1]), -1)
+        side = torch.stack((-length[..., 2], zero, length[..., 0]), -1)
+        directions = torch.stack((radial, back, side), -2)
+    # Parallel edges give no new axis. Reuse a face so a zero projection
+    # cannot turn a compressed grasp into an apparent zero-gap touch.
+    norm = directions.norm(dim=-1, keepdim=True)
+    u = torch.where(norm > 1e-6, directions / norm.clamp_min(1e-6), axes.new_tensor((1, 0, 0)))
+    normal = u @ axes.mT
+    offset = delta @ normal.mT
+    extent = (normal.abs() * pad.unsqueeze(-2)).sum(-1).unsqueeze(-2)
+    radius = half @ u.abs().mT
+    if name == "circle":
+        cylinder = half[0, 0] * u[..., :2].norm(dim=-1) + half[0, 2] * u[..., 2].abs()
+        radius = torch.stack((cylinder, radius[..., 1, :]), -2)
+    if name == "triangle":
+        x, y, z = (u * half[0]).unbind(-1)
+        lo = torch.minimum(y, -y - x.abs()) - z.abs()
+        hi = torch.maximum(y, -y + x.abs()) + z.abs()
+        return (torch.maximum(offset - hi.unsqueeze(-2), lo.unsqueeze(-2) - offset) - extent).amax(-1)
+    return (offset.abs() - radius - extent).amax(-1)
+
+
+def _follower_gap(hand, name, position, rotation):
+    """Find a separating plane between the sloping finger links and the block's top rim."""
+    slots, vertices = hand.mesh_hulls[-1]
+    origin = (hand.geom_position[:, slots] - position[:, None]) @ rotation
+    basis = hand.geom_rotation[:, slots].mT @ rotation[:, None]
+    half = part_boxes_on("shape_sorter", name, position)[1][0, 0]
+    with torch.no_grad():
+        points = vertices @ basis + origin.unsqueeze(-2)
+        xy, top = points[..., :2], points[..., 2] - HALF_HEIGHT
+        if name == "circle":
+            distance = (xy.norm(dim=-1) - half).relu().square() + top.relu().square()
+            index = distance.argmin(-1)[..., None, None]
+            normal = torch.nn.functional.normalize(xy.gather(-2, index.expand(-1, -1, 1, 2)), dim=-1)
+        else:
+            axis = origin[..., :2]
+            index = axis.abs().argmax(-1, keepdim=True)
+            normal = torch.zeros_like(axis).scatter(-1, index, axis.gather(-1, index).sign())
+            normal = normal.unsqueeze(-2)
+        side = (xy * normal).sum(-1) - half
+        # Every vertex must clear the same plane. Intersect the feasible
+        # weights for w * side + (1 - w) * top > 0, then verify the gap.
+        change = side - top
+        bound = -top / torch.where(change == 0, 1, change)
+        low = torch.where(change > 0, bound, 0).amax(-1).clamp(0, 1)
+        high = torch.where(change < 0, bound, 1).amin(-1).clamp(0, 1)
+        weight = 0.5 * (low + high)
+        closest = torch.lerp(top, side, weight[..., None]).argmin(-1)
+    point = origin + (vertices[closest].unsqueeze(-2) @ basis).squeeze(-2)
+    side = (point[..., :2] * normal.squeeze(-2)).sum(-1) - half
+    return slots, torch.lerp(point[..., 2] - HALF_HEIGHT, side, weight)
+
+
 def piece_gaps(probes, name, position, rotation, hull=()):
     """Conservative signed gaps per probe, in metres, using both sets of face axes.
 
-    Keep the two cross bars and the circle's thin box foot separate. Testing
-    face projections avoids a tape of edge pairs across the imagined horizon.
+    Keep the two cross bars and the circle's thin box foot separate. The
+    additional edge axes resolve contact as a tilted pad leaves a top rim.
     """
     centres, half, _ = part_boxes_on("shape_sorter", name, position)
     lower, upper = _bounds(probes, position, rotation, hull[:2])
@@ -74,11 +141,12 @@ def piece_gaps(probes, name, position, rotation, hull=()):
         inradius = half[0, 1] - centres[0, 1]
         slant = torch.maximum(lo[..., :2] - inradius, -hi[..., :2] - 2 * inradius)
         block_gap = torch.maximum(block_gap, slant.amax(-1, keepdim=True))
-    return torch.maximum(block_gap, face_gap).amin(-1)
+    edge = _edge_gap(name, axes, offset, half, h)
+    return torch.maximum(torch.maximum(block_gap, face_gap), edge).amin(-1)
 
 
-def clearance(hand, positions, rotations):
-    """Per-block clearance margin over 1 mm, shape (N, 4)."""
+def clearance(hand, positions, rotations, *, margin=0.001):
+    """Per-block gap beyond the requested clearance (default 1 mm), shape (N, 4)."""
     p, R, h = probes = hand.collision_boxes()
     row = torch.arange(len(p), device=p.device)
     gaps = []
@@ -95,10 +163,20 @@ def clearance(hand, positions, rotations):
             hull += _bounds(probes, pos, jaw, hand.mesh_bounds_on_axes(pos, jaw))
         if name == "triangle":
             hull += hand.mesh_bounds_on_axes(pos, _slanted(rot))
+        follower = name in ("circle", "square")
+        if follower:
+            slots, extra = _follower_gap(hand, name, pos, rot)
         # Keep the distance tape for just the closest moving collider.
         with torch.no_grad():
-            j = piece_gaps(probes, name, pos, rot, hull).argmin(-1)
+            distances = piece_gaps(probes, name, pos, rot, hull)
+            if follower:
+                distances[:, slots] = torch.maximum(distances[:, slots], extra)
+            j = distances.argmin(-1)
         closest = p[row, j, None], R[row, j, None], h[j, None]
         bounds = tuple(t[row, j, None] for t in hull)
-        gaps.append(piece_gaps(closest, name, pos, rot, bounds).squeeze(1))
-    return torch.stack(gaps, 1) - 0.001
+        gap = piece_gaps(closest, name, pos, rot, bounds).squeeze(1)
+        if follower:
+            for side, slot in enumerate(slots):
+                gap = torch.where(j == slot, torch.maximum(gap, extra[:, side]), gap)
+        gaps.append(gap)
+    return torch.stack(gaps, 1) - margin

@@ -2,16 +2,18 @@
 
 Use errors(*poses) with blocks in SHAPES order and the base pose. Positions
 are in iiwa_link_0 (SI), rotations are matrices from wxyz. Only imagination
-uses the relaxed seat and moving descent target. Native success lives in task.
+uses the seat proxy and command targets. Native success lives in task.
 """
 
 import math
 
 import torch
 
+from clab.control.arm import rotation_vector
+from clab.env.task import rotation_z
 from clab.expert import fold_yaw, top_down
 from clab.rl.kuka_mdp import _pose_in, pack_pose
-from clab.rl.task_geometry import safe_atan2, yaw_of
+from clab.rl.task_geometry import part_boxes_on, safe_atan2, yaw_of
 from clab.tasks.shape_sorter import task
 
 SEAT = task.HOLE_FLOOR + task.HALF_HEIGHT
@@ -20,6 +22,7 @@ _GRASPS = tuple(
     (*task.PARTS[name]["grasp_xy"], task.HALF_HEIGHT - task.GRASP_BELOW_TOP) for name in task.SHAPES
 )
 _PERIODS = tuple(task.HOLES[name]["symmetry"] for name in task.SHAPES)
+_PICK_PERIODS = (0, math.pi / 2, math.pi, math.pi / 2)
 
 
 def holes(base, basis):
@@ -48,7 +51,7 @@ def grasps(positions, rotations, wrist):
     points = positions + (rotations @ positions.new_tensor(_GRASPS)[..., None]).squeeze(-1)
     yaw = yaw_of(rotations)
     current = yaw_of(wrist)[:, None]
-    period = yaw.new_tensor((0, math.pi / 2, math.pi, math.pi / 2))
+    period = yaw.new_tensor(_PICK_PERIODS)
     turn = fold_yaw(yaw - current, period.clamp_min(1e-6))
     target = current + torch.where(period > 0, turn, 0.0)
     return points, top_down(target.flatten()).reshape(*yaw.shape, 3, 3)
@@ -63,6 +66,43 @@ def errors(positions, rotations, base, basis):
     period = tilt.new_tensor(_PERIODS)
     yaw = fold_yaw(yaw_of(relative), period.clamp_min(1e-6))
     return offset, tilt, torch.where(period > 0, yaw, 0.0)
+
+
+def approach(tcp, wrist, point, rotation, index):
+    """Keep J7 on the expert's home branch even after a large preceding turn."""
+    period = tcp.new_tensor(_PICK_PERIODS)[index]
+    yaw = fold_yaw(yaw_of(rotation), period.clamp_min(1e-6))
+    target = top_down(torch.where(period > 0, yaw, 0.0))
+    turn = rotation_vector(target @ wrist.mT)
+    delta = point - tcp
+    xy = delta[:, :2].norm(dim=-1)
+    mismatch = (xy / 0.04).square() + (turn.norm(dim=-1) / 0.35).square()
+    lift = 0.10 * (1 - torch.exp(-mismatch))
+    move = torch.cat((delta[:, :2], delta[:, 2:] + lift[:, None]), 1)
+    return move, turn, lift
+
+
+def transport(tcp, position, rotation, basis, offset, tilt, yaw):
+    """Correct the actual in-hand transform, including the triangle's eccentric grip."""
+    relative = basis.mT @ rotation
+    target = basis @ rotation_z(yaw_of(relative) - yaw)
+    change = target @ rotation.mT
+    lever = tcp - position
+    shift = (change @ lever[..., None]).squeeze(-1) - lever
+    xy, height = offset[:, :2], offset[:, 2]
+    miss = _rim_error(xy.norm(dim=-1), tilt, yaw)
+    rim = task.BASE_TOP - task.HOLE_FLOOR
+    safe = rim + task.CARRY
+    # Lift clear of the other blocks before crossing. At the end of carry
+    # the expert can still be 8 mm off axis. Centre while approaching the
+    # lip, then descend through it only within the physical clearance.
+    travel = ((miss - 0.008) / 0.020).clamp(0, 1)
+    hover = (miss >= task.CLEARANCE).to(height.dtype) * (rim + task.HOVER)
+    goal = torch.lerp(hover, torch.full_like(height, safe), travel)
+    clear = (1 + (height - safe) / 0.020).clamp(0, 1)
+    cross = torch.where(miss < 0.028, 1.0, clear)
+    move = torch.cat((-xy * cross[:, None], (goal - height)[:, None]), 1)
+    return (basis @ move[..., None]).squeeze(-1) + shift, rotation_vector(change)
 
 
 def _rim_error(lateral, tilt, yaw):
@@ -94,19 +134,44 @@ def guidance(offset, tilt, yaw):
     return travel, (1 + (miss / 0.007).square()).rsqrt()
 
 
+def bottom_gap(offset, rotations, basis):
+    """Project the lowest point onto the floor normal, including tilted seats."""
+    up = (basis[:, None, None, :, 2] @ rotations).squeeze(-2)
+    extents = []
+    for i, name in enumerate(task.SHAPES):
+        u = up[:, i]
+        centres, half, _ = part_boxes_on("shape_sorter", name, u)
+        radius = u.abs() @ half.mT - u @ centres.mT
+        if name == "circle":
+            # A short square foot extends below the cylinder.
+            barrel = half[0, 0] * u[:, :2].norm(dim=-1) + half[0, 2] * u[:, 2].abs()
+            extent = torch.maximum(barrel - u[:, 2] * centres[0, 2], radius[:, 1])
+        elif name == "triangle":
+            x, y, z = (u * half[0]).unbind(-1)
+            extent = torch.maximum(-y, y + x.abs()) + z.abs() - u[:, 1] * centres[0, 1]
+        else:
+            extent = radius.amax(1)
+        extents.append(extent)
+    return offset[..., 2] + task.HALF_HEIGHT - torch.stack(extents, 1)
+
+
 def seat_margins(offset, tilt, yaw):
     return {
-        "lateral": 0.007 - offset[..., :2].norm(dim=-1),
-        "depth": 0.007 - offset[..., 2].abs(),
+        "lateral": task.CLEARANCE + 0.002 - offset[..., :2].norm(dim=-1),
+        "floor": offset[..., 2] + 0.001,
+        "depth": task.DEPTH_TOL - offset[..., 2],
         "tilt": math.radians(10) - tilt,
         "yaw": math.radians(10) - yaw.abs(),
     }
 
 
 def seated(offset, tilt, yaw):
-    """Tolerate model drift at the floor. Success also requires support and release."""
+    """Native centre bounds plus a keying check. Success also needs support and release."""
     margins = seat_margins(offset, tilt, yaw)
-    return torch.stack(tuple(margins.values()), -1).amin(-1) >= 0
+    return (
+        (margins["lateral"] > 0) & (margins["floor"] > 0) & (margins["depth"] >= 0)
+        & (margins["tilt"] >= 0) & (margins["yaw"] >= 0)
+    )
 
 
 @torch.no_grad()
