@@ -104,6 +104,25 @@ algorithms/supermimic algorithms/ppo cuda_graphs.py simulation.py logging/ cli/
   differ (one check, not a contract system).
 - Sizes: 4,000 states per category for training, 256 for the held-out bank (different seed range).
 
+Cup stack keeps the eight previous indices and appends eight more. T8 (`small_released`)
+is now sampled 16 commands after lowering. At 15, the small cup can still be falling
+when the validator checks the initial state. Recollect **both** splits
+at fresh paths for the 16-category curriculum. The live home start is a separate 17th choice.
+An old bank can replay its own starts but has no examples of the added phases. Keep it for
+paired comparisons on T0–T8. Use the full new split for coverage of T9–T16.
+
+| Index | Cup stack reset | Expert instant |
+| --- | --- | --- |
+| 9, 10 | `grasped_middle`, `grasped_small` | 14 close commands after the corresponding pre-grasp, still on the table |
+| 11, 12 | `lowering_small`, `lowering_middle` | Midpoint between hover and release, still pinching |
+| 13 | `release_middle` | End of lowering, before the first open command |
+| 14, 15 | `lifted_middle`, `lifted_small` | End of lift on even seeds, mid-carry on odd seeds |
+| 16 | `approach_small` | End of approach on even seeds, mid-descent on odd seeds |
+
+Both descents now have a reset within one 16-step horizon of each end. The on-table
+starts put first lift within reach. Long translation phases still require local guidance.
+Alternation covers two points along a continuous motion with one sampling weight.
+
 ### World model (KUKA adapter)
 
 The imp controller has memory (setpoint ramp, IK integrator, cabinet lag), unlike the ARX OSC. The rollout state
@@ -267,6 +286,28 @@ The upper peg end, support and hand clearance retain their 1 mm thresholds. The 
 uses sigmoid widths of 2 mm for the axis and 10 mm each for the axial and hole margins. Only aligned
 entry needs its downward pull, so the backward pass scales it by alignment until threading and
 leaves further descent to transport and insertion.
+
+Cup stack uses the wall at the upper grip strip for each pinch. With preload, both
+pad faces within 0.5 mm of the wall and more than 1 mm of vertical overlap can
+witness a swinging grip even when the vertical through the cup base misses the
+nominal grasp. For predicted increments
+in model fitting and imagination, stop an aligned or held closing stroke that
+crosses below the loaded width band. Interpolate the linkage toward the band
+centre and zero its velocity on impact. In flight, limit small predicted slip at
+the strip centre to 0.1 mm per axis per step for centred grips. Leave the cup
+free to slide near the stack, where its base can strike the rim and rebound.
+The model still predicts rotation and twist. Eccentric grips, large displacements
+and opening commands are outside this slip constraint. This approximates contact locally.
+
+In imagination only, start closing within 3 mm laterally and 7 mm vertically.
+While the tendon is closing and the pads are still wider than the loaded band,
+continue inside a 7 mm ball around the grasp to tolerate transient wrist motion.
+Penalize opening and moving away during acquisition, wrist motion during acquisition
+and carry, and translation during release. Blend lateral motion over the last
+command length of the lift. Attenuate descent outside the 3 mm radial play while
+pinching. Score both the relative command and the achieved TCP displacement toward
+the same pre-step waypoint. Disable these progress terms above 60% peak spring load.
+The grip proxy never supplies a success witness.
 
 Real collection and every evaluation use the native terms only.
 

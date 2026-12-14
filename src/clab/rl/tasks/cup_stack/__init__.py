@@ -1,7 +1,7 @@
 """Expert boundaries for cup stacking, in iiwa_link_0 (SI, wxyz).
 
-Use categories_for("cup_stack") to collect these starts. The expert calls
-both releases "open", so identify the held starts by the preceding phases.
+Use categories_for("cup_stack") to collect these starts. The two picks
+share the names "close" and "open". Anchor them to cup-specific phases.
 """
 
 import torch
@@ -22,8 +22,26 @@ RESET_CATEGORIES = {
     "pre_grasp_small": Category("pick_small_descend", "pregrasp"),
     "over_middle": Category("place_small_hover", "grasped"),
     "release_small": Category("place_small_lower", "grasped"),
-    # At step 14 the cup is still falling. Step 15 catches the first floor contact.
-    "small_released": Category("place_small_lower", "released", after_steps=15),
+    # A late landing can still miss the seat at step 15 (seeds 9 and 12).
+    "small_released": Category("place_small_lower", "released", after_steps=16),
+    # Keep the original eight indices. Fourteen close commands give both
+    # pads time to engage and leave the start of lift within 16 steps.
+    "grasped_middle": Category("pick_middle_descend", "grasped", after_steps=14),
+    "grasped_small": Category("pick_small_descend", "grasped", after_steps=14),
+    # Each descent takes longer than one imagination horizon.
+    "lowering_small": Category("place_small_lower", "grasped", midpoint=True),
+    "lowering_middle": Category("place_middle_lower", "grasped", midpoint=True),
+    "release_middle": Category("place_middle_lower", "grasped"),
+    # Split each airborne start across lift completion and mid-carry.
+    "lifted_middle": Category(
+        "pick_middle_lift", "grasped", alternate_midpoint="place_middle_carry"
+    ),
+    "lifted_small": Category(
+        "pick_small_lift", "grasped", alternate_midpoint="place_small_carry"
+    ),
+    "approach_small": Category(
+        "pick_small_approach", "approach", alternate_midpoint="pick_small_descend"
+    ),
 }
 
 

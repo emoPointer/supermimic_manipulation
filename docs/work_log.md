@@ -3535,3 +3535,77 @@ matched the final collection exactly. Four independent task batches
 started early and matched all 550 unaffected source and test hashes.
 The other batches matched all 555 hashes. Each batch exited with CUDA
 uninitialized. `git diff --check` passed.
+
+## 2026-12-14 08:06 JST · Cup stack v2 reset coverage and contact dynamics (CPU)
+
+Investigated cup_stack_planB_v2 from d7e1c8a. Compared SHA-256 for the
+four checkpoints, parameters, event file and interruption record against
+the source. All diagnostics used private bwrap device trees and one
+thread per CPU math library. No production bank or training run changed.
+
+`critic_logs.py` recovered 18/83 T6 wins at 1350 and 0/93 at 3500.
+Exploration was active. The 1350 weights were unavailable. In
+`real.py 3501 6,5,2` the small cup stayed pinched in 16/16 T6 worlds
+at step 160. Handing control back after 16 closed downward commands
+(`real.py 3501 6:16 relay`) gave 15/16 native successes. In the old
+16-step objective, `probe.py` measured a first-step grip gradient toward
+closing on 16/16 T5 and 13/16 T2 rows at the initial physical states.
+The policy nevertheless opened. At T6 step 144 the terminal value
+contributed +0.01499 to the mean +0.01616 z gradient for the first action
+in the next window. Actor feedback was retained in these local WM
+derivatives at real states.
+
+`bridge_capture.py 0 16` measured 117–184 and 105–196 steps from pre-grasp
+to hover. Each descent took 18–21. Append eight starts in the cup reset
+table, sampling in-flight and second-approach variants by seed parity.
+At the old T8 instant, seeds 9 and 12 were still falling (14/16 accepted).
+Move T8 one step later, preserving all eight indices. Recollect both
+banks to new paths. The new curriculum has 16 bank categories plus home.
+
+In the cup MDP, constrain predicted strokes through the wall and small
+drift at the pinched strip. Retain rotation, twist and eccentric slip.
+An early rigid projection changed three real transitions in a swinging
+grasp, motivating the separate centred-grip condition. Score progress
+of both the relative command and measured TCP under moderate load.
+Blend into lateral carry before the lift servo settles, centre before
+descending and protect acquisition and release from unwanted motion.
+Three closing steps in seeds 9 and 13 lost their command slope during
+a brief wrist oscillation. Continue a loaded closing stroke within the
+nominal grasp tolerance while preserving the tighter start criterion.
+`bridge_directions.py final` measured 8,909/8,909 positive local action
+projections in 17 groups and 160/160 native candidate recall with 0/9,319
+false positives. This isolates the direct shaping term.
+
+## 2026-12-14 09:37 JST · Cup stack CPU validation
+
+The first slip limit also changed 49 real T3 transitions at the large rim.
+Keep rim impacts and rebounds free. A T0 single-pad graze looked like a
+pinch at 0.264 mm overlap. Require more than 1 mm for off-centre pinches.
+Added regression cases for both cups, including release, closure during
+wrist oscillation, one-sided contact, slide, lift and lateral alignment.
+
+`bridge_landing.py` and `bridge_reconcile.py` checked seeds 0–15 and
+1,000,000–1,000,015. T8 improved from 29/32 at step 15 to 32/32 at step 16.
+All 512 starts across 16 categories passed the initial and 0.5 s checks
+without replacements. `real_digest` found 800/800 native positives and
+0/48,465 false positives on the main traces. Held misses fell from 1,110
+to 2, with 129 false positives on both versions. `critic_compare` found
+no real increment reconstruction error above 1e-6 in 49,265 transitions.
+Mean normalized 16-step WM error fell from 3.2301 to 1.5118 on 1,168
+windows, mostly on expert trajectories.
+
+`anchor_precision.py` confirmed the mean gradient signs in 28/28 groups
+with FP32. At T6 step 144 the mean z derivative changed from +0.01590
+to -0.02582. `over_score.py` found the frozen WM preferred the expert
+prefix to the actor in 56/256 T6 rows before and 155/256 after. The old
+policy still opposes descent at some starts. A privileged greedy probe
+using current geometry completed 16/16 home episodes on Warp CPU.
+Production recollection and retraining remain untested.
+
+`uv run ruff check src tests` passed. Six file groups of
+`uv run pytest -q -m "not gpu"` passed 532 unique tests, including all
+19 cup cases, with 34 warnings. The union matched the 532 selected by
+collection out of 553. The three early independent groups matched all
+552 unaffected source and test hashes. Rechecked all 555 final hashes,
+both original banks and ten downloaded inputs. Each batch asserted
+CUDA was uninitialized. `git diff --check` passed.

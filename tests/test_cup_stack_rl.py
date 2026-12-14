@@ -27,7 +27,7 @@ from clab.rl.env_cfg import make_train_env_cfg
 from clab.rl.export import DeployedKukaPolicy
 from clab.rl.kinematics import GripperKinematics, IiwaKinematics, _rotation_from_vector
 from clab.rl.kuka_mdp import Fields, matrix_to_six
-from clab.rl.reset_categories import Category, categories_for
+from clab.rl.reset_categories import categories_for
 from clab.rl.reset_validation import validate_detailed
 from clab.rl.tasks.cup_stack import geometry as geo
 from clab.rl.tasks.cup_stack.binding import CONTACT_CAPACITY, TASK_BINDING
@@ -190,6 +190,10 @@ def test_loaded_descent_and_command_direction(mdp, index, name):
     assert (g(ds, name + "_position")[:, [0, 2]] < 0).all()
     assert (tilt[:, 0] < 0).all()
     assert (da[:, [0, 2]] < 0).all()
+    # Avoid a diagonal descent into the outer rim. Centre first, then
+    # descend nearly vertically inside the radial clearance.
+    assert da[2, 2].abs() < 0.1 * da[2, 0].abs()
+    assert da[0, 0].abs() < 0.1 * da[0, 2].abs()
 
     # A lifted cup with a predicted gap still needs a downward target.
     # No hard grasp or placement credit for the missed contact.
@@ -232,6 +236,23 @@ def test_aligned_closure_through_first_contact(mdp, index, name):
         assert r[0] > r[1] and (slope < 0).all()
         scores.append(r[0])
     assert scores[0] < scores[1] < scores[2]
+    # The wrist can swing just outside 3 mm during the first few
+    # closing steps. Continue centring without interrupting the stroke.
+    swing = partial.repeat(3, 1)
+    g(swing, name + "_position")[:, 0] -= swing.new_tensor([0.0032, 0.0032, 0.009])
+    g(swing, "gripper_target")[:, 0] = swing.new_tensor([0, 0.4, 0.4])
+    pick = mdp._pick(swing)
+    assert pick.aligned.tolist() == [False, True, False]
+    assert not pick.held.any()
+    # Keep the same preceding close action for both alternatives.
+    stroke = swing[1].repeat(2, 1)
+    a = torch.zeros(2, 7)
+    a[:, 6] = a.new_tensor([-0.5, 0.5])
+    a.requires_grad_()
+    r = mdp._task_reward(stroke, a, stroke, c[:2])
+    (slope,) = torch.autograd.grad(r.sum(), a)
+    assert r[0] > r[1] and (slope[:, 6] < 0).all()
+
     # A modest retreat can still pinch the lip. Farther up the pads close
     # above the cup, even with a TCP less than 25 mm from the grasp.
     for axis, shift, useful in ((2, 0.006, True), (2, 0.016, False), (0, 0.018, False)):
@@ -277,6 +298,113 @@ def test_release_overshoot_and_stack_motion(mdp):
     g(moving, "middle_position")[:, 0] += moving.new_tensor([0.006, 0.012])
     assert mdp._pick(moving).second.tolist() == [True, False]
     assert not mdp._candidate(moving, c[:2]).any()
+
+
+@pytest.mark.parametrize(("index", "name"), [(0, "middle"), (4, "small")])
+def test_rim_contact_under_load(mdp, index, name):
+    s, c, _ = _chain(mdp)
+    x = s[index].repeat(4, 1)
+    g = mdp.state.get
+    # Swing the base 8 degrees about the pinched strip. A test against
+    # the vertical through the base misses the real bilateral contact.
+    turn = _rotation_from_vector(x.new_tensor([[0.0, 0.14, 0.0]]))
+    centre = task.HEIGHT[name] - 0.5 * task.GRIP_DEPTH
+    g(x, name + "_position")[:] += centre * (x.new_tensor([0, 0, 1]) - turn[:, :, 2])
+    g(x, name + "_rotation")[:] = matrix_to_six(turn)
+    g(x, "gripper_target")[:, 0] = 0.8
+    g(x, "gripper_target")[1] = 0
+    g(x, name + "_position")[2, 0] -= 0.015
+    g(x, "gripper_q")[3] *= 2
+    pick = mdp._pick(x)
+    assert pick.distance[0] > 0.007
+    assert pick.held.tolist() == [1, 0, 0, 0]
+    assert not pick.placed.any()
+    # A real eccentric grip can slide even under preload.
+    delta = x.new_zeros(len(x), mdp.delta_dim)
+    mdp.delta.get(delta, name + "_position")[:, 0] = 0.00035
+    post = mdp.integrate(x, delta, g(x, "previous_action"), c[:4])
+    torch.testing.assert_close(mdp.targets(x, post), delta, atol=1e-6, rtol=0)
+
+    # Only the last fraction of a millimetre of the rim grazes a pad.
+    # Let the jaws slide past instead of stopping them at the loaded width.
+    g(x, name + "_position")[0, 2] -= 0.0117
+    assert not mdp._pick(x).held[0]
+    mdp.delta.get(delta, "gripper_q")[0] = g(x, "gripper_q")[0] * 0.3
+    post = mdp.integrate(x, delta, g(x, "previous_action"), c[:4])
+    torch.testing.assert_close(mdp.targets(x, post), delta, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize(("index", "name"), [(0, "middle"), (4, "small")])
+def test_predicted_pinch_stops_at_wall_and_releases(mdp, index, name):
+    s, c, _ = _chain(mdp)
+    g = mdp.state.get
+    x = s[index].repeat(4, 1)
+    # Predict a stroke through the wall, while centred, off axis, fully
+    # open with an open command, and starting with an empty closed hand.
+    joints = g(x, "gripper_q")
+    closed = 2 * joints
+    joints[:2] *= 0.85
+    joints[2] = 0
+    joints[3] = closed[3]
+    g(x, name + "_position")[1, 0] += 0.035
+    a = g(x, "previous_action").clone()
+    a[2, 6] = 1
+    delta = x.new_zeros(len(x), mdp.delta_dim)
+    mdp.delta.get(delta, "gripper_q").copy_(closed - joints)
+    mdp.delta.get(delta, "gripper_dq").fill_(0.5)
+    post = mdp.integrate(x, delta, a, c[:4])
+    lo, hi = mdp.held_band[name]
+    width = mdp.gripper.opening(mdp._hand(post))
+    assert lo <= width[0] <= hi and (width[1:] < lo).all()
+    assert mdp._pick(post).held.tolist() == [1, 0, 0, 0]
+    assert g(post, "gripper_dq")[0].eq(0).all()
+    torch.testing.assert_close(g(post, "gripper_q")[1:], closed[1:])
+
+    # Constrain drift in free flight, but preserve release, genuine
+    # separation, and sliding against the rim of the receiver.
+    x = s[index].repeat(4, 1)
+    g(x, "gripper_target").fill_(0.8)
+    for receiver in task.CUPS[: task.CUPS.index(name)]:
+        g(x, receiver + "_position")[3] += x.new_tensor([0.01, 0.0, 0.04])
+    assert mdp._pick(x).held.all()
+    delta = x.new_zeros(len(x), mdp.delta_dim)
+    shifts = x.new_tensor([0.001, 0.001, 0.015, 0.0006])
+    mdp.delta.get(delta, name + "_position")[:, 0] = shifts
+    a = g(x, "previous_action").clone()
+    a[1, 6] = 1
+    post = mdp.integrate(x, delta, a, c[:4])
+    shift = g(post, name + "_position") - g(x, name + "_position")
+    shifts[0] = 0.0001
+    torch.testing.assert_close(shift[:, 0], shifts, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize(("index", "name"), [(0, "middle"), (4, "small")])
+def test_lift_handoff_and_pick_stability(mdp, index, name):
+    s, c, _ = _chain(mdp)
+    x = s[index].repeat(3, 1)
+    g = mdp.state.get
+    # The controller settles just short of the requested height. The
+    # lateral gradient must be present on both sides of the hover plane.
+    for receiver in task.CUPS[: task.CUPS.index(name)]:
+        p = g(x, receiver + "_position")
+        p[:, 0] += 0.15
+        p[:, 2] += x.new_tensor([0.0003, -0.0003, 0.05])
+    act = g(x, "previous_action").clone().requires_grad_()
+    r = mdp._task_reward(x, act, x, c[:3])
+    (grad,) = torch.autograd.grad(r.sum(), act)
+    assert (grad[:2, 0] > 0).all() and grad[2, 0] == 0 and grad[2, 2] > 0
+
+    # Compare the old actor's withdrawal and wrist roll with a quiet
+    # aligned closure, without letting the WM move the endpoints.
+    g(x, "gripper_q").zero_()
+    act = act.detach()
+    act[1, 2] = 0.3
+    act[2, 3] = 0.3
+    act.requires_grad_()
+    r = mdp._task_reward(x, act, x, c[:3])
+    (grad,) = torch.autograd.grad(r.sum(), act)
+    assert (r[0] > r[1:]).all()
+    assert grad[1, 2] < 0 and grad[2, 3] < 0 and (grad[:, 6] < 0).all()
 
 
 def test_candidate_and_streak(mdp):
@@ -401,9 +529,8 @@ def _expert_trace(env, categories):
         frames.append((native, touch, adapter.read()[0]))
         return native
 
-    observed = categories | {"release_middle": Category("place_middle_lower", "grasped")}
     rows, outcomes, retry, _ = _episode_batch(
-        env, replace(task.TASK, success=observe), observed, list(range(4))
+        env, replace(task.TASK, success=observe), categories, list(range(4))
     )
     assert not retry and outcomes["success"] == 4, outcomes
     native, touch, states = (torch.stack(x) for x in zip(*frames, strict=True))
@@ -429,7 +556,6 @@ def _expert_trace(env, categories):
         assert pick.held.all() and pick.placed.all()
         assert (pick.second == (name == "small")).all()
         print(name, "opening mm", mdp.gripper.opening(mdp._hand(state)) * 1000)
-    rows.pop("release_middle")
     return rows
 
 
@@ -446,11 +572,37 @@ def bank(tmp_path_factory):
         "over_middle",
         "release_small",
         "small_released",
+        "grasped_middle",
+        "grasped_small",
+        "lowering_small",
+        "lowering_middle",
+        "release_middle",
+        "lifted_middle",
+        "lifted_small",
+        "approach_small",
     ]
     seeds = list(range(4))
     with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
         env.cfg.auto_reset = False
         rows = _expert_trace(env, categories)
+
+        def steps(name):
+            row = rows[name]
+            return row["step"][row["seed"].argsort()]
+
+        for cup, receiver in (("middle", "large"), ("small", "middle")):
+            closed = steps(f"grasped_{cup}")
+            assert (closed - steps(f"pre_grasp_{cup}") == 14).all()
+            lifted = steps(f"lifted_{cup}")
+            hover = steps(f"over_{receiver}")
+            assert ((closed < lifted) & (lifted < hover)).all()
+            lower = steps(f"lowering_{cup}")
+            for span in (lower - hover, steps(f"release_{cup}") - lower):
+                assert ((span > 0) & (span <= SuperMimicConfig().horizon)).all()
+        assert (steps("middle_nested") < steps("approach_small")).all()
+        assert (steps("approach_small") < steps("pre_grasp_small")).all()
+        # The latest landing in the expert trace is one horizon after release.
+        assert (steps("small_released") - steps("release_small") == 16).all()
         for name in categories:
             fields = rows[name]
             assert sorted(fields["seed"].tolist()) == seeds
@@ -539,7 +691,7 @@ def test_eval_policy(checkpoint, bank, tmp_path):
             "--clab-seeds",
             "0",
             "--num-envs",
-            "9",
+            str(1 + len(categories_for("cup_stack"))),
             "--device",
             "cpu",
             "--cuda-graph-mode",
