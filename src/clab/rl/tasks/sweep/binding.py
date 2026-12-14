@@ -17,6 +17,7 @@ from clab.rl.tasks.sweep import geometry as geo
 from clab.rl.tasks.sweep.mdp import SweepMDP
 from clab.tasks.sweep.task import CUBES, STROKES
 
+PUSH_PHASES = tuple(f"sweep_{k}" for k in range(STROKES))
 RESET_CATEGORIES = {
     "approach": Category(
         "pick_broom_approach", "approach", alternate_midpoint="pick_broom_descend"
@@ -28,10 +29,21 @@ RESET_CATEGORIES = {
     # One pass can push two cubes inside. Other layouts need a spare stroke.
     "before_last_stroke": Category(tuple(f"lower_{k}" for k in range(STROKES)), "grasped"),
     "all_swept": Category(tuple(f"free_{k}" for k in range(STROKES)), "grasped"),
-    # The long pushes rarely reach the tape within an imagination window.
-    # Start with the bristles already driving a cube. Keep old bank IDs intact.
-    "mid_stroke_0": Category("sweep_0", "grasped", midpoint=True),
-    "mid_stroke_1": Category("sweep_1", "grasped", midpoint=True),
+    # SweepCaptures selects these from unfinished strokes. A single pass
+    # can score several cubes and the last planned phase can be a no-op.
+    "mid_stroke_0": Category("sweep_0", "pushing", midpoint=True),
+    "mid_stroke_1": Category("sweep_1", "pushing", midpoint=True),
+    "mid_last_stroke": Category(PUSH_PHASES, "pushing", midpoint=True),
+    "almost_swept": Category(PUSH_PHASES, "pushing"),
+    "last_push": Category(PUSH_PHASES, "pushing"),
+    "almost_stroke_0": Category(PUSH_PHASES, "pushing"),
+    "almost_stroke_1": Category(PUSH_PHASES, "pushing"),
+    "touch_stroke_0": Category("sweep_0", "pushing"),
+    "touch_stroke_1": Category("sweep_1", "pushing"),
+    # The fingers typically engage on command 17. Keep the close-to-lift transition
+    # within one 16-step horizon without requiring a pinch on restore.
+    "closing_broom": Category("pick_broom_descend", "closing", after_steps=13),
+    "lifted_broom": Category("pick_broom_lift", "grasped", alternate_midpoint="aim_0"),
 }
 
 CONTACT_CAPACITY = (48, 176)

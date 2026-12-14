@@ -9,7 +9,7 @@ import torch
 from clab.cell.control import POLICY_DT
 from clab.env.task import REST_ANGULAR, REST_LINEAR
 from clab.rl.free_object_mdp import FreeObjectMDP
-from clab.rl.kinematics import _rotation_from_vector, spring_load
+from clab.rl.kinematics import IiwaKinematics, _rotation_from_vector, spring_load
 from clab.rl.kuka_mdp import (
     _ANALYTIC_FIELDS,
     _BOOKKEEPING,
@@ -83,6 +83,56 @@ class SweepMDP(FreeObjectMDP):
         p, r, v = cubes.split((3, 6, 6), -1)
         return p, six_to_matrix(r), v
 
+    def integrate_command(self, s, delta, a, new, tendon):
+        """Constrain the loaded handle and the advancing brush in learned rollouts."""
+        post = super().integrate_command(s, delta, a, new, tendon)
+        g = self.state.get
+        p, R = g(s, "object_position"), six_to_matrix(g(s, "object_rotation"))
+        predicted = g(post, "object_position")
+        (tcp, wrist), hand = self._tcp_and_hand(s)
+        tcp1, wrist1 = IiwaKinematics.tcp_pose(g(post, "arm_q"))
+        turn = wrist1 @ wrist.mT
+        carried = tcp1 + (turn @ (p - tcp).unsqueeze(-1)).squeeze(-1)
+        # Do not create a pinch or prevent release. A centred, preloaded
+        # handle moves with the fingers unless an impact breaks the grasp.
+        with torch.no_grad():
+            contact, _ = geo.handle_grasp(self._pads(hand), p, R)
+            grip = geo.grasp_pose(p, R)[0]
+            width = self.gripper.opening(hand)
+            stable = (
+                contact.bool()
+                & (width >= self.held_band[0])
+                & (width <= self.held_band[1])
+                & self._tight(s)
+                & (tendon[:, 0] >= g(s, "gripper_target")[:, 0])
+                & ((tcp - grip).norm(dim=1) < 0.010)
+                & ((predicted - carried).norm(dim=1) < 2 * self.cfg.setpoint_speed * POLICY_DT)
+            )
+        result = post.clone()
+        position = torch.where(stable[:, None], carried, predicted)
+        rotation = torch.where(
+            stable[:, None, None], turn @ R, six_to_matrix(g(post, "object_rotation"))
+        )
+        # Blend the learned instantaneous velocity with the interval mean.
+        # The free estimate alone lags a sustained push, while differencing
+        # poses alone misses acceleration and amplifies endpoint errors.
+        twist = torch.cat((carried - p, rotation_vector(turn)), dim=1) / POLICY_DT
+        velocity = g(post, "object_velocity")
+        g(result, "object_position").copy_(position)
+        g(result, "object_rotation").copy_(matrix_to_six(rotation))
+        g(result, "object_velocity").copy_(
+            torch.where(stable[:, None], 0.5 * (twist + velocity), velocity)
+        )
+        g(result, "gripper_q").copy_(
+            torch.where(stable[:, None], g(s, "gripper_q"), g(post, "gripper_q"))
+        )
+        g(result, "gripper_dq").copy_(torch.where(stable[:, None], 0.0, g(post, "gripper_dq")))
+        cubes, rotations, _ = self._cubes(post)
+        xy = geo.push_cubes(p, position, rotation, self._cubes(s)[0], cubes, rotations)
+        for i, name in enumerate(CUBES):
+            g(result, name + "_position")[:, :2].copy_(xy[:, i])
+        return result
+
     def _observe_at_tcp(self, s, c, tcp):
         frame = super()._observe_at_tcp(s, c, tcp)
         relative = geo.cube_frame(*self._cubes(s)[:2], *self._actor_poses(s, c))
@@ -93,12 +143,19 @@ class SweepMDP(FreeObjectMDP):
         cubes, rotations, v = self._cubes(s)
         inside, table = geo.placement(cubes, rotations, square, axes)
         tool, hand = geo.clearance(self._hand(s), broom, rotation, cubes, rotations)
+        # At separation the reconstructed boxes can still overlap by a
+        # micron. Keep the strict gap on approach and for stationary teeth.
+        face = rotation[:, None, :, 1]
+        side = ((cubes - broom[:, None]) * face).sum(-1).sign()
+        relative = v[..., :3] - self.state.get(s, "object_velocity")[:, None, :3]
+        departing = (relative * face).sum(-1) * side > REST_LINEAR
+        tool = tool + departing * 2e-6
         return dict(
             inside=inside.amin(-1),
             on_table=table.amin(-1) - 0.005,
             linear_slow=REST_LINEAR - v[..., :3].norm(dim=-1).amax(-1),
             angular_slow=REST_ANGULAR - v[..., 3:].norm(dim=-1).amax(-1),
-            broom_clear=tool,
+            broom_clear=tool.amin(-1),
             hand_clear=hand,
         )
 
@@ -108,7 +165,20 @@ class SweepMDP(FreeObjectMDP):
     def _grasp_from_hand(self, pose, hand):
         opening = self.gripper.opening(hand)
         material, between = geo.handle_grasp(self._pads(hand), *pose[:2])
-        return material * self._closed_on_object(opening, self.held_band[1]), opening, between
+        return material * self._band(opening, *self.held_band, 0.002), opening, between
+
+    def _loaded_grasp(self, s, pose, hand):
+        # A separating pad can still overlap the handle for a tick after
+        # the split tendon unloads. Opening under load alone is compliant slip.
+        held, width, between = self._grasp_from_hand(pose, hand)
+        g = self.state.get
+        angle = self.gripper.driver_angle(g(s, "gripper_q"))
+        speed = self.gripper.driver_angle(g(s, "gripper_dq"))
+        releasing = (g(s, "gripper_target") < angle) & (speed < 0)
+        return held * ~releasing[:, 0], width, between
+
+    def _grasp(self, s, pose):
+        return self._loaded_grasp(s, pose, self._hand(s))[:2]
 
     def _tight(self, s):
         # The 25 mm handle first touches both pads one tick beyond a
@@ -124,20 +194,20 @@ class SweepMDP(FreeObjectMDP):
         near = self._tight(s) & (opening >= low) & (opening <= high) & (distance < 0.015)
         return torch.maximum(held, near * between * distance_reward(distance))
 
-    def _commands(self, s, a, c, opening):
+    def _commands(self, s, a, c, opening, position):
         """Score the command at a fixed pre-step target, before contact can drift."""
+        (tcp, wrist), hand = self._tcp_and_hand(s)
         with torch.no_grad():
             pose = self._pose(s, c)
             broom, rotation, square, axes = pose
-            (tcp, wrist), hand = self._tcp_and_hand(s)
-            held, width, between = self._grasp_from_hand(pose, hand)
+            held, width, between = self._loaded_grasp(s, pose, hand)
             grasp, target = geo.grasp_pose(broom, rotation)
             _, approach, angle = geo.approach(tcp, wrist, grasp, target)
             distance = (tcp - grasp).norm(dim=1)
             # Require a precise first close. Predicted TCP drift during the
             # next 16 ticks must not penalize closing on a handle still between the pads.
-            closing = self.state.get(s, "gripper_target")[:, 0] > self.cfg.gripper_open
-            tolerance = torch.where(closing, GRASP_BELOW_TOP, 0.004)
+            started = self.state.get(s, "gripper_target")[:, 0] > self.cfg.gripper_open
+            tolerance = torch.where(started, GRASP_BELOW_TOP, 0.004)
             aligned = (distance < tolerance) & (angle < 0.15) & between.bool()
             carrying = self._transport_grip(s, held, width, between, distance).bool()
             cubes, rotations, _ = self._cubes(s)
@@ -149,14 +219,17 @@ class SweepMDP(FreeObjectMDP):
             turn = turn * ~lift[:, None]
             loaded = carrying & self._tight(s)
             move = torch.where(loaded[:, None], move, approach * ~aligned[:, None])
+            closing = aligned & ~loaded
             turn = torch.where(loaded[:, None], turn, geo.grasp_turn(wrist, target))
+            turn = turn * ~closing[:, None]
             scale = self.cfg.position_scale
             # Two ticks of lead at the expert speed. Regulate the bristle
             # height independently even when the end of the stroke is far away.
             lead = 2 * POLICY_DT * SWEEP_SPEED
             along = move[:, :2] / move[:, :2].norm(dim=1, keepdim=True).clamp_min(lead)
             sweep = torch.cat((lead * along, move[:, 2:]), 1)
-            move = torch.where((loaded & push)[:, None], sweep, move)
+            pushing = loaded & push
+            move = torch.where(pushing[:, None], sweep, move)
             move = move / move.norm(dim=1, keepdim=True).clamp_min(scale)
             turn = turn / turn.norm(dim=1, keepdim=True).clamp_min(self.cfg.orientation_scale)
             load = spring_load(
@@ -165,14 +238,21 @@ class SweepMDP(FreeObjectMDP):
         step = a[:, :6].clamp(-1, 1)
         advance = move.norm(dim=1) - (move - step[:, :3]).norm(dim=1)
         rotate = turn.norm(dim=1) - (turn - step[:, 3:6]).norm(dim=1)
-        motion = (load <= 0.6) * (0.25 * advance + 0.08 * rotate)
+        # One push command spans just a quarter of the arm action range.
+        # Score in units of the intended stride, including missed progress
+        # from stalling, lifting the head or backing away on contact.
+        stride = POLICY_DT * torch.where(pushing, SWEEP_SPEED, self.cfg.setpoint_speed)
+        error = scale * move - (position - tcp)
+        travel = (scale * move.norm(dim=1) - error.norm(dim=1)) / stride
+        command = advance * torch.where(pushing, scale / lead, 1.0)
+        motion = (load <= 0.6) * (0.5 * command + 0.25 * rotate + 0.2 * travel.clamp(-1, 1))
         # Reward the first close and every millimetre of pad travel through
         # contact. The pre-step hold penalty takes over on the following tick.
-        travel = 0.5 * (opening - self.held_band[1]).relu()
+        pad_travel = 0.5 * (opening - self.held_band[1]).relu()
         opened = self._commands_open(a)
-        close = aligned * (1 - opened) * distance_reward(travel)
+        close = aligned * (1 - opened) * distance_reward(pad_travel)
         weight = torch.where(carrying, 1.0, 0.4 + 0.6 * close)
-        cost = self.early_release_penalty * carrying * opened
+        cost = self.early_release_penalty * (carrying | closing) * opened
         cost = cost + 0.2 * (~carrying & ~aligned) * self._commands_closed(a)
         return weight, motion - cost
 
@@ -181,14 +261,14 @@ class SweepMDP(FreeObjectMDP):
         broom, rotation, square, axes = pose
         (tcp, wrist), hand = self._tcp_and_hand(s1)
         grasp, target = geo.grasp_pose(broom, rotation)
-        held, opening, between = self._grasp_from_hand(pose, hand)
+        held, opening, between = self._loaded_grasp(s1, pose, hand)
         held = self._transport_grip(s1, held, opening, between, (tcp - grasp).norm(dim=1))
         approach, _, _ = geo.approach(tcp, wrist, grasp, target)
         ready = (opening >= self.held_band[1]) | (
             ((tcp - grasp).norm(dim=1) < 0.025) & between.bool()
         )
         reach = torch.where(held.bool(), 1.0, approach * (0.25 + 0.75 * ready))
-        weight, command = self._commands(s, a, c, opening)
+        weight, command = self._commands(s, a, c, opening, tcp)
         cubes, rotations, _ = self._cubes(s1)
         inside, table = geo.placement(cubes, rotations, square, axes)
         _, _, _, guide = geo.stroke(broom, rotation, cubes, square, inside)

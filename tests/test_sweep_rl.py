@@ -32,6 +32,7 @@ from clab.rl.reset_categories import categories_for
 from clab.rl.reset_validation import validate_detailed
 from clab.rl.tasks.sweep import geometry as geo
 from clab.rl.tasks.sweep.binding import CONTACT_CAPACITY, TASK_BINDING
+from clab.rl.tasks.sweep.bridges import bridge_steps
 from clab.rl.tasks.sweep.mdp import SweepMDP
 from clab.tasks.sweep import task
 
@@ -51,7 +52,8 @@ def _held(mdp, n=1):
     tcp, wrist = IiwaKinematics.tcp_pose(q)
     g(s, "setpoint_position").copy_(tcp)
     g(s, "setpoint_rotation").copy_(matrix_to_six(wrist))
-    g(s, "gripper_q").copy_(0.58 * s.new_tensor((1, 0, 1, -1) * 2))
+    # Compress both pads on the 25 mm handle. At 0.58 rad a gap remains.
+    g(s, "gripper_q").copy_(0.585 * s.new_tensor((1, 0, 1, -1) * 2))
     g(s, "object_position").copy_(
         tcp - s.new_tensor((0, 0, task.HANDLE_TOP - task.GRASP_BELOW_TOP))
     )
@@ -168,6 +170,90 @@ def test_aligned_first_close_and_first_contact(mdp):
     assert slope.item() < 0
 
 
+def test_grasp_requires_contact_on_both_sides(mdp):
+    s, c = _held(mdp, 4)
+    q = mdp.state.get(s, "gripper_q")
+    # Both jaws still approaching, only one pad engaged, and fully off the handle.
+    q[1] = 0.58 * s.new_tensor((1, 0, 1, -1) * 2)
+    q[2, :4] = q[1, :4]
+    mdp.state.get(s, "object_position")[3, 0] += 0.05
+    assert mdp._grasp(s, mdp._actor_poses(s, c))[0].tolist() == [1, 0, 0, 0]
+
+    # During release the pads may still overlap despite a lost contact.
+    s, c = _held(mdp, 3)
+    mdp.state.get(s, "gripper_target")[:, 0] = torch.tensor([0.56, 0.60, 0.56])
+    mdp.state.get(s, "gripper_dq")[:2].fill_(-0.22)
+    assert mdp._grasp(s, mdp._actor_poses(s, c))[0].tolist() == [0, 1, 1]
+
+
+def test_preload_only_constrains_a_stable_grasp(mdp):
+    s, c = _held(mdp, 5)
+    g = mdp.state.get
+    g(s, "gripper_target")[:, 0] = torch.tensor([0.8, 0.8, 0.6, 0.8, 0.8])
+    g(s, "gripper_q")[3].zero_()
+    a = torch.zeros(5, 7)
+    a[:, 6] = -1
+    a[1, 6] = 1
+    delta = torch.zeros(5, mdp.delta_dim)
+    slip = mdp.delta.get(delta, "object_position")
+    slip[:, 0] = 0.002
+    slip[4, 0] = 0.025
+    post = mdp.integrate(s, delta, a, c)
+    dx = (g(post, "object_position") - g(s, "object_position"))[:, 0]
+    # Opening, partial preload, missing bilateral contact and an impact
+    # must each allow the handle to slip away from the TCP.
+    torch.testing.assert_close(dx, torch.tensor([0, 0.002, 0.002, 0.002, 0.025]))
+
+
+def test_only_the_advancing_low_face_pushes(mdp):
+    s, c = _held(mdp, 7)
+    g = mdp.state.get
+    p = g(s, "object_position")
+    p.copy_(s.new_tensor((0.55, 0, TABLE_Z + task.SWEEP_GAP)))
+    g(s, "object_rotation").copy_(matrix_to_six(torch.eye(3)))
+    cube = g(s, "cube_0_position")
+    cube[:, 1] = task.CUBE_HALF + task.COMB_HALF
+    # High pass, lateral miss, separation, airborne cube, other face and free slide.
+    p[1, 2] = TABLE_Z + task.CARRY
+    cube[2, 0] += 0.09
+    cube[4, 2] += 0.04
+    cube[5, 1] *= -1
+    d = s.new_zeros(len(s), mdp.delta_dim)
+    mdp.delta.get(d, "object_position")[:, 1] = s.new_tensor([1, 1, 1, -1, 1, -1, 1]) * 0.003
+    mdp.delta.get(d, "cube_0_position")[6, 1] = 0.004
+    d.requires_grad_()
+    post = mdp.integrate(s, d, s.new_zeros(len(s), 7), c)
+    dy = (g(post, "cube_0_position") - cube)[:, 1]
+    torch.testing.assert_close(dy, s.new_tensor([0.003, 0, 0, 0, 0, -0.003, 0.004]))
+    (grad,) = torch.autograd.grad(dy.sum(), d)
+    assert grad.isfinite().all()
+    assert mdp.delta.get(grad, "object_position")[[0, 5], 1].gt(0).all()
+
+
+def test_bridge_uses_final_entry_and_skips_empty_strokes():
+    ticks = torch.arange(100)
+    stroke = torch.full_like(ticks, -1)
+    stroke[5:35], stroke[40:65], stroke[70:90], stroke[92:] = 0, 1, 2, 3
+    inside = ticks[:, None] >= torch.tensor([26, 27, 62])
+    # Two entries on pass zero. The second cube comes back out on pass one.
+    inside[56:86, 1] = False
+    touch = (ticks == 12) | (ticks == 15) | (ticks == 48)
+    starts = bridge_steps(inside, stroke, touch)
+    assert starts["almost_stroke_0"] == 15
+    assert starts["almost_stroke_1"] == 51
+    assert starts["almost_swept"] == 75
+    assert starts["last_push"] == 83
+    assert starts["mid_last_stroke"] == 78
+    assert starts["touch_stroke_0"] == 12
+    assert starts["touch_stroke_1"] == 48
+    assert all(stroke[i] >= 0 and not inside[i].all() for i in starts.values())
+
+    # A single short stroke can complete the task before its phase midpoint.
+    inside = ticks[:, None] >= torch.tensor([8, 9, 10])
+    starts = bridge_steps(inside, stroke, touch)
+    assert len(starts) == 9 and all(5 <= i < 10 for i in starts.values())
+
+
 def test_approach_cannot_gain_by_raising_the_waypoint():
     yaw = torch.arange(360).deg2rad()
     outward = torch.stack((yaw.cos(), yaw.sin()), 1)
@@ -236,6 +322,43 @@ def test_sweep_turn_and_entered_cube_protection():
     assert not move[2, :2].any() and move[2, 2] > 0 and not turn[2].any()
 
 
+def test_contact_can_recover_from_yaw_and_sideways_slip():
+    square = torch.zeros(5, 3)
+    cubes = torch.zeros(5, 3, 3)
+    cubes[:, 0, 1] = 0.16
+    cubes[:, :, 2] = TABLE_Z + task.CUBE_HALF
+    axes = torch.eye(3).expand(5, 3, 3)
+    inside, _ = geo.placement(cubes, axes[:, None], square, axes)
+    rot = rotation_z(torch.tensor([0.35, 0, 0, 0, 0]))
+    # Angled contact, off-centre contact, past the tip, wrong side, too high.
+    broom = torch.tensor([
+        [-0.011, 0.190, 0.003], [0.025, 0.190, 0.003],
+        [0.080, 0.190, 0.003], [0.025, 0.130, 0.003], [0.025, 0.190, 0.04],
+    ])
+    broom[:, 2] += TABLE_Z
+    move, turn, push, _ = geo.stroke(broom, rot, cubes, square, inside)
+    assert push.tolist() == [True, True, False, False, False]
+    assert (move[:2, 1] < 0).all() and not move[:2, 0].any()
+    assert turn[0, 2] < 0 and (move[2:, 2] > 0).all()
+
+
+def test_final_crossing_unloads_the_contact_face_before_lift():
+    axes = torch.eye(3).expand(4, 3, 3)
+    square = torch.zeros(4, 3)
+    cubes = torch.zeros(4, 3, 3)
+    cubes[:, :, 2] = TABLE_Z + task.CUBE_HALF
+    cubes[:, 0, 1] = torch.tensor([0.051, 0.049, -0.049, 0.049])
+    inside, _ = geo.placement(cubes, axes[:, None], square, axes)
+    broom = torch.zeros_like(square)
+    broom[:, 2] = TABLE_Z + task.SWEEP_GAP
+    broom[:, 1] = torch.tensor([0.081, 0.079, -0.079, 0.11])
+    move, _, push, _ = geo.stroke(broom, axes, cubes, square, inside)
+    assert push.tolist() == [True, False, False, False]
+    assert move[0, 1] < 0 and move[1, 1] > 0 and move[2, 1] < 0
+    assert not move[1:3, 2].any()
+    assert not move[3, :2].any() and move[3, 2] > 0
+
+
 def test_tape_crossing_blends_into_next_stroke(mdp):
     s, c = _held(mdp, 43)
     # A 0.25 mm nudge across either edge of the 10 mm band should change
@@ -266,6 +389,19 @@ def test_native_height_and_rest_limits(mdp):
     mdp.state.get(s, "cube_1_velocity")[2, 0] = 0.011
     mdp.state.get(s, "cube_2_velocity")[3, 3] = 0.11
     assert mdp._candidate(s, c).tolist() == [1, 0, 0, 0]
+
+
+def test_contact_tolerance_is_only_for_microscopic_separation(mdp):
+    s, c = _held(mdp, 5)
+    g = mdp.state.get
+    g(s, "object_rotation").copy_(matrix_to_six(torch.eye(3)))
+    p = g(s, "object_position")
+    p.copy_(g(s, "cube_2_position"))
+    p[:, 2] = TABLE_Z + task.SWEEP_GAP
+    p[:, 1] += task.CUBE_HALF + task.COMB_HALF
+    p[:, 1] += 1e-6 * s.new_tensor([-1, -1, -1, -5, 1])
+    g(s, "object_velocity")[:, 1] = s.new_tensor([0, -0.02, 0.02, 0.02, -0.02])
+    assert mdp._candidate(s, c).tolist() == [0, 0, 1, 0, 1]
 
 
 def test_candidate_limits_and_streak(mdp):
@@ -390,6 +526,15 @@ def test_expert_candidates_holds_and_success(tmp_path):
         "all_swept",
         "mid_stroke_0",
         "mid_stroke_1",
+        "mid_last_stroke",
+        "almost_swept",
+        "last_push",
+        "almost_stroke_0",
+        "almost_stroke_1",
+        "touch_stroke_0",
+        "touch_stroke_1",
+        "closing_broom",
+        "lifted_broom",
     ]
     seeds = list(range(4))
     with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
@@ -425,7 +570,7 @@ def test_expert_candidates_holds_and_success(tmp_path):
             candidate[~native].sum().item(),
         )
         assert native.sum() >= 40 and contact.any()
-        assert candidate[native].all() and not candidate[contact].any()
+        assert torch.equal(candidate, native) and not candidate[contact].any()
         assert set(rows) == set(categories)
         # The second stroke finishes two layouts. The other two need a third.
         # The collector stores the phase entered at the end of lower_k or free_k.
@@ -439,6 +584,35 @@ def test_expert_candidates_holds_and_success(tmp_path):
             # The collector samples before stepping. Frame zero is the
             # first completed step, so inspect the preceding endpoint.
             assert contact.view(-1, 4)[fields["step"] - 1, fields["seed"]].all()
+        mdp = adapter.mdp
+        cube, rot, _ = mdp._cubes(state)
+        margins, _ = geo.placement(cube, rot, *mdp._actor_poses(state, context)[2:])
+        entered = (margins >= 0).all(1).view(-1, 4)
+        across = torch.arange(1, len(entered) + 1)[:, None]
+        entry = (across * ~entered).amax(0) + 1
+        mid_push = []
+        for name, category in categories.items():
+            if category.condition == "pushing":
+                fields = rows[name]
+                steps = fields["step"][fields["seed"].argsort()]
+                assert not entered[steps - 1, torch.arange(4)].any()
+                if name.startswith("touch_stroke_"):
+                    assert contact.view(-1, 4)[steps - 1, torch.arange(4)].all()
+                    assert not contact.view(-1, 4)[steps - 2, torch.arange(4)].any()
+                if name.startswith(("mid_", "touch_")) or name in ("almost_swept", "last_push"):
+                    mid_push.append((steps - 1) * 4 + torch.arange(4))
+                if name == "almost_swept":
+                    assert (entry - steps).tolist() == [11] * 4
+                if name == "last_push":
+                    assert (entry - steps).tolist() == [3] * 4
+        ids = torch.cat(mid_push)
+        x, c = state[ids], context[ids]
+        broom, _, square, _ = mdp._actor_poses(x, c)
+        with torch.enable_grad():
+            a = x.new_zeros(len(x), 7, requires_grad=True)
+            (grad,) = torch.autograd.grad(mdp._task_reward(x, a, x, c).sum(), a)
+        assert grad.isfinite().all()
+        assert ((grad[:, :2] * (square - broom)[:, :2]).sum(1) > 0).all()
         for name, fields in rows.items():
             assert sorted(fields["seed"].tolist()) == seeds
             report = validate_detailed(env, fields, name)
@@ -446,7 +620,7 @@ def test_expert_candidates_holds_and_success(tmp_path):
         meta = dict(controller="imp", physics_dt=env.physics_dt, policy_dt=env.step_dt)
     bank = tmp_path / "bank.pt"
     torch.save(dict(task="sweep", categories=list(categories), states=rows, meta=meta), bank)
-    starts = [8, 9, 8, 9]
+    starts = [8, 9, 11, 12]
     cfg = make_train_env_cfg("sweep", 4, bank, play=True, forced_category=starts, episode_seeds=seeds)
     with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
         env.reset()
@@ -472,5 +646,5 @@ def test_expert_candidates_holds_and_success(tmp_path):
             steps[(steps == 0) & success] = step
             if steps.all():
                 break
-        print("accepted 36/36, all_swept seeds and steps", rows["all_swept"]["seed"], steps)
+        print("accepted", len(categories) * 4, "starts, all_swept seeds and steps", rows["all_swept"]["seed"], steps)
         assert (steps >= 10).all()

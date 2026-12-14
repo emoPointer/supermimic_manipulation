@@ -149,7 +149,12 @@ def _episode_batch(env, task, categories, seeds):
     expert.vary(1.0, padded)
     expert.reset()
     print(f"{task.name} seeded reset and plan: {time.perf_counter() - t0:.1f} s", flush=True)
-    captures = _Captures(env, expert, task.name, categories, padded)
+    capture_type = _Captures
+    if task.name == "sweep":
+        from clab.rl.tasks.sweep.bridges import SweepCaptures
+
+        capture_type = SweepCaptures
+    captures = capture_type(env, expert, task.name, categories, padded)
     active = torch.arange(env.num_envs) < len(seeds)
     won = torch.zeros_like(active)
     streak = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)

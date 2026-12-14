@@ -348,7 +348,26 @@ def _sort_ok(env, category, contacts, start):
     return stable & empty
 
 
+def _sweep_closing_ok(env, contacts, start):
+    # At command 13 the saved tendon is still closing. Require both pads
+    # to engage by the end of the hold and keep the handle centred throughout.
+    arm = arm_term(env)
+    position = env.scene["broom"].data.root_link_pos_w
+    target = arm._gripper_target[:, 0]
+    partial = (target > arm.cfg.gripper_open) & (target < arm.cfg.gripper_closed)
+    tick = env.episode_length_buf
+    return (
+        _between_pads(env, "broom", contacts.pad_ids)
+        & ((position - start).norm(dim=-1) < DRIFT_LIMIT)
+        & (arm._gripper_goal[:, 0] == arm.cfg.gripper_closed)
+        & ((tick > 0) | partial)
+        & ((tick < 10) | ((contacts.touches & 3) == 3))
+    )
+
+
 def _category_ok(env, obj, category, contacts, start):
+    if obj == "broom" and category.condition == "closing":
+        return _sweep_closing_ok(env, contacts, start)
     if obj == "circle":
         return _shape_ok(env, category, contacts, start)
     if obj == "cube_red":

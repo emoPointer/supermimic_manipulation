@@ -4,6 +4,8 @@ Call placement(cubes, rotations, square, axes) in iiwa_link_0, metres and
 rotation matrices. The native task owns contact sensing and success.
 """
 
+import math
+
 import torch
 from torch.nn.functional import normalize
 
@@ -43,7 +45,10 @@ def handle_grasp(pads, broom, rotation):
     between = straight_through_gate(depth > 0.001, depth - 0.001, 0.002)
     gaps = pad_gaps_at_pose(pads, pose, handle, aligned=True)
     gap = gaps.reshape(-1, 2, 2).amin(-1).amax(-1)
-    return between * straight_through_gate(gap <= 0.002, 0.002 - gap, 0.002), between
+    # A pinch on the edge of both pads need not cross their centre line.
+    # The segment guides closure. Only bilateral surface contact certifies it.
+    contact = straight_through_gate(gap <= 0, -gap, 0.002)
+    return contact, between
 
 
 def placement(cubes, rotations, square, axes):
@@ -53,6 +58,30 @@ def placement(cubes, rotations, square, axes):
     inside = task.SQUARE_INNER - (centre.abs() + radius).amax(-1)
     table = 0.010 - (cubes[..., 2] - TABLE_Z - task.CUBE_HALF).abs()
     return inside, table
+
+
+def push_cubes(broom, post, rotation, cubes, predicted, rotations):
+    """Resolve horizontal tuft penetration on the side occupied before the step.
+
+    This is a quasi-static contact approximation. The normal impulse cannot
+    carry a cube farther than the advancing face. Leave friction, rotation,
+    free flight and cube-cube collisions to the learned model.
+    """
+    axis = normalize(rotation[:, None, :2, 1], dim=-1)
+    side = ((cubes[..., :2] - broom[:, None, :2]) * axis).sum(-1).sign()
+    normal = side[..., None] * axis
+    radius = task.CUBE_HALF * (rotations[..., :2, :] * normal[..., None]).sum(-2).abs().sum(-1)
+    offset = predicted[..., :2] - post[:, None, :2]
+    overlap = task.COMB_HALF + radius - (offset * normal).sum(-1)
+    advance = ((post - broom)[:, None, :2] * normal).sum(-1)
+    travel = ((predicted - cubes)[..., :2] * normal).sum(-1)
+    along = (offset * rotation[:, None, :2, 0]).sum(-1).abs()
+    height = post[:, 2] - TABLE_Z
+    low = (height >= 0) & (height < task.CUBE_HALF) & (rotation[:, 2, 2] > 0.98)
+    on_table = (predicted[..., 2] - TABLE_Z - task.CUBE_HALF).abs() < 0.005
+    driving = low[:, None] & on_table & (along < task.HEAD_HALF[0]) & (advance > 0)
+    shift = torch.minimum(overlap, advance - travel).relu() * driving
+    return predicted[..., :2] + shift[..., None] * normal
 
 
 def clearance(hand, broom, rotation, cubes, rotations):
@@ -66,7 +95,7 @@ def clearance(hand, broom, rotation, cubes, rotations):
         hull = hand.mesh_gaps_on_box_axes(p, R, cube[1][0])
         gap = pad_gaps_at_pose(fingers, (p, R), cube, aligned=True)
         hand_gap.append(torch.maximum(gap, hull).amin(-1))
-    return broom_gap.amin(-1), torch.stack(hand_gap, -1).amin(-1)
+    return broom_gap, torch.stack(hand_gap, -1).amin(-1)
 
 
 def progress(cubes, square):
@@ -115,14 +144,38 @@ def stroke(broom, rotation, cubes, square, inside):
         clearance = torch.where(low, 0.0, task.COMB_HALF)
         behind = (along > clearance) & (along < 0.060) & (lateral < task.CUBE_HALF)
         lined_up = behind & (face.abs() > 0.98)
+        # Once the bristles meet the cube, a small yaw or sideways slip
+        # does not break contact. Check the footprint in the brush frame,
+        # retaining only an inward face within the expert's steering range.
+        offset = relative @ rotation[:, :2, :2]
+        loaded_face = offset[..., 1] * face.sign()
+        driving = (
+            (inside < 0)
+            & (height[:, None] < task.CUBE_HALF)
+            & (face.abs() >= math.cos(max(task.TURNS)))
+            & (loaded_face >= task.COMB_HALF)
+            & (loaded_face <= task.COMB_HALF + task.CUBE_RADIUS)
+            & (offset[..., 0].abs() <= task.HEAD_HALF[0] - task.CUBE_HALF)
+            & (along > 0)
+        )
         # Finish a push a few mm inside the tape, but never return for a
         # marginally seated cube once the head has moved away.
-        engaged = lined_up & low
+        engaged = (lined_up & low) | driving
+        recover = driving & ~(lined_up & low)
+        lined_up = lined_up | driving
         remaining = (inside < 0) | (engaged & (inside < task.INSIDE_MARGIN))
         priority = delta.norm(dim=-1) + lined_up
         index = priority.masked_fill(~remaining, -1).argmax(1)
         row = torch.arange(len(broom), device=broom.device), index
-        active = remaining.any(1)
+        finished = (inside >= 0).all(1)
+        active = remaining.any(1) & ~finished
+        # A vertical lift under load can drag the last cube or spin it.
+        # Unload the pushing face before lifting, even for a shallow entry.
+        free = (task.COMB_HALF + task.CUBE_RADIUS + task.FREE - along).relu()
+        back = (free * engaged).amax(1) * finished
+        direction = torch.where(
+            ((broom - square) * rotation[:, :, 1]).sum(1) < 0, -1.0, 1.0
+        )
         order = priority.argsort(dim=1, descending=True)
         offset = task.CUBE_RADIUS + task.COMB_HALF + task.STANDOFF[0]
         start = cubes[..., :2] + offset * outward
@@ -149,6 +202,10 @@ def stroke(broom, rotation, cubes, square, inside):
     swept = entry(inside).gather(1, order)
     for i in reversed(range(len(task.CUBES))):
         guide = torch.lerp(scores[:, i], guide, swept[:, i])
-    move_z = torch.where(active, dz[row], lift)
-    move = torch.cat((xy[row] * active[:, None], move_z[:, None]), 1)
+    release = (back * direction)[:, None] * rotation[:, :2, 1]
+    move_z = torch.where(active, dz[row], torch.where(back > 0, 0.0, lift))
+    # Reorientation already recentres the face. Do not command the arm
+    # to chase the cube sideways while it is pressed against the bristles.
+    advance = torch.where(recover[row][:, None], -task.CUBE_HALF * outward[row], xy[row])
+    move = torch.cat((advance * active[:, None] + release, move_z[:, None]), 1)
     return move, turn[row] * active[:, None], engaged[row] & active, guide
