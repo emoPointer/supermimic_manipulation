@@ -84,4 +84,4 @@ class ShapeSorterMeasurements(FreeObjectMeasurements):
 TASK_BINDING = TaskBinding(
     ShapeSorterMDP, ShapeSorterCapture.context_widths, ShapeSorterCapture, ShapeSorterMeasurements
 )
-CONTACT_CAPACITY = (192, 640)
+CONTACT_CAPACITY = (384, 1536)
