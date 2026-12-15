@@ -143,17 +143,23 @@ class ColorSortMDP(FreeObjectMDP):
             stroke = wrist0[:, None, :, 1]
             face = (rotation[..., :2] * stroke[..., None]).sum(-2).abs().amax(-1)
             grasp = p + p.new_tensor((0, 0, native.GRASP_HEIGHT))
-            pinched = (width >= _LOADED - 0.0002) & (width < _WIDTH)
-            # Once the tray arrests the cube the pads can slide down its
-            # side. This extra travel cannot initiate a new pinch.
+            # During a closing stroke the cube can slide along the pad face.
+            # Check overlap along the face separately from centring across
+            # the jaws. A spherical 12 mm gate loses these eccentric picks.
             gap = grasp - tcp0[:, None]
-            slide = (
-                (gap[..., :2].norm(dim=-1) < 0.012)
-                & (gap[..., 2] > 0)
-                & (gap[..., 2] < native.CUBE_HALF)
-                & (p[..., 2] < new.floor + 0.01)
+            index = torch.arange(len(s), device=s.device), gap.norm(dim=-1).argmin(1)
+            # A tilted or compressed grasp can leave the nominal width band
+            # while both opposing pads still touch.
+            previous = geo.jaw_gaps(self._pads(hand0), (p[index], rotation[index]))
+            pinched = ((width >= _LOADED - 0.0002) & (width < _WIDTH)) | (
+                (previous.amin(1) >= -(_WIDTH - _LOADED)) & (previous.amax(1) <= 0)
             )
-            near = (gap.norm(dim=-1) < 0.012) | (pinched[:, None] & slide)
+            along = (gap * wrist0[:, None, :, 0]).sum(-1).abs()
+            near = (
+                (along < native.CUBE_HALF)
+                & (gap[..., 2] > -0.012)
+                & (gap[..., 2] < native.CUBE_HALF)
+            )
             aligned = near & (face > 0.98) & (wrist0[:, 2, 2:3] < -0.98)
             # Only a closing stroke can acquire a cube. A commanded opening
             # can still carry it until the tendon has unloaded.
@@ -165,6 +171,14 @@ class ColorSortMDP(FreeObjectMDP):
             sweep = aligned & closing & (lateral < 0.5 * (width[:, None] - _WIDTH) + 0.0005)
             entry = sweep & (predicted[:, None] <= _WIDTH)
             contact = aligned & loaded & (entry | (pinched[:, None] & (lateral < 0.0005)))
+            # A tilted cube can contact both soft pads off the midline.
+            # Preserve a physical pinch and one-sided first touch instead
+            # of snapping either to a symmetric hinge configuration.
+            turns = torch.stack([g(post, n + "_rotation") for n in _CUBES], 1)
+            jaws = geo.jaw_gaps(self._pads(hand), (p1[index], six_to_matrix(turns[index])))
+            shallow = jaws.amin(1) >= -(_WIDTH - _LOADED)
+            bilateral = shallow & (jaws.amax(1) <= 0)
+            sweeping = shallow & (predicted > _WIDTH) & ~pinched
             # The learned joints can shear the four-bar linkage even at a
             # plausible width. Only project an inconsistent loaded stroke.
             q = s.new_tensor(_LOADED_Q)
@@ -172,7 +186,9 @@ class ColorSortMDP(FreeObjectMDP):
             # The first impact still has nonzero hinge velocity. Preserve
             # that transient unless the learned fingers pass through the cube.
             inconsistent = (predicted > _LOADED + 0.0001) | (shear > 0.01)
-            impact = contact.any(1) & ((predicted < _LOADED - 0.0002) | (pinched & inconsistent))
+            impact = contact.any(1) & ~bilateral & (
+                (predicted < _LOADED - 0.0002) | (pinched & inconsistent)
+            )
 
         # Keep the tendon state so opening still takes physical time.
         result = post.clone()
@@ -184,12 +200,17 @@ class ColorSortMDP(FreeObjectMDP):
         rigid = tcp[:, None] + (p - tcp0[:, None]) @ (wrist0 @ wrist.mT)
         slip = p1 - rigid
         local = 2 * self.cfg.setpoint_speed * POLICY_DT
-        stable = contact & pinched[:, None] & (slip.norm(dim=-1) < local)
+        # The closing pads can still slide over a supported cube. Preserve
+        # that motion and submillimetre slip under a shallow bilateral load.
+        travel = slip.norm(dim=-1)
+        stable = contact & pinched[:, None] & (travel < local)
+        stable &= ~bilateral[:, None] | (~closing & (travel > 0.001))
         corrected = torch.where(stable[..., None], rigid + slip.clamp(-0.0002, 0.0002), p1)
         axis = wrist[:, None, :, 1]
         offset = ((corrected - tcp[:, None]) * axis).sum(-1)
         margin = 0.0002 + 0.5 * (predicted[:, None] - _WIDTH).relu() * ~contact
-        shift = (contact | sweep) * (offset - offset.clamp(-margin, margin))
+        centre = (contact | sweep) & ~(bilateral | sweeping)[:, None]
+        shift = centre * (offset - offset.clamp(-margin, margin))
         corrected = corrected - shift[..., None] * axis
         # Brake against the tray during descent. The TCP prediction can
         # overshoot by a centimetre here. During lift-off the cube's own
@@ -326,40 +347,62 @@ class ColorSortMDP(FreeObjectMDP):
             lower,
         )
 
-    def _command_terms(self, s, a, c, end, position):
+    def _command_terms(self, s, a, s1, c, end, position):
         tcp, hand = self._tcp_and_hand(s)
         with torch.no_grad():
             pairs = self._pairs(s, c)
             pre = self._target(s, pairs, hand, tcp)
             carrying = pre.holding.bool()
-            closing = self.state.get(s, "gripper_target")[:, 0] > 0
+            tendon = self.state.get(s, "gripper_target")[:, 0]
+            closing = tendon > 0
             acquiring = (
-                ~carrying & (pre.distance < torch.where(closing, 0.008, 0.004))
+                ~carrying & (pre.distance < torch.where(closing, native.CUBE_HALF, 0.004))
                 & (pre.opening >= self.held_band[0]) & (pre.turn.norm(dim=-1) < 0.15)
             )
             # Clear the table before crossing. Blend the horizontal servo
             # in over the final command length to avoid a stall below hover.
             scale = self.cfg.position_scale
             blend = (1 + pre.carry[:, 2:] / scale).clamp(0, 1)
-            carry = torch.cat((pre.carry[:, :2] * blend, pre.carry[:, 2:]), 1)
+            # Preserve lift height across the table. Brake at the expert's
+            # 4 mm release clearance instead of driving into the tray floor.
+            height = pre.carry[:, 2]
+            z = torch.where(pre.lower > 0, height.clamp_max(0), height - 0.004)
+            carry = torch.cat((pre.carry[:, :2] * blend, z[:, None]), 1)
+            lifting = carrying & (height < -scale)
+            crossing = carrying & (pre.lower > 0)
+            # Bilateral contact precedes full preload by several commands.
+            # Do not start lifting during that part of the closing stroke.
+            loading = lifting & closing & (tendon < self.cfg.gripper_closed)
+            # A missed regrasp can pinch a tray wall. Below the cube's
+            # loaded width, open in place before trying to lift off the rim.
+            trays = torch.stack([pair[2] for pair in pairs], 1)
+            axes = torch.stack([pair[3] for pair in pairs], 1)
+            local = ((tcp[0][:, None] - trays)[..., None] * axes).sum(-2)
+            rim = (local[..., :2].abs().amax(-1) - native.TRAY_HALF).abs() < native.CUBE_HALF
+            low = local[..., 2] < geo.HEIGHT + native.GRASP_HEIGHT + scale
+            snag = (pre.opening < self.held_band[0]) & (rim & low).any(1)
+            steady = acquiring | loading | snag
             offset = torch.where(carrying[:, None], carry, pre.approach)
-            offset = offset * ~acquiring[:, None]
+            offset = offset * ~steady[:, None]
             # Once the pads separate, rise out of the tray before turning
             # or travelling sideways past the just-released cube.
             cubes = torch.stack([p[0] for p in pairs], 1)
             delta = tcp[0][:, None] - cubes
             above = (pre.landed.bool() | pre.settling) & (delta[..., :2].norm(dim=-1) < native.TRAY_HALF)
             clearance = delta[..., 2] - native.GRASP_HEIGHT
-            retreat = (above & (clearance < 0.05)).any(1) & ~carrying
+            retreat = (above & (clearance < 0.05)).any(1) & ~carrying & ~snag
+            # After the last release there is no active pick. Still clear
+            # the cube with open pads throughout the native success hold.
+            clearing = retreat & (pre.opening > self.held_band[1])
             rise = offset.new_tensor((0, 0, -scale))
             offset = torch.where(retreat[:, None], rise, offset)
             move = (-offset / scale).clamp(-1, 1)
             turn = (pre.turn / self.cfg.orientation_scale).clamp(-1, 1)
-            turn = turn * ~(carrying | acquiring | retreat)[:, None]
+            turn = turn * ~(carrying | steady | retreat)[:, None]
             load = spring_load(
                 self.state.get(s, "arm_q"), self.state.get(s, "q_des"), self.state.get(s, "qdot_des")
             ).amax(1)
-            moving = pre.active & (load <= 0.6)
+            moving = (pre.active | clearing) & (load <= 0.6)
         cost = self._gripper_command_cost(a, carrying.to(s.dtype), pre.releasing, pre.distance)
         # Split reach credit between approach and closing through first contact.
         # Each pad travels half the gap. Do not reward squeezing past a loaded width.
@@ -367,31 +410,41 @@ class ColorSortMDP(FreeObjectMDP):
         opened = self._commands_open(a)
         close = acquiring * (1 - opened) * distance_reward(travel)
         weight = torch.where(carrying, 1.0, 0.5 + 0.5 * close)
-        # Releasing during lift-off also loses the newly acquired grasp.
-        lifting = carrying & (pre.carry[:, 2] < -scale)
-        cost = cost + (acquiring | lifting) * self.early_release_penalty * opened
+        # Opening bleeds off preload several steps before the pads separate.
+        keep_closed = acquiring | lifting | (crossing & closing)
+        cost = cost + keep_closed * self.early_release_penalty * opened
+        cost = cost + (clearing | snag) * self.early_release_penalty * self._commands_closed(a)
         # Penalize drift during closure, transit and unloading. Measure
         # progress against one fixed target on both sides of the step.
         step = a[:, :6].clamp(-1, 1)
-        advance = move.norm(dim=1) - (move - step[:, :3]).norm(dim=1)
-        rotate = turn.norm(dim=1) - (turn - step[:, 3:]).norm(dim=1)
+        # Relative targets clip independently. Large XY and yaw commands
+        # must not drown out corrections to height, roll or pitch.
+        target = torch.cat((move, turn), 1)
+        advance = (target.abs() - (target - step).abs()).sum(dim=1)
         error = offset + (position - tcp[0])
         stride = self.cfg.setpoint_speed * POLICY_DT
         travel = (offset.norm(dim=1) - error.norm(dim=1)) / stride
-        # In the final descent a lateral excursion consumes the available
-        # clearance. Charge one release penalty per outward servo stride.
-        xy = pre.carry[:, :2]
-        outward = (xy + scale * step[:, :2]).norm(dim=1) - xy.norm(dim=1)
-        drift = carrying * (pre.lower == 0) * outward.relu() / stride
-        credit = (
-            0.25 * advance + 0.25 * rotate + 0.2 * travel.clamp(-1, 1)
-            - self.early_release_penalty * drift
+        # Reversing the command at rim contact is too late. Outside the
+        # inscribed clearance, charge the raw downward command even beyond
+        # clipping and the remaining braking distance in policy strides.
+        velocity = self.state.get(s1, "setpoint_velocity")[:, :3]
+        speed2 = torch.where(steady, velocity.square().sum(1), (-velocity[:, 2]).relu().square())
+        brake = speed2 / (2 * self.cfg.setpoint_accel)
+        cost = cost + self.early_release_penalty * (
+            crossing * (-a[:, 2]).relu() + (crossing | steady) * brake / stride
         )
-        # Once aligned, each wrist axis must independently stop. A large
-        # yaw correction must not suppress the gradient against tipping.
+        # Lateral motion away from an aligned pick loses pad overlap just
+        # as it consumes clearance on the final descent into a tray.
+        aligned = torch.where(carrying, pre.lower == 0, (pre.descent < scale) & (move[:, 2] < 0))
+        xy = torch.where(carrying[:, None], pre.carry[:, :2], pre.approach[:, :2])
+        outward = (xy + scale * step[:, :2]).norm(dim=1) - xy.norm(dim=1)
+        drift = aligned * outward.relu() / stride
+        credit = 0.5 * advance + 0.2 * travel.clamp(-1, 1) - self.early_release_penalty * drift
+        # Arrest the measured motion during closure even when the controller
+        # still has velocity left from descent.
         cost = cost + 0.5 * (
-            acquiring * a[:, :3].norm(dim=1)
-            + (carrying | acquiring) * step[:, 3:].abs().sum(dim=1)
+            steady * (a[:, :3].abs().sum(dim=1) + error.norm(dim=1) / stride)
+            + (carrying | steady) * step[:, 3:].abs().sum(dim=1)
             + pre.releasing * step.norm(dim=1)
         )
         return cost - moving * credit, weight
@@ -413,7 +466,7 @@ class ColorSortMDP(FreeObjectMDP):
         held = end.holding.detach()
         reach = (held + (1 - held) * empty) * end.active
         carry = end.holding * distance_reward(end.carry.norm(dim=1) + end.lower)
-        cost, weight = self._command_terms(s, a, c, end, tcp[0])
+        cost, weight = self._command_terms(s, a, s1, c, end, tcp[0])
         # Geometric progress survives brief settling motion. Support and rest
         # still gate success. Removing a cube from its tray loses both credits.
         score = (

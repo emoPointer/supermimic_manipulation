@@ -59,12 +59,17 @@ def active(pairs, tcp, held, landed):
     return available & (choice[:, None] == torch.arange(len(pairs), device=tcp.device))
 
 
-def pinch(pads, pose):
+def jaw_gaps(pads, pose):
     # All three prints share one centred 45 mm box.
+    boxes = part_boxes_on("color_sort", "cube_red", pose[0])
+    return pad_gaps_at_pose(pads, pose, boxes).reshape(-1, 2, 2).amin(-1)
+
+
+def pinch(pads, pose):
     boxes = part_boxes_on("color_sort", "cube_red", pose[0])
     overlap = pad_segment_overlap(*pad_pinch_segment(pads), pose, boxes)
     between = straight_through_gate(overlap > 0.001, overlap - 0.001, 0.002)
-    gap = pad_gaps_at_pose(pads, pose, boxes).reshape(-1, 2, 2).amin(-1).amax(-1)
+    gap = jaw_gaps(pads, pose).amax(-1)
     # Boxes are exact. A near miss on either side is not a bilateral hold.
     return between * straight_through_gate(gap <= 0, -gap, 0.002), between
 

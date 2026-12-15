@@ -33,4 +33,8 @@ RESET_CATEGORIES = {
     },
     "lowered_0": Category("place_0_lower", "grasped"),
     "lowered_1": Category("place_1_lower", "grasped"),
+    # Keep T1–T18 stable. ColorSortCaptures selects an open descent above
+    # the next cube with pre-grasp in the same 16-step rollout.
+    "approach_1": Category("pick_1_descend", "approach"),
+    "approach_2": Category("pick_2_descend", "approach"),
 }

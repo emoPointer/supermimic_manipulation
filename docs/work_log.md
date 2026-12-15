@@ -3673,3 +3673,58 @@ matched every selected node to collection (571 total, 21 GPU exclusions,
 34 warnings). Verified the four early task groups against unaffected
 source hashes and the final batches against all 555 tracked source and
 test files. Each batch asserted that CUDA was uninitialized.
+
+## 2026-12-15 · WP6 Color Sort, later descents and rim contact (CPU)
+
+At 09:18 JST, checked the Plan B v3 iteration 6000 replay and scoring
+receipts against 6b70cef. Used a private bwrap device tree, masked
+driver libraries, one thread per process and Warp CPU with FP64
+impedance. Diagnostic script names below refer to the external report
+bundle. No change to native rewards, success, hard stops or export.
+
+- `real_fork.py 6,10 13,16 5,4,2 0,18` ran 16 worlds per start for
+  200 steps. T6/T10/T13/T16 completed 0/2/4/6 episodes respectively.
+  All 16 T6 starts left the previous tray. An expert prefix to about
+  60 mm above the next grasp still gave 0/16. Another 16 expert steps
+  gave 3/16. Initial expert closure on T10 gave 5/16. In T5 and T18,
+  15/16 and 14/16 kept two cubes sorted for half a second.
+- `stoprun.py 900 0:20 20:40 40:60 60:80 80:100` found 33 successes,
+  57 timeouts and 10 A6 spring displacement violations at the rim
+  (nine negative, one positive). The archive reports 34 successes and
+  nine infeasible stops without episode IDs. Individual matches are
+  unknown.
+- Appended approach_1 and approach_2 after the original 18 starts.
+  Select a measured open pose 50–80 mm from the grasp and retry
+  adjacent poses on the same descent under unchanged hold criteria.
+  Fixed offsets of seven and eight steps each passed only 28/32.
+  `bridge_select/bridge_collect.py 0 4 8 12` passed 32/32 new outer
+  holds after 29/32 first choices. Five original starts failed.
+  `bridge_select/bridge_verify.py` passed all 315 admitted rows in
+  fresh environments. Median T6 to pre_grasp_2 was 69 steps in the
+  held-out bank. Both new starts have a median 12 steps to pre-grasp.
+- Preserve eccentric pad overlap and shallow slip in imagination.
+  Penalize drift and residual motion while loading, premature descent
+  or opening in transit, lifting a narrow pinch at the rim and closing
+  again during retreat. These are training signals only.
+- `bptt.py rimfix one`, `scoring.py rimfix` and `audit.py rimfix` used
+  frozen networks. In all seven groups, mean 16-step expert preference
+  increased on rescored physical endpoints and WM rollouts. Mean
+  gradient alignment and cosine improved in each group, with 41/49
+  component means improving. Positive WM preferences rose from 61 to
+  95 of 112. Premature opening still had reverse gradients in 2/10
+  probes. Of 46,949 physical endpoints, the success proxy matched all
+  220 positives with zero false positives. No production bank was
+  replaced and no retraining or post-training evaluation was run.
+
+At 10:20 JST, `uv run ruff check src tests` and `git diff --check`
+passed. Seven disjoint `uv run pytest -m "not gpu"` batches passed
+580/580, including 37 Color Sort tests and 80/80 fixture holds.
+`suite_verify.py --revision 5` matched every selected node to final
+collection (601 total, 21 GPU exclusions, 31 warnings) and checked
+the relevant file hashes, exit codes and CUDA uninitialized assertions.
+Four expert traces matched all 40 native positives without extras
+and had strictly increasing stationary values at all ten stages.
+`newstarts.py` found that the expert reached within 8 mm on all 32
+new starts in 16 steps, the frozen actor on none. `upward.py` avoided
+two positive-limit stops by repeated local opening interventions, with
+no successes in those windows.

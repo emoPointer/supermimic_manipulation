@@ -473,6 +473,143 @@ def test_close_without_retreat_or_rotation(mdp):
     assert (mdp.reward(s, still, s, c)[0] > reward).all()
 
 
+def test_descend_without_sweeping_past_the_next_cube(mdp):
+    s, c, tcp = scene(mdp, 2)
+    mdp.state.get(s, "object_position")[:] = tcp - s.new_tensor(
+        (0.003, 0, task.GRASP_HEIGHT + 0.06)
+    )
+    a = s.new_tensor((0.5, 0, -0.5, 0, 0, 0, 1)).repeat(2, 1)
+    a[1, 0] = -0.1
+    reward = mdp._task_reward(s, a.requires_grad_(), s, c)
+    grad = torch.autograd.grad(reward.sum(), a)[0]
+    assert reward[1] > reward[0]
+    assert grad[0, 0] < grad[1, 0] < 0 and (grad[:, 2] < 0).all()
+
+
+def test_clear_the_last_cube_through_the_success_hold(mdp):
+    s, c, tcp = scene(mdp, 2)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    mdp.context.get(c, "fixture_position")[:] = cube - s.new_tensor((0, 0, geo.HEIGHT))
+    g(s, "gripper_q")[1] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    a = s.new_zeros(2, 7)
+    a[:, 6] = -0.2
+    grad = torch.autograd.grad(mdp._task_reward(s, a.requires_grad_(), s, c).sum(), a)[0]
+    assert (grad[:, 6] > 0).all()
+    assert grad[0, 2] > 0 and grad[1, 2] == 0
+
+
+def test_closure_keeps_an_eccentric_cube_between_the_jaws(mdp):
+    # During the stroke the TCP can slip along the pad face and down the
+    # cube without losing overlap. Crossing an edge is a different case.
+    s, c, tcp = scene(mdp, 2)
+    g = mdp.state.get
+    _, wrist = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    p = g(s, "object_position")
+    p[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT - 0.008))
+    p += s.new_tensor([0.016, 0.04])[:, None] * wrist[:, :, 0]
+    fingers = s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_q")[:] = 0.36 * fingers
+    g(s, "gripper_target").fill_(0.44)
+    a = s.new_tensor((0.2, 0, -0.3, 0, 0, 0, 0.5)).repeat(2, 1)
+    post = s.clone()
+    g(post, "setpoint_velocity")[:, 0] = 0.1
+    score = mdp._task_reward(s, a.requires_grad_(), post.requires_grad_(), c)
+    grad, end = torch.autograd.grad(score.sum(), (a, post))
+    assert g(end, "setpoint_velocity")[0, 0] < 0
+    assert grad[0, 0] < 0 and grad[0, 2] > 0 and grad[0, 6] < 0
+    prediction = s.clone()
+    g(prediction, "gripper_q")[:] = 0.55 * fingers
+    close = s.new_zeros(2, 7)
+    close[:, 6] = -1
+    post = mdp.integrate(s, mdp.targets(s, prediction), close, c)
+    held, _, _ = mdp._pinches(mdp._hand(post), mdp._pairs(post, c))
+    assert held[:, 0].tolist() == [1, 0]
+    torch.testing.assert_close(g(post, "gripper_q")[1], g(prediction, "gripper_q")[1])
+
+
+def test_preload_then_lift_and_carry_level(mdp):
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    p = g(s, "object_position")
+    p[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    tray = mdp.context.get(c, "fixture_position")
+    tray[:] = p + s.new_tensor((0.15, 0, -task.CUBE_HALF))
+    tray[2, 2] -= 0.10
+    g(s, "gripper_q")[:] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[:, 0] = s.new_tensor((0.64, 0.8, 0.8))
+    a = s.new_zeros(3, 7)
+    a[:, 2] = s.new_tensor((0.4, 0.4, -0.4))
+    a[:, 6] = -1
+    grad = torch.autograd.grad(mdp._task_reward(s, a.requires_grad_(), s, c).sum(), a)[0]
+    assert grad[0, 2] < 0 < grad[1, 2]
+    assert grad[2, 0] > 0 and grad[2, 2] > 0
+
+
+def test_brake_before_the_rim_even_with_a_saturated_command(mdp):
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    p = g(s, "object_position")
+    p[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    tray = mdp.context.get(c, "fixture_position")
+    tray[:] = p - s.new_tensor((0, 0, geo.HEIGHT + 0.05))
+    tray[:2, 0] += 0.075
+    g(s, "gripper_q")[:] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target").fill_(mdp.cfg.gripper_closed)
+    a = s.new_zeros(3, 7)
+    a[:, 2] = s.new_tensor((-1.4, -1.4, -0.5))
+    a[:, 6] = -1
+    post = s.clone()
+    g(post, "setpoint_velocity")[1:, 2] = -mdp.cfg.setpoint_speed
+    score = mdp._task_reward(s, a.requires_grad_(), post.requires_grad_(), c)
+    command, end = torch.autograd.grad(score.sum(), (a, post))
+    speed = g(end, "setpoint_velocity")[:, 2]
+    assert score[1] < score[0]
+    assert (command[:2, 2] > 0).all() and command[2, 2] < 0
+    assert speed[1] > 0 and speed[2] == 0
+    opened = a.detach().clone()
+    opened[:, 6] = 1
+    loss = score - mdp._task_reward(s, opened, post, c)
+    assert loss[0] > loss[2] > 0
+
+
+def test_open_an_empty_pinch_at_the_tray_wall_before_lifting(mdp):
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    g(s, "object_position")[:] = tcp + s.new_tensor((0, 0.06, 0))
+    tray = mdp.context.get(c, "fixture_position")
+    tray[:] = tcp - s.new_tensor((0.07, 0, 0.02))
+    tray[2, 0] -= 0.15
+    g(s, "gripper_q")[:] = 0.68 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target").fill_(mdp.cfg.gripper_closed)
+    a = s.new_zeros(3, 7)
+    a[:, 2] = s.new_tensor((1.5, 0.5, 0.5))
+    a[:, 6] = -1.5
+    grad = torch.autograd.grad(mdp._task_reward(s, a.requires_grad_(), s, c).sum(), a)[0]
+    assert (grad[:2, 2] < 0).all() and grad[2, 2] > 0
+    assert (grad[:2, 6] > grad[2, 6]).all() and grad[2, 6] > 0
+
+
+def test_shallow_bilateral_slip_keeps_the_measured_increment(mdp):
+    s, c, tcp = scene(mdp, 1)
+    g = mdp.state.get
+    _, wrist = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    p = g(s, "object_position")
+    p[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT)) + 0.016 * wrist[:, :, 0]
+    g(s, "gripper_q")[:] = s.new_tensor((0.40727, 0.00051, 0.40475, -0.40112) * 2)
+    g(s, "gripper_target").fill_(0.64)
+    measured = s.clone()
+    g(measured, "object_position").add_(0.0004 * wrist[:, :, 0])
+    pair = mdp._pairs(measured, c)[0]
+    gaps = geo.jaw_gaps(mdp._pads(mdp._hand(measured)), pair[:2])
+    assert (gaps < 0).all() and (gaps > -0.00055).all()
+    a = s.new_zeros(1, 7)
+    a[:, 6] = -1
+    post = mdp.integrate(s, mdp.targets(s, measured), a, c)
+    torch.testing.assert_close(g(post, "object_position"), pair[0], atol=1e-7, rtol=0)
+
+
 def test_loaded_projection_does_not_invent_a_grasp(mdp):
     # One loaded crossing per colour. Misses, opening, an eccentric
     # pinch and an empty closed hand must keep their learned deltas.
@@ -623,7 +760,7 @@ def check_trace(mdp, trace):
         int((clear[contacts] > 0).sum()),
         int(candidates[contacts.any(1)].sum()),
     )
-    assert native.sum() >= 40 and candidates[native].all()
+    assert native.sum() >= 40 and torch.equal(candidates, native)
     assert contacts.any(0).all() and (clear[contacts] <= 0).all()
     assert not candidates[contacts.any(1)].any()
 
@@ -651,6 +788,8 @@ def bank(tmp_path_factory):
         "lifted_2",
         "lowered_0",
         "lowered_1",
+        "approach_1",
+        "approach_2",
     ]
     with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
         rows, trace = expert_trace(env)
@@ -664,6 +803,12 @@ def bank(tmp_path_factory):
             return row["step"][row["seed"].argsort()]
 
         for k in range(3):
+            if k:
+                name = f"approach_{k}"
+                gap = steps(f"pre_grasp_{k}") - steps(name)
+                assert ((0 < gap) & (gap <= SuperMimicConfig().horizon)).all()
+                assert (rows[name]["phase"] == phase_names.index(f"pick_{k}_descend")).all()
+                assert (rows[name]["gripper_goal"] == 0).all()
             grasped = steps(f"grasped_{k}")
             gap = grasped - steps(f"pre_grasp_{k}")
             assert categories[f"grasped_{k}"].after_steps == 16
@@ -691,22 +836,50 @@ def bank(tmp_path_factory):
     return path
 
 
+def test_approach_retries_stay_on_the_same_path(monkeypatch):
+    from clab.rl.tasks.color_sort import bridges
+
+    def row(seed, step):
+        return {"seed": torch.tensor([seed]), "step": torch.tensor([step])}
+
+    calls = []
+
+    def validate(env, rows, category):
+        calls.append((rows["seed"].tolist(), rows["step"].tolist()))
+        return {"accepted": rows["step"] == 60}
+
+    monkeypatch.setattr(bridges, "validate_detailed", validate)
+    candidates = [
+        [row(3, 59), row(3, 60)],
+        [row(7, 60), row(7, 61)],
+        [row(9, 62), row(9, 63), row(9, 61)],
+    ]
+    name = "approach_2"
+    rows = bridges.select_approaches(None, name, categories_for("color_sort")[name], candidates)
+    assert calls == [([3, 7, 9], [59, 60, 62]), ([3, 9], [60, 63]), ([9], [61])]
+    # The exhausted seed still goes to production validation as a rejection.
+    assert rows["seed"].tolist() == [3, 7, 9]
+    assert rows["step"].tolist() == [60, 60, 62]
+
+
+@pytest.mark.parametrize("count", [8, 18])
 @torch.no_grad()
-def test_legacy_bank(bank, tmp_path):
+def test_legacy_bank(bank, tmp_path, count):
     saved = torch.load(bank, weights_only=True)
-    old = saved["categories"][:8]
+    old = saved["categories"][:count]
     saved["categories"] = old
     saved["states"] = {name: saved["states"][name] for name in old}
     path = tmp_path / "legacy.pt"
     torch.save(saved, path)
     cfg = make_train_env_cfg(
-        "color_sort", 8, path, play=True, forced_category=list(range(1, 9)), episode_seeds=[0] * 8
+        "color_sort", count, path, play=True, forced_category=list(range(1, count + 1)),
+        episode_seeds=[0] * count,
     )
     with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
         env.reset()
         expected = torch.stack([saved["states"][name]["qpos"][0] for name in old])
         assert torch.equal(env.sim.data.qpos[:], expected)
-        assert env.extras["reset_category"].tolist() == list(range(1, 9))
+        assert env.extras["reset_category"].tolist() == list(range(1, count + 1))
 
 
 @torch.no_grad()

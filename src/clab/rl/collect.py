@@ -154,6 +154,10 @@ def _episode_batch(env, task, categories, seeds):
         from clab.rl.tasks.sweep.bridges import SweepCaptures
 
         capture_type = SweepCaptures
+    elif task.name == "color_sort":
+        from clab.rl.tasks.color_sort.bridges import ColorSortCaptures
+
+        capture_type = ColorSortCaptures
     captures = capture_type(env, expert, task.name, categories, padded)
     active = torch.arange(env.num_envs) < len(seeds)
     won = torch.zeros_like(active)
