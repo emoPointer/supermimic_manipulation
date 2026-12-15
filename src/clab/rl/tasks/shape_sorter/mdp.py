@@ -17,10 +17,18 @@ from clab.rl.task_geometry import distance_reward, pad_pinch_segment, straight_t
 from clab.rl.tasks.shape_sorter import geometry as geo
 from clab.rl.tasks.shape_sorter.capture import BLOCKS, EXTRA, PREDICTED, ShapeSorterCapture
 from clab.rl.tasks.shape_sorter.release import clearance, piece_gaps
-from clab.tasks.shape_sorter.task import CLEARANCE, HALF_HEIGHT, SHAPES, TASK
+from clab.tasks.shape_sorter.task import ALIGNED, CLEARANCE, DESCENT, HALF_HEIGHT, SHAPES, TASK
 
 _HORIZON = round(TASK.horizon_s / POLICY_DT)
 _CLOSE_DISTANCE = 0.025
+# Median loaded four-bar angles (rad) per jaw from 16,000 training carries.
+# The circle compresses the pads more than the two flat 45 mm faces do.
+_LOADED_Q = (
+    (0.40915, 0.00051, 0.40663, -0.40288),
+    (0.40661, 0.00051, 0.40409, -0.40053),
+    (0.46118, 0.00053, 0.45850, -0.45317),
+    (0.40657, 0.00051, 0.40405, -0.40050),
+)
 
 
 class ShapeSorterMDP(FreeObjectMDP):
@@ -67,47 +75,77 @@ class ShapeSorterMDP(FreeObjectMDP):
         return torch.stack([self.state.get(s, f"{name}_{field}") for name in BLOCKS], 1)
 
     def integrate_command(self, s, delta, a, new, tendon):
-        """Limit predicted finger penetration and free-flight slip under preload."""
+        """Constrain a centred pinch while the tendon still supplies preload."""
         post = super().integrate_command(s, delta, a, new, tendon)
         g = self.state.get
         (tcp, wrist), hand = self._tcp_and_hand(s)
         (end, rotation), after = self._tcp_and_hand(post)
+        p = self._blocks(s, "position")
+        r = six_to_matrix(self._blocks(s, "rotation"))
+        positions = self._blocks(post, "position")
+        rotations = six_to_matrix(self._blocks(post, "rotation"))
         with torch.no_grad():
-            p = self._blocks(s, "position")
-            r = six_to_matrix(self._blocks(s, "rotation"))
-            points, _ = geo.grasps(p, r, wrist)
-            distance = (points - tcp[:, None]).norm(dim=-1)
-            width = self.gripper.opening(hand)[:, None]
-            predicted = self.gripper.opening(after)[:, None]
+            points, target = geo.grasps(p, r, wrist)
+            held, _, width = self._pinches(hand, p, r, points)
+            delta_p = points - tcp[:, None]
+            lateral = (delta_p * wrist[:, None, :, 1]).sum(-1).abs()
+            next_points, _ = geo.grasps(positions, rotations, rotation)
+            pinched, _, predicted = self._pinches(after, positions, rotations, next_points)
             low, high = width.new_tensor(self.held_band).unbind(1)
-            closing = (tendon > 0) & (tendon >= g(s, "gripper_target"))
-            contact = closing & (distance < 0.008) & (width >= low) & (width <= high + 0.005)
-            contact &= (r[..., 2, 2] > 0.99) & (-wrist[:, None, 2, 2] > 0.99)
-            impact = contact & (predicted < low)
-            # Interpolate all linkage angles together. Do not discard the
-            # remaining commanded stroke, which supplies the pad preload.
-            stop = (low + high) / 2 - 0.0005
-            fraction = ((width - stop) / (width - predicted).clamp_min(1e-6)).clamp(0, 1)
-            scale = torch.where(impact, fraction, 1.0).amin(1, keepdim=True)
-            # Leave rim collisions, tilted blocks and opening hands free.
-            # The highest obstacle can be another block resting on the
-            # sorter. Above a seated piece allow one control step to brake.
-            flight = p[..., 2] > TABLE_Z + geo.SEAT + 2 * HALF_HEIGHT + POLICY_DT * self.cfg.setpoint_speed
-            flight &= r[..., :2, 2].norm(dim=-1) < CLEARANCE / (2 * HALF_HEIGHT)
-            loaded = contact & flight & (distance < 0.005) & (width <= high)
-            loaded &= (tendon >= self.cfg.gripper_closed) & (predicted <= high)
-        result = post.clone()
-        q = g(s, "gripper_q") + scale * self.delta.get(delta, "gripper_q")
-        g(result, "gripper_q").copy_(q)
-        g(result, "gripper_dq").masked_fill_(impact.any(1, keepdim=True), 0)
-        # Bound small increments only. Preserve real slip and loss of grasp.
+            span = (low + high) / 2
+            aligned = (wrist[:, None, :, 1] * target[..., 1]).sum(-1).abs() > 0.995
+            aligned &= (r[..., 2, 2] > 0.99) & (-wrist[:, None, 2, 2] > 0.99)
+            aligned &= (delta_p.norm(dim=-1) < 0.012) & (width >= low)
+            # Acquiring requires a closing stroke from opposite sides. An
+            # opening command cannot instantly unload an established grasp.
+            closing = (tendon >= g(s, "gripper_target")) & (width >= span)
+            # Preserve the actual impact transient whenever the predicted
+            # pads are still touching, including the very first pinch.
+            free = ~pinched.bool()
+            # Allow 1 mm of one-sided pad compression. Project inside this
+            # boundary so the next closing step cannot lose the contact
+            # simply by landing on the previous step's clamp.
+            sweep = free & aligned & closing & (lateral < (width - span) / 2 + 0.001)
+            loaded = tendon > self.gripper.driver_angle(g(s, "gripper_q")) + 0.02
+            contact = loaded & ((free & aligned & held.bool()) | (sweep & (predicted <= span)))
+
+        # Transport the measured grasp, not the block centre. In particular
+        # the triangle rotates about a pinch 6.5 mm off centre. Leave large
+        # impacts free and allow small residual slip along the pads.
         change = rotation @ wrist.mT
-        expected = end[:, None] + (self._blocks(s, "position") - tcp[:, None]) @ change.mT
-        error = self._blocks(post, "position") - expected
-        small = loaded & (error.norm(dim=-1) < 0.002)
-        slip = small[..., None] * (error - error.clamp(-0.00005, 0.00005))
+        rigid = end[:, None] + (p - tcp[:, None]) @ change.mT
+        error = positions - rigid
+        local = error.norm(dim=-1) < 2 * self.cfg.setpoint_speed * POLICY_DT
+        stable = contact & local
+        with torch.no_grad():
+            index = stable.int().argmax(1)
+            q = s.new_tensor(_LOADED_Q)[index].repeat(1, 2)
+            # The learned linkage can shear even at a plausible width.
+            shear = (g(post, "gripper_q") - q).abs().amax(1, keepdim=True)
+            distorted = (predicted > span - 0.0003) | (predicted < span - 0.001) | (shear > 0.003)
+            impact = (stable & distorted).any(1, keepdim=True)
+        result = post.clone()
+        g(result, "gripper_q").copy_(torch.where(impact, q, g(post, "gripper_q")))
+        g(result, "gripper_dq").masked_fill_(impact, 0)
+        carried = change[:, None] @ r
+        pose = torch.where(stable[..., None], rigid + error.clamp(-0.0001, 0.0001), positions)
+        # A single pad can push a block into the narrowing gap before
+        # bilateral contact. Do not lift it with the hand during that sweep.
+        orientation = torch.where(stable[..., None, None], carried, rotations)
+        points, _ = geo.grasps(pose, orientation, rotation)
+        axis = rotation[:, None, :, 1]
+        offset = ((points - end[:, None]) * axis).sum(-1)
+        limit = torch.where(stable, 0.0001, 0.00075 + 0.5 * (predicted - span).relu())
+        pose = pose - (offset - offset.clamp(-limit, limit))[..., None] * axis
+        z = pose[..., 2].clamp_min(TABLE_Z + HALF_HEIGHT - 0.0005)
+        pose = torch.cat((pose[..., :2], z[..., None]), -1)
         for i, name in enumerate(BLOCKS):
-            g(result, name + "_position").sub_(slip[:, i])
+            correct = (stable | (sweep & local))[:, i:i + 1]
+            g(result, name + "_position").copy_(torch.where(correct, pose[:, i], positions[:, i]))
+            turn = matrix_to_six(carried[:, i])
+            g(result, name + "_rotation").copy_(
+                torch.where(stable[:, i:i + 1], turn, g(post, name + "_rotation"))
+            )
         return result
 
     def _poses(self, s, c):
@@ -120,9 +158,15 @@ class ShapeSorterMDP(FreeObjectMDP):
 
     def _observe_at_tcp(self, s, c, tcp):
         g = self.state.get
+        # Each issued command feeds back directly through five successive
+        # observations. Average those shortcut gradients in imagination,
+        # keeping the observations and the physical feedback path intact.
+        action = g(s, "previous_action")
+        history = self.obs_dim // self.frame_dim
+        feedback = action.detach() + (action - action.detach()) / history
         return geo.frame(
             *self._poses(s, c),
-            g(s, "previous_action"),
+            feedback,
             g(s, "arm_q"),
             self.gripper.driver_angle(g(s, "gripper_q")),
             *tcp,
@@ -142,12 +186,14 @@ class ShapeSorterMDP(FreeObjectMDP):
             piece_gaps(pads, name, positions[:, i], rotations[:, i])
             for i, name in enumerate(SHAPES)
         ]
-        gap = torch.stack(gaps, 1).reshape(-1, len(SHAPES), 2, 2).amin(-1).amax(-1)
+        sides = torch.stack(gaps, 1).reshape(-1, len(SHAPES), 2, 2).amin(-1)
         opening = self.gripper.opening(hand)[:, None]
-        low, high = opening.new_tensor(self.held_band).unbind(1)
-        width = self._gate(opening - low, 0.002) * self._closed_on_object(opening, high)
-        # Ignore sub-micrometre roundoff at separation in the FP32 state.
-        return self._gate(-gap - 1e-7, 0.002) * width, between, opening
+        # A triangle pinched near a vertex can be much narrower than a
+        # centred grasp. Test both actual contacts, rejecting deep overlap
+        # and a closed empty hand. Keep nominal bands for guidance only.
+        shallow = (sides.amin(-1) >= -0.002) & (opening >= 0.002)
+        held = self._gate(-sides.amax(-1) - 1e-7, 0.002) * shallow
+        return held, between, opening
 
     def _release_margins(self, s, hand, poses, offset):
         velocity = self._blocks(s, "velocity")
@@ -253,7 +299,7 @@ class ShapeSorterMDP(FreeObjectMDP):
         travel = 0.5 * (post_opening[:, 0] - high).relu()
         close = acquire * distance_reward(travel) * (1 - self._commands_open(a))
         weight = torch.where(carry, 1.0, 0.5 + 0.5 * close)
-        cost = cost + 0.7 * acquire * self._commands_open(a)
+        cost = cost + 1.5 * acquire * self._commands_open(a)
         step = a[:, :6].clamp(-1, 1)
         target = (move / self.cfg.position_scale).clamp(-1, 1)
         rotation = (turn / self.cfg.orientation_scale).clamp(-1, 1)
@@ -268,9 +314,23 @@ class ShapeSorterMDP(FreeObjectMDP):
         # Charge moving away more than a good command earns, and never
         # reward continuing to push against a loaded spring.
         retreat = carry * ((-advance).relu() + 0.5 * (-rotate).relu())
-        guide = (load <= 0.6) * ~release * (
-            0.6 * advance + 0.3 * rotate + 0.4 * motion - 3.0 * retreat
-        )
+        guide = advance + 0.5 * rotate + 0.4 * motion - 3.0 * retreat
+        # The block is stationary during closure. A full translation command
+        # can miss it by several times the 3 mm descent tolerance.
+        guide = guide + 5.0 * acquire * advance
+        # The alignment servo controls tenths of a millimetre here. Penalizing
+        # every nonzero command as a retreat also penalizes a straight insertion.
+        # Permit a steady release or controlled lowering, but charge transverse
+        # commands in units of the native alignment tolerances.
+        lateral = step[:, :2].norm(dim=1) * self.cfg.position_scale / ALIGNED[0]
+        twist = step[:, 3:6].norm(dim=1) * self.cfg.orientation_scale / ALIGNED[1]
+        dz = DESCENT * POLICY_DT
+        lower = (-step[:, 2] * self.cfg.position_scale / dz).clamp(-1, 1)
+        progress = ((before[:, 2] - post_tcp[:, 2]) / dz).clamp(-1, 1)
+        stroke = torch.where(a[:, 6] < 0, lower + 0.4 * progress, -step[:, 2].abs())
+        insert = stroke - 0.3 * (lateral + twist)
+        guide = torch.where(aligned_drop, insert, guide)
+        guide = (load <= 0.6) * ~release * guide
         return cost - guide, weight
 
     def _imagined_terms(self, s, a, s1, c, frames, tcp):
@@ -293,7 +353,11 @@ class ShapeSorterMDP(FreeObjectMDP):
         high = opening.new_tensor(self.held_band)[index, 1]
         move, turn, lift = geo.approach(*tcp, grasp, poses[1][row, index], index)
         path = move.norm(dim=1) + lift + 0.15 * turn.norm(dim=1)
-        empty = distance_reward(path) * (0.25 + 0.75 * ((opening[:, 0] >= high) | ready))
+        # Keep the near-grasp slope of distance_reward (-11/m) but use
+        # an inverse-distance tail. At home the TCP is already in the
+        # workspace cost band and a distant first pick needs reach credit.
+        reach = (1 + path + 0.5 * torch.tanh(path / 0.05)).reciprocal()
+        empty = reach * (0.25 + 0.75 * ((opening[:, 0] >= high) | ready))
         reach = torch.where(holding.bool(), 1.0, empty) * active.any(1)
         distance, alignment = geo.guidance(*(e[row, index] for e in errors))
         carry = holding * (0.06 * distance_reward(distance) + 0.035 * alignment)

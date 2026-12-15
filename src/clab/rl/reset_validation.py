@@ -265,9 +265,15 @@ def _shape_ok(env, category, contacts, start):
         [env.scene[f"{name}_support"].data.found.flatten(1).any(1) for name in shape.SHAPES], 1
     )
     stable &= ((inside & supported & ~touching) == inserted).all(1)
-    if category.condition in ("grasped", "lowering"):
+    arm = arm_term(env)
+    if category.condition in ("grasped", "lowering", "on_table", "airborne"):
         # A held block cannot satisfy native inserted(), which requires release.
-        if category.condition == "lowering":
+        if category.condition == "on_table":
+            near = (bottom + shape.BASE_TOP).abs() < DRIFT_LIMIT
+        elif category.condition == "airborne":
+            # Lift and transit must clear the rim without requiring hole alignment.
+            near = bottom > shape.HOVER + DRIFT_LIMIT
+        elif category.condition == "lowering":
             near = (
                 (lateral < shape.CLEARANCE + 0.002)
                 & (depth > -0.001)
@@ -278,27 +284,20 @@ def _shape_ok(env, category, contacts, start):
         else:
             # The expert ends carry within 8 mm, before the precision alignment.
             near = torch.hypot(lateral, bottom - shape.CARRY) < 0.008 + DRIFT_LIMIT
-        return stable & (near & touching & _pinched(env, shape.SHAPES, contacts)).any(1)
-    arm = arm_term(env)
-    empty = (arm._gripper_goal[:, 0] == 0) & ~touching.any(1) & ~robot_touches(env, "base")
-    if category.condition in ("pregrasp", "pickup"):
-        between = torch.stack([_between_pads(env, name, contacts.pad_ids) for name in shape.SHAPES], 1)
-        if category.condition == "pickup":
-            # A distant block can project between the jaws after retreat.
-            # Allow the 15 mm approach jitter, 8 mm tolerance and triangle offset.
-            tcp = arm.tcp_pose()[0]
-            near = (positions[..., :2] - tcp[:, None, :2]).norm(dim=-1) < 0.030
-            between &= near & ~inserted
-        empty &= between.any(1)
-    if category.condition == "pickup":
-        # Only the first pickup mixes two loaded starts (table and carry).
-        # Later pickups mix the table pinch with the open descent.
-        pinched = _pinched(env, shape.SHAPES, contacts) & touching
         closed = arm._gripper_goal[:, 0] == arm.cfg.gripper_closed
-        if category.phase == "pick_0_descend":
-            return stable & closed & pinched.any(1)
-        on_table = (bottom + shape.BASE_TOP).abs() < DRIFT_LIMIT
-        return stable & (empty | (closed & (pinched & on_table).any(1)))
+        return stable & closed & (near & touching & _pinched(env, shape.SHAPES, contacts)).any(1)
+    empty = (arm._gripper_goal[:, 0] == 0) & ~touching.any(1) & ~robot_touches(env, "base")
+    if category.condition == "pregrasp":
+        between = torch.stack([_between_pads(env, name, contacts.pad_ids) for name in shape.SHAPES], 1)
+        # A distant block can project between the jaws after retreat.
+        # Check the end of descent, including the triangle's off-centre grasp.
+        offsets = positions.new_tensor([
+            (*shape.PARTS[name]["grasp_xy"], shape.HALF_HEIGHT - shape.GRASP_BELOW_TOP)
+            for name in shape.SHAPES
+        ])
+        points = positions + quat_apply(rotations, offsets.expand_as(positions))
+        near = (points - arm.tcp_pose()[0][:, None]).norm(dim=-1) < 0.003 + DRIFT_LIMIT
+        empty &= (between & near & ~inserted).any(1)
     return stable & empty
 
 

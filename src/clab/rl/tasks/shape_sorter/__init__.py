@@ -19,23 +19,14 @@ RESET_CATEGORIES = {
     # Preserve all nine original indices. Each carry ends above the matching
     # hole, before the expert starts its precision insertion servo.
     "carry_2": Category("carry_2", "grasped"),
-    # Even seeds end insertion before opening, odd seeds sample mid-descent.
-    # Round 3 already has the end, so bridge it from carry at one horizon.
-    **{
-        f"lowering_{k}": Category(f"insert_{k}", "lowering", alternate_midpoint=f"insert_{k}")
-        for k in range(3)
-    },
-    "lowering_3": Category("carry_3", "lowering", after_steps=16),
+    # One imagination horizon into the alignment and insertion servo.
+    **{f"lowering_{k}": Category(f"carry_{k}", "lowering", after_steps=16) for k in range(4)},
     # All close phases share a name. Count from the preceding descent to
-    # catch a bilateral pinch with the first lift still in view. Odd seeds
-    # sample the open descent, or mid-carry where pre_grasp_0 already exists.
-    **{
-        f"pickup_{k}": Category(
-            f"pick_{k}_descend",
-            "pickup",
-            after_steps=16,
-            alternate_midpoint=f"pick_{k}_descend" if k else "carry_0",
-        )
-        for k in range(4)
-    },
+    # catch a bilateral pinch with the first lift still in view.
+    **{f"grasped_{k}": Category(f"pick_{k}_descend", "on_table", after_steps=16) for k in range(4)},
+    **{f"pre_grasp_{k}": Category(f"pick_{k}_descend", "pregrasp") for k in range(1, 4)},
+    # The last carry alone can span six horizons. Give each seed both
+    # the vertical-to-horizontal turn and a point in the long translation.
+    **{f"lifted_{k}": Category(f"pick_{k}_lift", "airborne") for k in range(4)},
+    **{f"mid_carry_{k}": Category(f"carry_{k}", "airborne", midpoint=True) for k in range(4)},
 }

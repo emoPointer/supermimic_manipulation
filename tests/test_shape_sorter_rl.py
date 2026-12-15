@@ -460,6 +460,81 @@ def test_predicted_closure_cannot_pass_through_a_centred_block(mdp):
     assert g(post, "gripper_target")[0] > g(s, "gripper_target")[0]
 
 
+def test_loaded_pinch_corrects_local_slip_only(mdp):
+    s, c, tcp = scene(mdp, 4)
+    g = mdp.state.get
+    g(s, "object_position").copy_(tcp - s.new_tensor((0, 0, 0.022)))
+    g(s, "gripper_q")[:] = s.new_tensor((0.40915, 0.00051, 0.40663, -0.40288) * 2)
+    g(s, "gripper_target")[:3] = mdp.cfg.gripper_closed
+    a = s.new_zeros(4, 7)
+    a[:, 6] = -1
+    delta = s.new_zeros(4, mdp.delta_dim)
+    # One lost pad, an intact pinch sliding along both pads, a large
+    # displacement and a hand with no tendon preload.
+    mdp.delta.get(delta, "object_position")[:, 1] = s.new_tensor([0.002, 0, 0.03, 0.002])
+    mdp.delta.get(delta, "object_position")[1, 0] = 0.001
+    mdp.delta.get(delta, "gripper_q")[2] = -0.02
+    post = mdp.integrate(s, delta, a, c)
+    expected = g(s, "object_position") + mdp.delta.get(delta, "object_position")
+    torch.testing.assert_close(g(post, "object_position")[1:], expected[1:])
+    torch.testing.assert_close(g(post, "gripper_q")[2], g(s, "gripper_q")[2] - 0.02)
+    assert abs(g(post, "object_position")[0, 1] - tcp[0, 1]) < 0.0002
+    (_, wrist), hand = mdp._tcp_and_hand(post)
+    p, r, *_ = mdp._poses(post, c)
+    held, _, _ = mdp._pinches(hand, p, r, geo.grasps(p, r, wrist)[0])
+    assert held[:, 0].tolist() == [1, 1, 0, 0]
+
+
+def test_aligned_descent_and_stationary_release(mdp):
+    s, c, tcp = scene(mdp, 6)
+    g = mdp.state.get
+    block = g(s, "square_position")
+    shift = tcp - s.new_tensor((0, 0, 0.022)) - block
+    mdp.context.get(c, "fixture_position").add_(shift)
+    block.add_(shift)
+    mdp.context.get(c, "fixture_position")[:, 2] -= 0.015
+    g(s, "gripper_q")[:] = 0.41 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[:] = mdp.cfg.gripper_closed
+    assert mdp._waypoint(s, c)[5].all()
+    a = s.new_zeros(len(s), 7)
+    a[:4, 6], a[4:, 6] = -1, 1
+    a[:, 2] = s.new_tensor([-0.04, 0, 0.04, -0.04, 0, -0.04])
+    a[3, 0] = 0.04
+    score = mdp._task_reward(s, a.requires_grad_(), s, c)
+    grad = torch.autograd.grad(score.sum(), a)[0]
+    assert score[0] > score[1] > score[2] and score[0] > score[3]
+    assert score[4] > score[5]
+    assert grad[0, 2] < 0 and grad[3, 0] < 0 and grad[5, 2] > 0
+
+
+def test_action_history_averages_only_direct_feedback(mdp):
+    s, c, _ = scene(mdp, 1)
+    g = mdp.state.get
+    g(s, "previous_action")[:] = torch.arange(7)
+    frame = mdp.observe(s.requires_grad_(), c)
+    assert torch.equal(frame[:, :7], g(s, "previous_action"))
+    grad = torch.autograd.grad(frame[:, :14].sum(), s)[0]
+    torch.testing.assert_close(g(grad, "previous_action"), s.new_full((1, 7), 0.2))
+    torch.testing.assert_close(g(grad, "arm_q"), s.new_ones(1, 7))
+
+
+def test_home_value_includes_workspace_cost_and_increases_per_block(mdp):
+    # Hold the open hand at home. Vary only the subset of seated blocks.
+    # The first pick can be far enough for the old reach score to saturate.
+    s, c, tcp = scene(mdp, 16)
+    masks = torch.arange(16)
+    for i, name in enumerate(BLOCKS):
+        free = (masks & (1 << i)) == 0
+        start = tcp + s.new_tensor((0.36, (i - 1.5) * 0.09, -0.09))
+        mdp.state.get(s, name + "_position")[free] = start[free]
+    reward, done = mdp.reward(s, s.new_zeros(16, 7), s, c)
+    value = reward / (1 - SuperMimicConfig().gamma)
+    assert not done.any() and 0 < value[0] < value[-1] < 10
+    for i in range(4):
+        free = masks[(masks & (1 << i)) == 0]
+        assert (value[free | (1 << i)] > value[free]).all()
+
+
 @pytest.mark.parametrize("obj", BLOCKS)
 def test_candidate_rejects_hover_floor_penetration_and_slow_motion(mdp, obj):
     s, c, _ = scene(mdp, 6)
@@ -519,6 +594,44 @@ def test_bilateral_pinch_can_slip_off_the_nominal_midline(mdp):
     points, _ = geo.grasps(p, r, wrist)
     held, between, _ = mdp._pinches(hand, p, r, points)
     assert not between[:, 1].any() and held[:, 1].tolist() == [1, 0]
+
+
+def test_triangle_edge_pinch_is_narrower_than_centred_grasp(mdp):
+    s, c, tcp = scene(mdp, 2)
+    g = mdp.state.get
+    # Measured edge grasp in the home wrist frame, then pull one pad clear.
+    p = g(s, "triangle_position")
+    p.copy_(tcp + s.new_tensor((0.009022, 0.000035, -0.035584)))
+    p[1, 1] += 0.003
+    rot = rotation_from_vector(s.new_tensor([[-0.151223, 0.624271, -0.460743]]))
+    g(s, "triangle_rotation").copy_(matrix_to_six(rot))
+    g(s, "gripper_q")[:] = s.new_tensor((0.61096, 0.00066, 0.60793, -0.5995) * 2)
+    (_, wrist), hand = mdp._tcp_and_hand(s)
+    p, r, *_ = mdp._poses(s, c)
+    held, _, width = mdp._pinches(hand, p, r, geo.grasps(p, r, wrist)[0])
+    assert (width < mdp.held_band[2][0]).all()
+    assert held[:, 2].tolist() == [1, 0]
+
+
+def test_grazing_corners_do_not_make_a_pinch(mdp):
+    # Replay a tilted square with one touching pad and a cylinder just
+    # outside both pad corners, transformed to the home wrist frame.
+    s, c, tcp = scene(mdp, 2)
+    g = mdp.state.get
+    g(s, "square_position")[0] = tcp[0] + s.new_tensor((0.003849, 0.000328, -0.040616))
+    g(s, "object_position")[1] = tcp[1] + s.new_tensor((0.029067, -0.000094, -0.029939))
+    turn = s.new_tensor([[0.072678, 0.021693, -1.642503], [0.078647, 0.043195, 2.394269]])
+    square, circle = matrix_to_six(rotation_from_vector(turn))
+    g(s, "square_rotation")[0] = square
+    g(s, "object_rotation")[1] = circle
+    g(s, "gripper_q")[0] = s.new_tensor(
+        (0.35849, -0.22732, 0.16987, 0.15434, 0.35852, 0.00010, 0.35775, -0.34371)
+    )
+    g(s, "gripper_q")[1] = s.new_tensor((0.56146, 0.00009, 0.56096, -0.53887) * 2)
+    (_, wrist), hand = mdp._tcp_and_hand(s)
+    p, r, *_ = mdp._poses(s, c)
+    held, _, _ = mdp._pinches(hand, p, r, geo.grasps(p, r, wrist)[0])
+    assert not held.any()
 
 
 def test_lifted_grip_drift_keeps_partial_guidance(mdp):
@@ -717,10 +830,15 @@ def expert_trace(env, categories):
     check_expert_staircase(adapter.mdp, rows, trace)
     check_contact_scan(env, rows)
     steps = {key: row["step"][row["seed"].argsort()] for key, row in rows.items()}
-    for k in range(3):
-        start, end = steps[f"carry_{k}"], steps[f"insert_{k}"]
-        expected = torch.where(torch.arange(4) % 2 == 0, end, (start + end) // 2)
-        assert torch.equal(steps[f"lowering_{k}"], expected)
+    for k in range(4):
+        grasp, lift = steps[f"grasped_{k}"], steps[f"lifted_{k}"]
+        carry, lower = steps[f"carry_{k}"], steps[f"lowering_{k}"]
+        end = steps["inserted_3" if k == 3 else f"insert_{k}"]
+        assert torch.equal(grasp, steps[f"pre_grasp_{k}"] + 16)
+        assert ((grasp < lift) & (lift < carry)).all()
+        assert torch.equal(steps[f"mid_carry_{k}"], (lift + carry) // 2)
+        assert torch.equal(lower, carry + 16)
+        assert (lower < end).all()
     return {name: rows[name] for name in categories}
 
 
@@ -740,7 +858,10 @@ def bank(tmp_path_factory):
         "inserted_3",
         "carry_2",
         *(f"lowering_{k}" for k in range(4)),
-        *(f"pickup_{k}" for k in range(4)),
+        *(f"grasped_{k}" for k in range(4)),
+        *(f"pre_grasp_{k}" for k in range(1, 4)),
+        *(f"lifted_{k}" for k in range(4)),
+        *(f"mid_carry_{k}" for k in range(4)),
     ]
     with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
         rows = expert_trace(env, categories)
@@ -749,18 +870,14 @@ def bank(tmp_path_factory):
             report = collect.validate_detailed(env, row, name)
             assert report["accepted"].all(), (name, report)
             rows[name] = collect._rows(row, row["seed"].argsort())
-        assert len(rows) == 18
-        print("72/72 held")
+        assert len(rows) == 29
+        print("116/116 held")
         for k in range(4):
-            pickup = rows[f"pickup_{k}"]
-            torch.testing.assert_close(
-                pickup["gripper_target"][::2], torch.full_like(pickup["gripper_target"][::2], 0.64)
-            )
-            assert ((pickup["gripper_goal"][1::2] > 0) == (k == 0)).all()
-            lower = rows[f"lowering_{k}"]["step"] - rows[f"carry_{k}"]["step"]
-            assert (lower > 0).all()
-            if k == 3:
-                assert (lower == 16).all()
+            assert not rows[f"pre_grasp_{k}"]["gripper_goal"].any()
+            preload = rows[f"grasped_{k}"]["gripper_target"]
+            torch.testing.assert_close(preload, torch.full_like(preload, 0.64))
+            for phase in ("grasped", "lifted", "mid_carry", "carry", "lowering"):
+                assert (rows[f"{phase}_{k}"]["gripper_goal"] > 0).all()
         meta = dict(
             controller="imp", physics_dt=env.physics_dt, policy_dt=env.step_dt, seeds=list(range(4))
         )
@@ -822,7 +939,8 @@ def test_random_capacity(bank, worlds):
     cfg = make_train_env_cfg("shape_sorter", worlds, bank, seed=17, forced_category=0)
     generator = torch.Generator().manual_seed(42)
     with closing(ManagerBasedRlEnv(cfg, device="cpu")) as env:
-        for label, category in (("live", 0), ("mixed", torch.arange(worlds) % 19)):
+        starts = len(categories_for("shape_sorter")) + 1
+        for label, category in (("live", 0), ("mixed", torch.arange(worlds) % starts)):
             env.event_manager.get_term_cfg("reset_from_bank").params["category"] = category
             env.reset()
             assert (env.extras["reset_category"] == category).all()

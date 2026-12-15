@@ -35,10 +35,24 @@ def _edge_gap(name, axes, delta, half, pad):
     """Project the pad against rim edges and vertical sides in block axes."""
     # Face normals alone can still overlap as a tilted pad leaves the upper rim.
     # Work in block axes, with the origin at the collider bounds' centre.
-    if name == "cross":
-        # A tilted cross can catch the pads by either end of a narrow arm.
+    if name in ("square", "cross", "circle"):
+        # A pad grazing a tilted corner can separate only along an edge
+        # cross product. Include all nine for the boxes and cylinder foot.
         basis = torch.eye(3, device=axes.device, dtype=axes.dtype)
         directions = torch.linalg.cross(axes.unsqueeze(-2), basis[None, None, None]).flatten(2, 3)
+        if name == "circle":
+            # The barrel can also separate along the radius through a
+            # projected pad corner. Select the axis without taping the search.
+            with torch.no_grad():
+                signs = axes.new_tensor([
+                    (x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)
+                ])
+                corners = (delta[..., :1, :] + pad.unsqueeze(-2) * signs) @ axes
+                xy = corners[..., :2]
+                nearest = xy.square().sum(-1).argmin(-1, keepdim=True)
+                radial = xy.gather(-2, nearest[..., None].expand(-1, -1, -1, 2))
+                radial = torch.cat((radial, torch.zeros_like(radial[..., :1])), -1)
+            directions = torch.cat((directions, radial), -2)
     else:
         width = axes[..., 0, :]
         zero = torch.zeros_like(width[..., 0])
