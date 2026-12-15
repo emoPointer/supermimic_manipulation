@@ -19,6 +19,7 @@ from clab.algorithms.supermimic.config import SuperMimicConfig
 from clab.algorithms.supermimic.inference import load_policy
 from clab.algorithms.supermimic.runner import RunConfig, SuperMimicRunner, finite_tensors
 from clab.cell import names
+from clab.cell.control import POLICY_DT
 from clab.cell.robot import robot_spec
 from clab.cli import main
 from clab.control.arm import rotation_from_vector
@@ -476,6 +477,21 @@ def test_unfinished_return_and_command_directions(mdp):
     assert (torch.autograd.grad(cost.sum(), raw)[0][:, 6] * raw[:, 6] > 0).all()
 
 
+def test_no_unfinished_horizon_can_outpay_the_terminal_event(mdp):
+    cfg = SuperMimicConfig()
+    # A cube cannot score both its landing and an active reach/carry.
+    placed = 0.48 + 0.15
+    geometry = max(3 * placed, 2 * placed + 0.12 + 0.10)
+    dense = POLICY_DT * (0.25 * geometry + mdp.progress_limit)
+    infinite = dense / (1 - cfg.gamma)
+    # For any horizon H the stalled return is a convex combination of
+    # this infinite sum and the bootstrap limit with weight gamma**H.
+    upper = max(infinite, mdp.bootstrap_limit)
+    assert upper < 7.5 < 10 * cfg.gamma ** (cfg.horizon - 1)
+    short = infinite + cfg.gamma**cfg.horizon * (mdp.bootstrap_limit - infinite)
+    assert short < 6.25
+
+
 def test_blocked_descent_cannot_collect_full_progress(mdp):
     s, c, tcp = scene(mdp, 2)
     g = mdp.state.get
@@ -487,13 +503,66 @@ def test_blocked_descent_cannot_collect_full_progress(mdp):
     a = s.new_zeros(2, 7)
     a[:, 2], a[:, 6] = -0.8, -1
     # Same command, but only the second TCP moves towards the release height.
-    pose, hand = mdp._tcp_and_hand(s)
-    target = mdp._target(s, mdp._pairs(s, c), hand, pose)
     position = tcp.clone()
     position[1, 2] -= 0.005
-    cost, _ = mdp._command_terms(s, a.requires_grad_(), s, c, target, position)
+    cost, _ = mdp._command_terms(s, a.requires_grad_(), s, c, position)
     assert cost[0] - cost[1] > 0.5
     assert torch.autograd.grad(cost.sum(), a)[0][0, 2] > 0
+
+
+def test_shared_gripper_bias_recovers_from_closing_everywhere(mdp):
+    # A correct local sign at T8 was insufficient. Backpropagate through
+    # one shared logit across the seven starts, including mid-preload.
+    s, c, tcp = scene(mdp, 7)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    tray = mdp.context.get(c, "fixture_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    # T7, T8, T16, T13, T10, T20 and the approach from T6.
+    cube[5:, 2] -= 0.06
+    cube[6, 0] += 0.18
+    tray[:] = cube - s.new_tensor((0, 0, geo.HEIGHT))
+    tray[2:, 0] += 0.22
+    tray[:3, 2] -= s.new_tensor((0.056, 0.004, 0.09))
+    g(s, "gripper_q")[:4] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[:4, 0] = s.new_tensor((0.8, 0.8, 0.8, 0.64))
+    g(s, "previous_action")[:4, 6] = -1
+    bias = s.new_tensor(-0.2, requires_grad=True)
+    a = torch.cat((s.new_zeros(7, 6), bias.expand(7, 1)), dim=1)
+    post = mdp.integrate(s, mdp.targets(s, s), a, c)
+    reward, done = mdp.reward(s, a, post, c)
+    assert not done.any()
+    gradient = torch.autograd.grad(reward.sum(), a, retain_graph=True)[0]
+    assert gradient[1, 6] > -gradient[[0, 2, 3, 4], 6].sum()
+    assert torch.autograd.grad(reward.mean(), bias)[0] > 0
+    # Preload must finish before lifting, and a distant new pick requires
+    # lateral approach before the final vertical descent.
+    assert gradient[0, 2] < 0 and gradient[2, 0] > 0
+    assert gradient[5, 2] < 0 and gradient[6, 0] > 0
+    assert (gradient[5:, 6] > 0).all()
+
+
+def test_release_cannot_profit_from_drag_or_regrasp(mdp):
+    s, c, tcp = scene(mdp, 6)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    mdp.context.get(c, "fixture_position")[:] = cube - s.new_tensor((0, 0, geo.HEIGHT))
+    # Lowered and still pinching, unloading with clear pads, then fully open.
+    g(s, "gripper_q")[:2] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[:, 0] = s.new_tensor((0.8, 0.8, 0.12, 0.12, 0, 0))
+    opened = s.new_zeros(6, 7)
+    opened[:, 6] = 1
+    drag = opened.clone()
+    drag[::2, 0] = 1
+    drag[1::2, 4] = -1
+    post = s.clone()
+    g(post, "gripper_target").sub_(0.04).clamp_min_(0)
+    good = mdp._task_reward(s, opened, post, c)
+    assert (good > mdp._task_reward(s, -opened, s, c)).all()
+    assert (good > mdp._task_reward(s, drag, post, c)).all()
+    g(post, "object_position")[:, 0] += 0.08
+    assert (good > mdp._task_reward(s, drag, post, c)).all()
 
 
 def test_release_credit_until_the_tendon_is_open(mdp):
@@ -510,9 +579,7 @@ def test_release_credit_until_the_tendon_is_open(mdp):
     a = s.new_zeros(3, 7)
     a[:, 6] = 1
     a[2, 0] = 0.5
-    pose, hand = mdp._tcp_and_hand(s)
-    target = mdp._target(s, mdp._pairs(s, c), hand, pose)
-    cost, _ = mdp._command_terms(s, a, post, c, target, pose[0])
+    cost, _ = mdp._command_terms(s, a, post, c, tcp)
     assert cost[1] < cost[2] < cost[0]
     assert (cost[2] - cost[1]).item() == pytest.approx(0.25)
 
@@ -530,9 +597,7 @@ def test_wrist_braking_leaves_a_loaded_lift_free(mdp):
     a = s.new_zeros(len(s), 7)
     a[:, 6] = -1
     # Hold the TCP and hand fixed to separate the wrist cost from FK.
-    pose, hand = mdp._tcp_and_hand(s)
-    target = mdp._target(s, mdp._pairs(s, c), hand, pose)
-    cost, _ = mdp._command_terms(s, a.requires_grad_(), post.requires_grad_(), c, target, pose[0])
+    cost, _ = mdp._command_terms(s, a.requires_grad_(), post.requires_grad_(), c, tcp)
     command, end = torch.autograd.grad(cost.sum(), (a, post))
     wrist = g(end, "arm_q")[:, 5]
     assert wrist[2] < wrist[0] == 0 < wrist[1]
@@ -580,6 +645,35 @@ def test_close_without_retreat_or_rotation(mdp):
     still = torch.zeros_like(a)
     still[:, 6] = -1
     assert (mdp.reward(s, still, s, c)[0] > reward).all()
+
+
+def test_return_from_tray_is_not_the_next_pregrasp(mdp):
+    # Both starts have an open hand 60 mm above a grasp. At T6 the
+    # underlying cube is already sorted. T20 is above the unfinished one.
+    s, c, tcp = scene(mdp, 2)
+    g = mdp.state.get
+    p = g(s, "object_position")
+    p[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT + 0.06))
+    tray = mdp.context.get(c, "fixture_position")
+    tray[:] = p - s.new_tensor((0, 0, geo.HEIGHT))
+    tray[1, 0] -= 0.2
+    g(s, "cube_green_position")[0] = p[0] + s.new_tensor((0.2, 0, 0))
+    a = s.new_zeros(2, 7)
+    a[:, 2] = -0.25
+    down = mdp._task_reward(s, a.requires_grad_(), s, c)
+    grad = torch.autograd.grad(down.sum(), a)[0]
+    assert grad[0, 0] > 0 and grad[0, 2] > 0 > grad[1, 2]
+    assert grad[0, 6] > grad[1, 6] > 0
+    across = a.detach().clone()
+    across[:, 2] = 0
+    across[:, 0] = 0.25
+    better = mdp._task_reward(s, across, s, c) > down
+    assert better.tolist() == [True, False]
+    # A saturated downward request still needs a restoring gradient.
+    a = a.detach()
+    a[:, 2] = -1.25
+    score = mdp._task_reward(s, a.requires_grad_(), s, c)
+    assert torch.autograd.grad(score.sum(), a)[0][0, 2] > 0
 
 
 def test_descend_without_sweeping_past_the_next_cube(mdp):
@@ -786,6 +880,46 @@ def test_lift_follows_fingers_despite_lagging_cube_velocity(mdp):
     rise = g(post, "cube_green_position")[:, 2] - p[:, 2]
     assert 0.0045 < rise < 0.0055
     assert mdp._pinches(mdp._hand(post), mdp._pairs(post, c))[0][0, 1]
+
+
+def test_overhead_reach_protects_only_undisturbed_tray_cubes(mdp):
+    # T6 starts above the previous tray, still inside the 100 mm radius.
+    # Guard both ends of a stroke, not a falling cube, pinch or side impact.
+    s, c, tcp = scene(mdp, 6)
+    g = mdp.state.get
+    p = g(s, "object_position")
+    p[:] = tcp
+    p[:4, 2] -= s.new_tensor([0.077, 0.043, 0.043, 0.077])
+    p[4:, 2] -= task.GRASP_HEIGHT
+    p[5, 1] += 0.025
+    tray = mdp.context.get(c, "fixture_position")
+    tray[:] = p - s.new_tensor((0, 0, geo.HEIGHT))
+    tray[3, 2] -= 0.003
+    g(s, "gripper_q")[4] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[4] = 0.64
+    gaps = geo.jaw_gaps(mdp._pads(mdp._hand(s)), mdp._pairs(s, c)[0][:2])
+    assert gaps[5].min() < 0 < gaps[5].max()
+    predicted = s.clone()
+    # Approach and retreat through the clearance margin in one stride.
+    q = g(s, "arm_q").clone().requires_grad_()
+    dz = torch.autograd.grad(IiwaKinematics.tcp_pose(q)[0][0, 2], q)[0][0]
+    down = -0.005 * dz / dz.square().sum()
+    g(predicted, "arm_q")[1] += down
+    g(s, "arm_q")[2] += down
+    p1 = g(predicted, "object_position")
+    p1[:3, 2] += 0.005
+    p1[3, 2] -= 0.003
+    p1[4, 0] += 0.0004
+    p1[5, 1] -= 0.003
+    g(predicted, "object_velocity")[3, 4] = 0.2
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = 1
+    a[4, 6] = -1
+    post = mdp.integrate(s, mdp.targets(s, predicted), a, c)
+    torch.testing.assert_close(g(post, "object_position")[0], p[0])
+    torch.testing.assert_close(g(post, "object_position")[1:], p1[1:], atol=1e-7, rtol=0)
+    assert g(post, "object_velocity")[3].norm() == 0
+    assert mdp._pinches(mdp._hand(post), mdp._pairs(post, c))[0][4, 0]
 
 
 def test_isolated_cube_cannot_take_off_with_another_colour(mdp):

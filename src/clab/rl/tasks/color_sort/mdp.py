@@ -68,6 +68,13 @@ class _Target(NamedTuple):
     lower: torch.Tensor
 
 
+def _hand_bottom(hand):
+    """Lowest point across the gripper's oriented boxes, in base-frame metres."""
+    centre, axes, half = hand.collision_boxes()
+    bottom = centre[..., 2] - (axes[..., 2, :].abs() * half).sum(-1)
+    return bottom.amin(1, keepdim=True)
+
+
 class ColorSortMDP(FreeObjectMDP):
     task = "color_sort"
     frame_dim = 51 + 2 * 27
@@ -79,9 +86,10 @@ class ColorSortMDP(FreeObjectMDP):
     held_band = (0.041, 0.049)
     early_release_penalty = 0.5
     hold_cost = 0.05
-    # Just above the largest stationary geometric return (2.3625 at
-    # gamma=0.99). Bound policy tails and TD targets, not the +10 event.
-    bootstrap_limit = 2.5
+    # Even an infinite sequence of maximal unfinished steps returns
+    # at most 7.3625 at gamma=0.99. Success on tick 16 alone pays 8.60.
+    progress_limit = 1.0
+    bootstrap_limit = 6.0
 
     @staticmethod
     def action_bound_cost(a):
@@ -253,7 +261,11 @@ class ColorSortMDP(FreeObjectMDP):
             vz = torch.stack([g(post, n + "_velocity")[:, 2] for n in _CUBES], 1)
             rebound = (p1[..., 2] < new.floor) & (vz > 0.05)
             alone = (neighbours == 1) & ((p1 - p).norm(dim=-1) < local)
-            isolated = quiet & flat & far & alone & ~rebound
+            # On the way to the next cube, the pads can already be well
+            # above the previous landing while still inside the TCP radius.
+            clear_above = torch.minimum(_hand_bottom(hand0), _hand_bottom(hand)) - p[..., 2]
+            overhead = new.centred & (clear_above > native.CUBE_HALF + local)
+            isolated = quiet & flat & (far | overhead) & alone & ~rebound
 
             # A short, nearly upright drop onto the interior of a tray
             # dissipates the residual motion. Never settle a pinch, a rim
@@ -384,7 +396,7 @@ class ColorSortMDP(FreeObjectMDP):
             lower,
         )
 
-    def _command_terms(self, s, a, s1, c, end, position):
+    def _command_terms(self, s, a, s1, c, position):
         tcp, hand = self._tcp_and_hand(s)
         with torch.no_grad():
             pairs = self._pairs(s, c)
@@ -431,10 +443,13 @@ class ColorSortMDP(FreeObjectMDP):
             above = (pre.landed.bool() | pre.settling) & (delta[..., :2].norm(dim=-1) < native.TRAY_HALF)
             clearance = delta[..., 2] - native.GRASP_HEIGHT
             retreat = (above & (clearance < 0.05)).any(1) & ~carrying & ~snag
+            # Above the previous tray the next goal is a different cube.
+            # Keep the jaws open and cross the rim before descending.
+            departing = above.any(1) & pre.active & ~carrying & ~acquiring & ~snag
             # After the last release there is no active pick. Still clear
             # the cube with open pads throughout the native success hold.
             clearing = retreat & (pre.opening > self.held_band[1])
-            unloading = clearing & closing
+            unloading = retreat & closing
             releasing = pre.releasing.bool() | unloading
             rise = offset.new_tensor((0, 0, -scale))
             offset = torch.where(retreat[:, None], rise, offset)
@@ -447,27 +462,34 @@ class ColorSortMDP(FreeObjectMDP):
             ).amax(1)
             # Until unloading finishes, charge drift once, as during contact.
             moving = (pre.active | clearing) & ~unloading & (load <= 0.6)
-        cost = self._gripper_command_cost(a, carrying.to(s.dtype), pre.releasing, pre.distance)
-        # Split reach credit between approach and closing through first contact.
-        # Each pad travels half the gap. Do not reward squeezing past a loaded width.
-        travel = 0.5 * (end.opening - self.held_band[1]).relu()
-        opened = self._commands_open(a)
-        close = acquiring * (1 - opened) * distance_reward(travel)
-        weight = torch.where(carrying, 1.0, 0.5 + 0.5 * close)
-        # Opening bleeds off preload several steps before the pads separate.
-        keep_closed = acquiring | lifting | (crossing & closing)
-        cost = cost + keep_closed * self.early_release_penalty * opened
-        cost = cost + (clearing | snag) * self.early_release_penalty * self._commands_closed(a)
-        # Penalize drift during closure, transit and unloading. Measure
-        # progress against one fixed target on both sides of the step.
-        step = a[:, :6].clamp(-1, 1)
-        # One budget for the whole command. A diagonal sweep used to
-        # collect a full bonus on every axis, even without TCP travel.
-        target = torch.cat((move, turn), 1)
-        gain = target.abs() - (target - step).abs()
-        advance = gain.sum(1) / target.abs().sum(1).clamp_min(1)
-        error = offset + (position - tcp[0])
+            # Once centred, keep enough grip to descend but stop reinforcing
+            # closure. An unloading hand must finish opening before moving.
+            close = acquiring | carrying
+            release = releasing | clearing | departing | snag
+        cost = self._gripper_command_cost(a, close.to(s.dtype), pre.releasing, pre.distance)
+        cost = torch.where(carrying & ~crossing, 0.5 * cost, cost)
+        cost = cost + snag * self.early_release_penalty * self._commands_closed(a)
+        # The actuator only sees a sign. Fit a margin of one exploration
+        # standard deviation during each stroke and half that in transit.
+        raw = a[:, 6].clamp(-1, 1) / 0.1
+        opening = release | (~close & (pre.distance > 0.04))
+        margin = torch.where(acquiring | loading | release, 1.0, 0.5)
+        pinch = (acquiring | crossing) * (margin + raw).relu().square()
+        unpin = opening * (margin - raw).relu().square()
+        switch = pinch + torch.where(release, 2 * unpin, unpin)
+        cost = cost + (switch - switch.detach())
+        weight = torch.where(close, 1.0, 0.5)
+        # One progress budget across all six axes.
         stride = self.cfg.setpoint_speed * POLICY_DT
+        step = a[:, :6].clamp(-1, 1)
+        # Resolve small commands within half a policy stride. The gain is
+        # the decrease in squared target error, normalized across axes.
+        ratio = 2 * scale / stride
+        target = torch.tanh(torch.cat((move, turn), 1) * ratio)
+        servo = torch.tanh(step * ratio)
+        gain = (2 * target * servo - servo.square()).sum(1)
+        advance = gain / target.square().sum(1).clamp_min(1)
+        error = offset + (position - tcp[0])
         travel = ((offset.norm(dim=1) - error.norm(dim=1)) / stride).clamp(-1, 1)
         # Reversing the command at rim contact is too late. Outside the
         # inscribed clearance, charge the raw downward command even beyond
@@ -475,8 +497,9 @@ class ColorSortMDP(FreeObjectMDP):
         velocity = self.state.get(s1, "setpoint_velocity")[:, :3]
         speed2 = torch.where(steady, velocity.square().sum(1), (-velocity[:, 2]).relu().square())
         brake = speed2 / (2 * self.cfg.setpoint_accel)
+        transit = crossing | departing
         cost = cost + self.early_release_penalty * (
-            crossing * (-a[:, 2]).relu() + (crossing | steady) * brake / stride
+            transit * (-a[:, 2]).relu() * scale / stride + (transit | steady) * brake / stride
         )
         # Lateral motion away from an aligned pick loses pad overlap just
         # as it consumes clearance on the final descent into a tray.
@@ -484,20 +507,9 @@ class ColorSortMDP(FreeObjectMDP):
         xy = torch.where(carrying[:, None], pre.carry[:, :2], pre.approach[:, :2])
         outward = (xy + scale * step[:, :2]).norm(dim=1) - xy.norm(dim=1)
         drift = aligned * outward.relu() / stride
-        # Give aligned commands extra credit only for realised travel.
-        advance = advance + advance.relu() * travel.clamp_min(0)
-        credit = 0.6 * advance + 0.25 * travel - self.early_release_penalty * drift
-        # Only inside the tray clearance can descent take priority over
-        # lateral corrections. Stop at the release height.
-        lowering = carrying & ~crossing & (move[:, 2] < 0)
-        # A blocked downward command must not saturate the progress budget.
-        down = gain[:, 2]
-        descent = torch.where(down > 0, down * travel.clamp_min(0), down)
-        credit = credit + 1.5 * lowering * descent
-        # Arrest the measured motion during closure even when the controller
-        # still has velocity left from descent.
+        credit = 0.4 * advance + 0.6 * travel - self.early_release_penalty * drift
         cost = cost + 0.5 * (
-            steady * (a[:, :3].abs().sum(dim=1) + error.norm(dim=1) / stride)
+            steady * (a[:, :3].square().sum(dim=1) + error.norm(dim=1) / stride)
             + (carrying | steady) * step[:, 3:].abs().sum(dim=1)
             + releasing * step.abs().sum(dim=1)
         )
@@ -506,7 +518,7 @@ class ColorSortMDP(FreeObjectMDP):
         direction = (acquiring | loading).to(s.dtype) - releasing.to(s.dtype)
         preload = direction * (stroke / (GRIPPER_SPEED * POLICY_DT)).clamp(-1, 1)
         # Bound positive shaping, never the braking or release costs.
-        progress = (moving * credit + 0.5 * preload).clamp_max(1.5)
+        progress = (moving * credit + 0.5 * preload).clamp_max(self.progress_limit)
         return cost + self._wrist_cost(s1) - progress, weight
 
     def _wrist_cost(self, s):
@@ -538,7 +550,7 @@ class ColorSortMDP(FreeObjectMDP):
         held = end.holding.detach()
         reach = (held + (1 - held) * empty) * end.active
         carry = end.holding * distance_reward(end.carry.norm(dim=1) + end.lower)
-        cost, weight = self._command_terms(s, a, s1, c, end, tcp[0])
+        cost, weight = self._command_terms(s, a, s1, c, tcp[0])
         # Geometric progress survives brief settling motion. Support and rest
         # still gate success. Removing a cube from its tray loses both credits.
         score = (
@@ -548,7 +560,7 @@ class ColorSortMDP(FreeObjectMDP):
             + 0.15 * released.detach().sum(1)
         )
         # At most three clear landings, or two and an active pick.
-        # (0.25 * 3 * 0.63 + 1.5) * 0.05 < 0.1 per unfinished step.
+        # (0.25 * 3 * 0.63 + 1) * 0.05 = 0.073625 per unfinished step.
         return sorted_cubes.prod(1), POLICY_DT * (0.25 * score - cost)
 
     def _task_reward(self, s, a, s1, c):

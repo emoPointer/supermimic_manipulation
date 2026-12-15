@@ -1004,7 +1004,7 @@ def test_all_tasks_bound_bootstrap_and_success_counter_scale():
     for name, binding in TASK_BINDINGS.items():
         mdp = binding.mdp(None, Fields(binding.context_fields))
         # These tasks cap continuation below the +10 terminal reward.
-        expected = {"shape_sorter": 4.0, "color_sort": 2.5, "sweep": 1.0}.get(name, 12.0)
+        expected = {"shape_sorter": 4.0, "color_sort": 6.0, "sweep": 1.0}.get(name, 12.0)
         assert mdp.bootstrap_limit == expected, name
         assert mdp.critic_std_floor.shape == (mdp.critic_dim,), name
         nonzero = mdp.critic_std_floor.nonzero().flatten().tolist()
