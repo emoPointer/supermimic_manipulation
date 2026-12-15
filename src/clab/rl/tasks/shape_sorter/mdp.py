@@ -5,19 +5,21 @@ iiwa_link_0, wxyz stored as rotation columns, increments in base axes.
 Only the simulator measures native contact, support and task success.
 """
 
+from dataclasses import dataclass
+
 import torch
 
 from clab.cell.control import POLICY_DT
 from clab.cell.workspace import TABLE_Z
 from clab.env.task import REST_ANGULAR, REST_LINEAR
 from clab.rl.free_object_mdp import FreeObjectMDP
-from clab.rl.kinematics import IiwaKinematics, _rotation_from_vector, spring_load
+from clab.rl.kinematics import IiwaKinematics, SetpointState, _rotation_from_vector, spring_load
 from clab.rl.kuka_mdp import Fields, KukaMDP, matrix_to_six, rotation_vector, six_to_matrix
 from clab.rl.task_geometry import distance_reward, pad_pinch_segment, straight_through_gate
 from clab.rl.tasks.shape_sorter import geometry as geo
 from clab.rl.tasks.shape_sorter.capture import BLOCKS, EXTRA, PREDICTED, ShapeSorterCapture
 from clab.rl.tasks.shape_sorter.release import clearance, piece_gaps
-from clab.tasks.shape_sorter.task import ALIGNED, CLEARANCE, DESCENT, HALF_HEIGHT, SHAPES, TASK
+from clab.tasks.shape_sorter.task import CLEARANCE, DEPTH_TOL, DESCENT, HALF_HEIGHT, SHAPES, TASK
 
 _HORIZON = round(TASK.horizon_s / POLICY_DT)
 _CLOSE_DISTANCE = 0.025
@@ -29,6 +31,12 @@ _LOADED_Q = (
     (0.46118, 0.00053, 0.45850, -0.45317),
     (0.40657, 0.00051, 0.40405, -0.40050),
 )
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Command(SetpointState):
+    seated: torch.Tensor
+    gap: torch.Tensor
 
 
 class ShapeSorterMDP(FreeObjectMDP):
@@ -43,7 +51,10 @@ class ShapeSorterMDP(FreeObjectMDP):
     rest_linear = REST_LINEAR
     rest_angular = REST_ANGULAR
     early_release_penalty = 0.5
-    hold_cost = 0.2
+    hold_cost = 0.1
+    # Limit extrapolation to the discounted ceiling of 160 native
+    # nonterminal rewards (0.05 per tick at gamma=0.99). Keep the +10 event.
+    bootstrap_limit = 4.0
     # Triangle pinches run from the vertex to the opposite face.
     held_band = ((0.041, 0.049), (0.041, 0.049), (0.035, 0.043), (0.041, 0.049))
 
@@ -73,6 +84,24 @@ class ShapeSorterMDP(FreeObjectMDP):
 
     def _blocks(self, s, field):
         return torch.stack([self.state.get(s, f"{name}_{field}") for name in BLOCKS], 1)
+
+    def command_inputs(self, s, a, c):
+        features, new, tendon = super().command_inputs(s, a, c)
+        # The fixture is known both when fitting increments and in imagination.
+        with torch.no_grad():
+            poses = self._poses(s, c)
+            errors = geo.errors(*poses)
+            gap = geo.bottom_gap(errors[0], poses[1], poses[3])
+        command = _Command(
+            new.position, new.rotation, new.velocity, new.acceleration,
+            seated=geo.seated(*errors), gap=gap,
+        )
+        return features, command, tendon
+
+    def integrate(self, s, delta, a, c):
+        _, new, tendon = self.command_inputs(s, a, c)
+        post = self.integrate_command(s, delta, a, new, tendon)
+        return self._count_success(post, self._candidate(post, c))
 
     def integrate_command(self, s, delta, a, new, tendon):
         """Constrain a centred pinch while the tendon still supplies preload."""
@@ -107,7 +136,12 @@ class ShapeSorterMDP(FreeObjectMDP):
             # simply by landing on the previous step's clamp.
             sweep = free & aligned & closing & (lateral < (width - span) / 2 + 0.001)
             loaded = tendon > self.gripper.driver_angle(g(s, "gripper_q")) + 0.02
-            contact = loaded & ((free & aligned & held.bool()) | (sweep & (predicted <= span)))
+            # On reclosure the free linkage can stay wider than the piece
+            # even after the tendon has passed its loaded angle by a step.
+            angle = s.new_tensor(_LOADED_Q)[:, 0]
+            closing_on_seat = new.seated & (tendon > angle + self.cfg.gripper_speed * POLICY_DT)
+            acquire = sweep & ((predicted <= span) | closing_on_seat)
+            contact = loaded & ((free & aligned & held.bool()) | acquire)
 
         # Transport the measured grasp, not the block centre. In particular
         # the triangle rotates about a pinch 6.5 mm off centre. Leave large
@@ -139,13 +173,44 @@ class ShapeSorterMDP(FreeObjectMDP):
         pose = pose - (offset - offset.clamp(-limit, limit))[..., None] * axis
         z = pose[..., 2].clamp_min(TABLE_Z + HALF_HEIGHT - 0.0005)
         pose = torch.cat((pose[..., :2], z[..., None]), -1)
+        # The increment model drifts through the floor even on an idle
+        # neighbour. Limit penetration while unloading. Only damp a free,
+        # supported piece after the impact transient.
+        with torch.no_grad():
+            slip = positions - p
+            turn = rotation_vector(rotations @ r.mT).norm(dim=-1)
+            quiet = (slip[..., :2].norm(dim=-1) < CLEARANCE) & (turn * HALF_HEIGHT < DEPTH_TOL)
+            quiet &= (slip[..., 2] > -2 * CLEARANCE) & (slip[..., 2] < DEPTH_TOL)
+            free = clearance(hand, p, r, margin=1e-6) > 0
+            clear = clearance(after, positions, rotations, margin=1e-6) > 0
+            seat = new.seated & quiet & ~stable
+            supported = new.gap <= 1e-6
+            # From within the 2 mm seat, a free descending piece reaches
+            # the bottom within a control step under gravity.
+            rest = seat & free & clear & (supported | ((new.gap < DEPTH_TOL) & (slip[..., 2] < 0)))
+            v = self._blocks(s, "velocity")
+            slow = v[..., :3].norm(dim=-1) <= self.rest_linear
+            slow &= v[..., 3:].norm(dim=-1) <= self.rest_angular
+            # A high end speed with little net rotation indicates a late impact.
+            velocity = self._blocks(post, "velocity")
+            spin = velocity[..., 3:].norm(dim=-1)
+            hit = (spin > self.rest_angular) & (2 * turn < POLICY_DT * spin)
+            rising = velocity[..., 2] > self.rest_linear
+            # Keep a genuine lift and the upward impulse of a rebound.
+            rest &= ~(rising & (slip[..., 2] > POLICY_DT * self.rest_linear))
+            bounce = rising & (slip[..., 2] < 0)
+            settled = rest & slow & supported & ~hit & ~bounce
+            floor = p[..., 2] - new.gap
+        pos = torch.where((stable | (sweep & local))[..., None], pose, positions)
+        z = torch.where(seat, pos[..., 2].clamp_min(floor - 0.0005), pos[..., 2])
+        pos = torch.cat((pos[..., :2], z[..., None]), -1)
+        resting = torch.cat((p[..., :2], floor[..., None]), -1)
+        pos = torch.where(rest[..., None], resting, pos)
         for i, name in enumerate(BLOCKS):
-            correct = (stable | (sweep & local))[:, i:i + 1]
-            g(result, name + "_position").copy_(torch.where(correct, pose[:, i], positions[:, i]))
-            turn = matrix_to_six(carried[:, i])
-            g(result, name + "_rotation").copy_(
-                torch.where(stable[:, i:i + 1], turn, g(post, name + "_rotation"))
-            )
+            g(result, name + "_position").copy_(pos[:, i])
+            rot = torch.where(stable[:, i:i + 1], matrix_to_six(carried[:, i]), g(post, name + "_rotation"))
+            g(result, name + "_rotation").copy_(torch.where(rest[:, i:i + 1], g(s, name + "_rotation"), rot))
+            g(result, name + "_velocity").masked_fill_(settled[:, i:i + 1], 0)
         return result
 
     def _poses(self, s, c):
@@ -265,15 +330,18 @@ class ShapeSorterMDP(FreeObjectMDP):
             # Wait for preload before lifting, even if both pads just touched.
             loaded = carrying & (tendon >= self.cfg.gripper_closed - self.cfg.gripper_speed * POLICY_DT)
             acquire = aligned & ~carrying
-            still = ~active.any(1) | acquire | (carrying & ~loaded) | aligned_drop
+            still = ~active.any(1) | acquire | (carrying & ~loaded)
             move = torch.where(loaded[:, None], move, approach) * ~still[:, None]
             turn = torch.where(loaded[:, None], rotate, turn) * ~still[:, None]
             # Open in place, then rise clear of the seated block before
             # translating or turning for the next pick.
             above = tcp[:, None] - points
             retreat = landed & (above[..., :2].norm(dim=-1) < _CLOSE_DISTANCE)
-            retreat &= (above[..., 2] < 2 * HALF_HEIGHT) & ~grip
-            withdraw = retreat.any(1) & active.any(1) & ~carrying
+            # Finish the 10 cm retreat before crossing. A descending hand
+            # already en route to the next pick must not be sent back up.
+            rising = self.state.get(s, "setpoint_velocity")[:, 2:3] > 0
+            retreat &= ((above[..., 2] < 2 * HALF_HEIGHT) | (rising & (above[..., 2] < 0.09))) & ~grip
+            withdraw = retreat.any(1) & ~carrying
             rise = (opening > high + CLEARANCE) & retreat
             up = move.new_tensor((0.0, 0.0, 0.10)) * rise.any(1, keepdim=True)
             move = torch.where(withdraw[:, None], up, move)
@@ -289,11 +357,11 @@ class ShapeSorterMDP(FreeObjectMDP):
         # work. The opening credit stays below the closed-seat increment.
         # Use the hinge on the wrong decision, even for saturated commands.
         opened = 1 - self._commands_closed(a)
-        cost = torch.where(aligned_drop, -0.02 * opened, cost)
+        cost = torch.where(aligned_drop, -0.01 * opened, cost)
         # Opening takes several ticks. Moving the loaded jaws pulls a seated
         # block back out. Penalize raw commands even beyond actuator saturation.
         steady = releasing + aligned_drop * opened.detach()
-        cost = cost + self.hold_cost * steady * a[:, :6].square().mean(1)
+        cost = cost + 1.5 * steady * a[:, :6].norm(dim=1)
         # Share empty-hand reach with closing, through the first contact tick
         # when the pre-command hold penalty is still inactive.
         travel = 0.5 * (post_opening[:, 0] - high).relu()
@@ -318,20 +386,21 @@ class ShapeSorterMDP(FreeObjectMDP):
         # The block is stationary during closure. A full translation command
         # can miss it by several times the 3 mm descent tolerance.
         guide = guide + 5.0 * acquire * advance
-        # The alignment servo controls tenths of a millimetre here. Penalizing
-        # every nonzero command as a retreat also penalizes a straight insertion.
-        # Permit a steady release or controlled lowering, but charge transverse
-        # commands in units of the native alignment tolerances.
-        lateral = step[:, :2].norm(dim=1) * self.cfg.position_scale / ALIGNED[0]
-        twist = step[:, 3:6].norm(dim=1) * self.cfg.orientation_scale / ALIGNED[1]
+        # Inside the hole, correct the measured residual instead of charging
+        # every transverse servo correction as an alignment error.
+        xy = target[:, :2]
+        centre = xy.norm(dim=1) - (xy - step[:, :2]).norm(dim=1)
+        guide = guide + 3 * carry * (move[:, 2] < 0) * centre.clamp_max(0)
         dz = DESCENT * POLICY_DT
-        lower = (-step[:, 2] * self.cfg.position_scale / dz).clamp(-1, 1)
+        lower = -step[:, 2] * self.cfg.position_scale / dz
         progress = ((before[:, 2] - post_tcp[:, 2]) / dz).clamp(-1, 1)
-        stroke = torch.where(a[:, 6] < 0, lower + 0.4 * progress, -step[:, 2].abs())
-        insert = stroke - 0.3 * (lateral + twist)
+        # Command alone cannot earn descent credit at a blocked hole.
+        error = 2 * (xy - step[:, :2]).norm(dim=1) + (rotation - step[:, 3:6]).norm(dim=1)
+        insert = 0.4 * progress - 0.3 * (1 - lower).abs() - error
+        insert = torch.where(a[:, 6] < 0, insert, 0.0)
         guide = torch.where(aligned_drop, insert, guide)
         guide = (load <= 0.6) * ~release * guide
-        return cost - guide, weight
+        return cost - torch.where(guide > 0, 0.75 * torch.tanh(guide / 0.75), guide), weight
 
     def _imagined_terms(self, s, a, s1, c, frames, tcp):
         hand = self.gripper.from_flange(
@@ -364,12 +433,12 @@ class ShapeSorterMDP(FreeObjectMDP):
         released = self._released(s1, hand, poses, landed, errors[0])
         # Banked credit must not pull on an idle block through its support or speed.
         release = torch.where(held.bool(), released, released.detach())
-        # Inserting can briefly disturb all three resting neighbours. Even
-        # losing their rest bonuses, seating with closed jaws must beat
-        # hovering open: 0.46 - 0.20 - 3 * 0.02 > 0.175 + 0.02. Dislodging
-        # a block still costs its seat. Four released blocks are worth 9.6.
+        # Even if all three neighbours lose their rest bonuses, seating
+        # beats hovering open (0.27 - 0.10 - 3 * 0.01 > 0.1275 + 0.01).
         cost, weight = self._command_terms(s, a, c, opening, tcp[0])
-        score = 0.08 * reach * weight + carry + 0.46 * landed.sum(1) + 0.02 * release.sum(1)
+        # Four seats pay at most 1.12/s. The guide adds at most 0.75/s,
+        # and the low open command at most 0.01/s.
+        score = 0.08 * reach * weight + 0.5 * carry + 0.27 * landed.sum(1) + 0.01 * release.sum(1)
         return released.prod(1), POLICY_DT * (score - cost)
 
     def _task_reward(self, s, a, s1, c):

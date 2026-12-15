@@ -19,6 +19,7 @@ from clab.algorithms.supermimic.config import SuperMimicConfig
 from clab.algorithms.supermimic.inference import load_policy
 from clab.algorithms.supermimic.runner import RunConfig, SuperMimicRunner, finite_tensors
 from clab.cell import names
+from clab.cell.control import POLICY_DT
 from clab.cell.robot import robot_spec
 from clab.cli import main
 from clab.control.arm import rotation_from_vector
@@ -505,6 +506,119 @@ def test_aligned_descent_and_stationary_release(mdp):
     assert score[0] > score[1] > score[2] and score[0] > score[3]
     assert score[4] > score[5]
     assert grad[0, 2] < 0 and grad[3, 0] < 0 and grad[5, 2] > 0
+
+
+def seated_pinch(mdp, n):
+    s, c, tcp = scene(mdp, n)
+    g = mdp.state.get
+    shift = tcp - s.new_tensor((0, 0, 0.022)) - g(s, "square_position")
+    mdp.context.get(c, "fixture_position").add_(shift)
+    for obj in BLOCKS:
+        g(s, obj + "_position").add_(shift)
+    g(s, "gripper_q")[:] = 0.41 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[:] = mdp.cfg.gripper_closed
+    return s, c
+
+
+def test_release_beats_a_full_horizon_of_nonterminal_credit(mdp):
+    s, c = seated_pinch(mdp, 5)
+    g = mdp.state.get
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = -1
+    a[1, 0], a[2, 2], a[3, 2], a[4, 6] = 0.1, 1, -0.1, 1
+    # Holding, shaking, pulling and pressing with the hand still loaded.
+    r, done = mdp.reward(s, a.requires_grad_(), s, c)
+    grad = torch.autograd.grad(r.sum(), a)[0]
+    assert not done.any() and r[4] > r[0] > r[1:4].max()
+    assert grad[0, 6] > 0 and grad[1, 0] < 0 and grad[2, 2] < 0 and grad[3, 2] > 0
+
+    cfg = SuperMimicConfig()
+    discount = cfg.gamma ** torch.arange(cfg.horizon, dtype=s.dtype)
+    # Four seats + release, bounded guidance and the low opening bonus.
+    ceiling = POLICY_DT * (4 * (0.27 + 0.01) + 0.75 + 0.01)
+    assert r.max() <= ceiling
+    stay = ceiling * discount.sum() + cfg.gamma**cfg.horizon * mdp.bootstrap_limit
+    opened = s[-1:].clone()
+    g(opened, "gripper_q").zero_()
+    g(opened, "gripper_target").zero_()
+    g(opened, "success_count").fill_(mdp.required_steps - 1)
+    event, done = mdp.reward(opened, a[-1:], opened, c[-1:])
+    assert done.item() and discount[-1] * event > stay + 3
+
+
+def test_descent_tracks_the_servo_speed_and_corrects_offset(mdp):
+    s, c = seated_pinch(mdp, 5)
+    fixture = mdp.context.get(c, "fixture_position")
+    fixture[:, 2] -= 0.015
+    fixture[3, 0] += 0.001
+    fixture[4, 1] -= 0.001
+    assert mdp._waypoint(s, c)[5].all()
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = -1
+    a[:, 2] = -task.DESCENT * POLICY_DT / mdp.cfg.position_scale
+    a[0, 2] *= 0.5
+    a[2, 2] *= 1.5
+    r = mdp._task_reward(s, a.requires_grad_(), s, c)
+    grad = torch.autograd.grad(r.sum(), a)[0]
+    assert r[1] > r[0] and r[1] > r[2]
+    assert grad[0, 2] < 0 < grad[2, 2]
+    assert grad[3, 0] > 0 and grad[4, 1] < 0
+
+
+def test_supported_drift_preserves_impacts_and_liftoff(mdp):
+    s, c, _ = scene(mdp, 6)
+    g = mdp.state.get
+    g(s, "success_count").fill_(mdp.required_steps - 1)
+    g(s, "object_velocity")[1, 2] = -0.008
+    g(s, "object_velocity")[2, 5] = 0.4
+    g(s, "object_position")[3, 2] += 0.001
+    delta = s.new_zeros(len(s), mdp.delta_dim)
+    d = mdp.delta.get
+    d(delta, "object_position")[0, 2] = 0.0003
+    d(delta, "object_position")[1:3, 2] = -0.0003
+    d(delta, "object_velocity")[1, 2] = 0.019
+    d(delta, "object_rotation")[2, 2] = 0.03
+    d(delta, "object_position")[4, 0] = 0.01
+    d(delta, "object_position")[5, 2] = 0.004
+    d(delta, "object_velocity")[5, 2] = 0.08
+    a = s.new_zeros(len(s), 7)
+    post = mdp.integrate(s, delta, a, c)
+    assert g(post, "success_count").flatten().tolist() == [10, 0, 0, 0, 0, 0]
+    torch.testing.assert_close(g(post, "object_position")[0], g(s, "object_position")[0])
+
+
+def test_reclosing_interrupts_the_release_streak(mdp):
+    # A stale predicted opening cannot outlast a renewed closing stroke.
+    g = mdp.state.get
+    s, c = seated_pinch(mdp, 2)
+    g(s, "gripper_q").mul_(0.36 / 0.41)
+    g(s, "gripper_target").fill_(0.48)
+    g(s, "success_count").fill_(mdp.required_steps - 1)
+    a = s.new_zeros(2, 7)
+    a[:, 6] = s.new_tensor([-1, 1])
+    post = mdp.integrate(s, s.new_zeros(2, mdp.delta_dim), a, c)
+    assert g(post, "success_count").flatten().tolist() == [0, 10]
+
+
+def test_rise_before_switching_pieces_without_reversing_approach(mdp):
+    s, c = seated_pinch(mdp, 3)
+    g = mdp.state.get
+    g(s, "gripper_q").zero_()
+    g(s, "gripper_target").zero_()
+    mdp.context.get(c, "fixture_position")[:, 2] -= 0.08
+    for obj in BLOCKS:
+        g(s, obj + "_position")[:, 2] -= 0.08
+    # First row has finished all four. The other two have another pick.
+    g(s, "triangle_position")[1:, 0] += 0.20
+    g(s, "setpoint_velocity")[:, 2] = s.new_tensor([0.1, 0.1, -0.05])
+    move = mdp._waypoint(s, c)[0]
+    assert (move[:2, 2] > 0).all() and not move[:2, :2].any()
+    assert move[2, :2].norm() > 0
+    a = s.new_zeros(3, 7)
+    a[:, 6] = 1
+    r = mdp._task_reward(s, a.requires_grad_(), s, c)
+    grad = torch.autograd.grad(r.sum(), a)[0]
+    assert (grad[:2, 2] > 0).all() and grad[2, :2] @ move[2, :2] > 0
 
 
 def test_action_history_averages_only_direct_feedback(mdp):
