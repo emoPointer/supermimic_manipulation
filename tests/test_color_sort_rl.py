@@ -436,6 +436,115 @@ def test_lift_before_transport_to_a_distant_tray(mdp):
     assert grad[1, 2] > 0 and grad[1, :2].abs().sum() == 0
 
 
+def test_unfinished_return_and_command_directions(mdp):
+    # Freeze the plant to isolate a stalled command. The rows are reach,
+    # descend, close, lift, transport, lower and release respectively.
+    s, c, tcp = scene(mdp, 7)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    cube[:2, 2] -= 0.06
+    cube[0, 0] += 0.20
+    tray = mdp.context.get(c, "fixture_position")
+    tray[3:] = cube[3:] - s.new_tensor((0, 0, geo.HEIGHT))
+    tray[3:5, 1] += 0.20
+    tray[4, 2] -= 0.08
+    tray[5, 2] -= 0.05
+    g(s, "gripper_q")[3:] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[3:] = mdp.cfg.gripper_closed
+    stay = s.new_zeros(len(s), 7)
+    stay[:, 6] = s.new_tensor((1, 1, 1, -1, -1, -1, -1))
+    progress = stay.clone()
+    progress[range(7), [0, 2, 6, 2, 1, 2, 6]] = s.new_tensor((1, -1, -1, 1, 1, -1, 1))
+    idle, done = mdp.reward(s, stay.requires_grad_(), s, c)
+    # At release the first measurable change is in tendon preload.
+    post = mdp.integrate(s, mdp.targets(s, s), progress, c)
+    advance = mdp.reward(s, progress, post, c)[0]
+    slope = torch.autograd.grad(idle.sum(), stay)[0]
+    assert not done.any() and ((progress - stay) * slope).sum(1).min() > 0
+    gamma = SuperMimicConfig().gamma
+    horizon = sum(gamma**t for t in range(16))
+    assert ((advance - idle) * horizon > 0.1).all()
+    assert (idle / (1 - gamma) < mdp.bootstrap_limit).all()
+    # A non-terminal tail plus even the densest command sequence must
+    # stay below the single success event on the last imagined step.
+    assert 0.1 * horizon + gamma**16 * mdp.bootstrap_limit < gamma**15 * 10
+    for a in (stay, progress, progress.sign() * 3, torch.ones_like(stay)):
+        assert (mdp._task_reward(s, a, s, c) < 0.1).all()
+    raw = (2 * stay.detach()).requires_grad_()
+    cost = mdp.action_bound_cost(raw)
+    assert (torch.autograd.grad(cost.sum(), raw)[0][:, 6] * raw[:, 6] > 0).all()
+
+
+def test_blocked_descent_cannot_collect_full_progress(mdp):
+    s, c, tcp = scene(mdp, 2)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    mdp.context.get(c, "fixture_position")[:] = cube - s.new_tensor((0, 0, geo.HEIGHT + 0.05))
+    g(s, "gripper_q")[:] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[:] = mdp.cfg.gripper_closed
+    a = s.new_zeros(2, 7)
+    a[:, 2], a[:, 6] = -0.8, -1
+    # Same command, but only the second TCP moves towards the release height.
+    pose, hand = mdp._tcp_and_hand(s)
+    target = mdp._target(s, mdp._pairs(s, c), hand, pose)
+    position = tcp.clone()
+    position[1, 2] -= 0.005
+    cost, _ = mdp._command_terms(s, a.requires_grad_(), s, c, target, position)
+    assert cost[0] - cost[1] > 0.5
+    assert torch.autograd.grad(cost.sum(), a)[0][0, 2] > 0
+
+
+def test_release_credit_until_the_tendon_is_open(mdp):
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    mdp.context.get(c, "fixture_position")[:] = cube - s.new_tensor((0, 0, geo.HEIGHT))
+    # The pads are clear but the tendon is still unloading. Compare
+    # a stall, a further opening and the same opening with lateral drift.
+    g(s, "gripper_target")[:] = 0.12
+    post = s.clone()
+    g(post, "gripper_target")[1:] = 0.08
+    a = s.new_zeros(3, 7)
+    a[:, 6] = 1
+    a[2, 0] = 0.5
+    pose, hand = mdp._tcp_and_hand(s)
+    target = mdp._target(s, mdp._pairs(s, c), hand, pose)
+    cost, _ = mdp._command_terms(s, a, post, c, target, pose[0])
+    assert cost[1] < cost[2] < cost[0]
+    assert (cost[2] - cost[1]).item() == pytest.approx(0.25)
+
+
+def test_wrist_braking_leaves_a_loaded_lift_free(mdp):
+    s, c, tcp = scene(mdp, 3)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    mdp.context.get(c, "fixture_position")[:] = cube + s.new_tensor((0.2, 0, -geo.HEIGHT))
+    g(s, "gripper_q")[:] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_target")[:] = mdp.cfg.gripper_closed
+    post = s.clone()
+    g(post, "arm_q")[1:, 5] = s.new_tensor((110, -110)).deg2rad()
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = -1
+    # Hold the TCP and hand fixed to separate the wrist cost from FK.
+    pose, hand = mdp._tcp_and_hand(s)
+    target = mdp._target(s, mdp._pairs(s, c), hand, pose)
+    cost, _ = mdp._command_terms(s, a.requires_grad_(), post.requires_grad_(), c, target, pose[0])
+    command, end = torch.autograd.grad(cost.sum(), (a, post))
+    wrist = g(end, "arm_q")[:, 5]
+    assert wrist[2] < wrist[0] == 0 < wrist[1]
+    assert (command[:, 2] < 0).all() and (cost[1:] > cost[0]).all()
+    # Approaching the push band at 40 deg/s needs a head start.
+    g(s, "arm_q")[:, 5] = s.new_tensor(95).deg2rad()
+    g(s, "arm_dq")[:, 5] = s.new_tensor((-40, 0, 40)).deg2rad()
+    inward, still, outward = mdp._wrist_cost(s)
+    assert inward == still == 0 < outward
+    assert outward.item() == pytest.approx(2.0)
+
+
 def test_transport_guidance_does_not_certify_a_grasp(mdp):
     s, c, tcp = scene(mdp, 3)
     g, h = mdp.state.get, mdp.context.get
@@ -539,12 +648,18 @@ def test_preload_then_lift_and_carry_level(mdp):
     tray[2, 2] -= 0.10
     g(s, "gripper_q")[:] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
     g(s, "gripper_target")[:, 0] = s.new_tensor((0.64, 0.8, 0.8))
+    g(s, "previous_action")[:, 6] = -1
     a = s.new_zeros(3, 7)
     a[:, 2] = s.new_tensor((0.4, 0.4, -0.4))
     a[:, 6] = -1
     grad = torch.autograd.grad(mdp._task_reward(s, a.requires_grad_(), s, c).sum(), a)[0]
     assert grad[0, 2] < 0 < grad[1, 2]
     assert grad[2, 0] > 0 and grad[2, 2] > 0
+    # A zero command starts opening. Recover the lift without waiting
+    # for a second closing stroke on an already loaded cube.
+    g(s, "previous_action")[0, 6] = 0
+    grad = torch.autograd.grad(mdp._task_reward(s, a, s, c).sum(), a)[0]
+    assert grad[0, 2] > 0
 
 
 def test_brake_before_the_rim_even_with_a_saturated_command(mdp):
@@ -695,6 +810,33 @@ def test_isolated_cube_cannot_take_off_with_another_colour(mdp):
     for key in ("cube_brown_position", "cube_brown_velocity"):
         torch.testing.assert_close(g(post, key)[0], g(s, key)[0])
         torch.testing.assert_close(g(post, key)[1:], g(prediction, key)[1:])
+
+
+def test_only_settle_a_clear_slow_landing_inside_the_tray(mdp):
+    s, c, tcp = scene(mdp, 6)
+    g = mdp.state.get
+    cube = g(s, "object_position")
+    cube[:] = tcp - s.new_tensor((0, 0, task.GRASP_HEIGHT))
+    tray = mdp.context.get(c, "fixture_position")
+    tray[:] = cube - s.new_tensor((0, 0, geo.HEIGHT + 0.003))
+    tray[1, 0] += geo.CLEARANCE + 0.005
+    g(s, "object_velocity")[2, 0] = 0.1
+    g(s, "gripper_q")[3] = 0.405 * s.new_tensor((1, 0, 1, -1) * 2)
+    predicted = s.clone()
+    g(predicted, "object_position")[:4, 2] -= 0.003
+    g(predicted, "object_position")[5, 2] -= 0.0025
+    g(predicted, "object_velocity")[5, 2] = 0.1
+    g(predicted, "object_velocity")[:, 4] = 0.2
+    a = s.new_zeros(len(s), 7)
+    a[:, 6] = 1
+    delta = mdp.targets(s, predicted).requires_grad_()
+    post = mdp.integrate(s, delta, a, c)
+    assert g(post, "object_velocity")[0].norm() == 0
+    torch.testing.assert_close(g(post, "object_velocity")[1:], g(predicted, "object_velocity")[1:])
+    assert mdp._candidate(post, c).tolist() == [1, 0, 0, 0, 0, 0]
+    # A projection on one row must not detach free rotations elsewhere.
+    grad = torch.autograd.grad(g(post, "object_rotation")[:, 1].sum(), delta)[0]
+    assert (mdp.delta.get(grad, "object_rotation")[1:].norm(dim=1) > 0).all()
 
 
 def check_expert_staircase(mdp, rows, trace):

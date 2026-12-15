@@ -19,6 +19,7 @@ from clab.rl.task_geometry import (
 from clab.tasks.color_sort import task
 
 HEIGHT = task.TRAY_FLOOR + task.CUBE_HALF
+CLEARANCE = task.INNER_HALF - 2**0.5 * task.CUBE_HALF
 
 
 def pair_frame(pair, tcp):
@@ -135,8 +136,7 @@ def approach(tcp, wrist, grasp, target):
 
 def carry(error):
     """Descend inside the tray's inscribed clearance, whatever the cube yaw."""
-    clearance = task.INNER_HALF - 2**0.5 * task.CUBE_HALF
-    lift = 0.08 * ((error[:, :2].norm(dim=-1) - clearance) / 0.04).clamp(0, 1)
+    lift = 0.08 * ((error[:, :2].norm(dim=-1) - CLEARANCE) / 0.04).clamp(0, 1)
     return _above(error, lift), lift
 
 

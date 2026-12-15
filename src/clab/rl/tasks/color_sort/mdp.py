@@ -5,14 +5,15 @@ use iiwa_link_0 (SI), rotations use two matrix columns from wxyz poses.
 Real success and pad contacts belong to the native simulation.
 """
 
+import math
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
 
-from clab.cell.control import POLICY_DT
+from clab.cell.control import GRIPPER_SPEED, POLICY_DT
 from clab.cell.workspace import TABLE_Z
-from clab.env.task import REST_ANGULAR, REST_LINEAR
+from clab.env.task import REST_ANGULAR, REST_LINEAR, rotation_z
 from clab.rl.free_object_mdp import FreeObjectMDP
 from clab.rl.kinematics import IiwaKinematics, SetpointState, _rotation_from_vector, spring_load
 from clab.rl.kuka_mdp import (
@@ -49,6 +50,7 @@ _PREDICTED = PREDICTED_FIELDS + tuple(
 @dataclass(frozen=True, kw_only=True)
 class _Command(SetpointState):
     floor: torch.Tensor
+    centred: torch.Tensor
 
 
 class _Target(NamedTuple):
@@ -76,7 +78,17 @@ class ColorSortMDP(FreeObjectMDP):
     delta_dim = delta.size
     held_band = (0.041, 0.049)
     early_release_penalty = 0.5
-    hold_cost = 0.2
+    hold_cost = 0.05
+    # Just above the largest stationary geometric return (2.3625 at
+    # gamma=0.99). Bound policy tails and TD targets, not the +10 event.
+    bootstrap_limit = 2.5
+
+    @staticmethod
+    def action_bound_cost(a):
+        # A binary decision has the same unit margin as the pose axes.
+        # A larger logit adds no grip but makes reversal harder to learn.
+        excess = (a.abs() - 1).relu()
+        return POLICY_DT * (0.5 * excess[..., :6].sum(-1) + 0.35 * excess[..., 6])
 
     def __init__(
         self,
@@ -121,7 +133,10 @@ class ColorSortMDP(FreeObjectMDP):
             inside = distance < native.INNER_HALF
             top = torch.where(inside, trays[:, None, :, 2] + native.TRAY_FLOOR, TABLE_Z)
             floor = top.amax(-1) + native.CUBE_HALF
-        command = _Command(new.position, new.rotation, new.velocity, new.acceleration, floor=floor)
+            centred = distance.amin(2) < geo.CLEARANCE
+        command = _Command(
+            new.position, new.rotation, new.velocity, new.acceleration, floor=floor, centred=centred
+        )
         return features, command, tendon
 
     def integrate(self, s, delta, a, c):
@@ -233,15 +248,37 @@ class ColorSortMDP(FreeObjectMDP):
             flat = (rotation[..., 2, 2] > 0.999) & ((p[..., 2] - new.floor).abs() < 0.001)
             far = (p - tcp0[:, None]).norm(dim=-1) > 0.10
             neighbours = ((p[:, :, None] - p[:, None]).norm(dim=-1) < 0.09).sum(-1)
-            # Limit small drift only. Preserve compression, rebound up to
-            # the rigid plane and discontinuous externally moved poses.
-            drift = (p1[..., 2] > new.floor) & ((p1 - p).norm(dim=-1) < local)
-            isolated = quiet & flat & far & (neighbours == 1) & drift
+            # Submillimetre predictions on either side of the support
+            # plane can inject spin. Preserve a rebound or a large impulse.
+            vz = torch.stack([g(post, n + "_velocity")[:, 2] for n in _CUBES], 1)
+            rebound = (p1[..., 2] < new.floor) & (vz > 0.05)
+            alone = (neighbours == 1) & ((p1 - p).norm(dim=-1) < local)
+            isolated = quiet & flat & far & alone & ~rebound
+
+            # A short, nearly upright drop onto the interior of a tray
+            # dissipates the residual motion. Never settle a pinch, a rim
+            # strike or a cube still in flight. Keep the native rest tests.
+            clear = (jaws.amin(1) > 0) & (predicted > self.held_band[1])
+            released = clear[:, None] & (tendon <= g(s, "gripper_target")) & ~loaded
+            slow = (v[..., :2].norm(dim=-1) < 0.05) & (v[..., 3:].norm(dim=-1) < 1.0)
+            falling = (v[..., 2] > -0.25) & (v[..., 2] < 0.03)
+            level = (rotation[..., 2, 2] > 0.99) & ((p[..., 2] - new.floor).abs() < 0.008)
+            impact = (p1[..., 2] <= new.floor + 0.001) & (vz <= 0.05)
+            nearest = torch.arange(len(_CUBES), device=s.device) == index[1][:, None]
+            seat = nearest & new.centred & level & impact & slow & falling & released & ~far & alone
+            yaw = torch.atan2(rotation[..., 1, 0], rotation[..., 0, 0])
+            upright = matrix_to_six(rotation_z(yaw.flatten())).reshape_as(turns)
+        seated = torch.cat((p[..., :2], new.floor[..., None]), -1)
         for i, name in enumerate(_CUBES):
             fixed = isolated[:, i:i + 1]
-            g(result, name + "_position").copy_(torch.where(fixed, p[:, i], corrected[:, i]))
-            for key in (name + "_rotation", name + "_velocity"):
-                g(result, key).copy_(torch.where(fixed, g(s, key), g(post, key)))
+            for field, prediction, settled in (
+                ("_position", corrected[:, i], seated[:, i]),
+                ("_rotation", g(post, name + "_rotation"), upright[:, i]),
+                ("_velocity", g(post, name + "_velocity"), 0.0),
+            ):
+                key = name + field
+                value = torch.where(seat[:, i:i + 1], settled, prediction)
+                g(result, key).copy_(torch.where(fixed, g(s, key), value))
         return result
 
     def _extra_pairs(self, s, c):
@@ -372,7 +409,10 @@ class ColorSortMDP(FreeObjectMDP):
             crossing = carrying & (pre.lower > 0)
             # Bilateral contact precedes full preload by several commands.
             # Do not start lifting during that part of the closing stroke.
-            loading = lifting & closing & (tendon < self.cfg.gripper_closed)
+            # A premature opening also lowers the tendon target. Do not
+            # mistake unloading a held cube for the initial closing stroke.
+            was_closing = self.state.get(s, "previous_action")[:, 6] < 0
+            loading = lifting & closing & was_closing & (tendon < self.cfg.gripper_closed)
             # A missed regrasp can pinch a tray wall. Below the cube's
             # loaded width, open in place before trying to lift off the rim.
             trays = torch.stack([pair[2] for pair in pairs], 1)
@@ -384,8 +424,8 @@ class ColorSortMDP(FreeObjectMDP):
             steady = acquiring | loading | snag
             offset = torch.where(carrying[:, None], carry, pre.approach)
             offset = offset * ~steady[:, None]
-            # Once the pads separate, rise out of the tray before turning
-            # or travelling sideways past the just-released cube.
+            # Finish opening in place, then rise before turning or
+            # travelling sideways past the just-released cube.
             cubes = torch.stack([p[0] for p in pairs], 1)
             delta = tcp[0][:, None] - cubes
             above = (pre.landed.bool() | pre.settling) & (delta[..., :2].norm(dim=-1) < native.TRAY_HALF)
@@ -394,15 +434,19 @@ class ColorSortMDP(FreeObjectMDP):
             # After the last release there is no active pick. Still clear
             # the cube with open pads throughout the native success hold.
             clearing = retreat & (pre.opening > self.held_band[1])
+            unloading = clearing & closing
+            releasing = pre.releasing.bool() | unloading
             rise = offset.new_tensor((0, 0, -scale))
             offset = torch.where(retreat[:, None], rise, offset)
+            offset = offset * ~unloading[:, None]
             move = (-offset / scale).clamp(-1, 1)
             turn = (pre.turn / self.cfg.orientation_scale).clamp(-1, 1)
             turn = turn * ~(carrying | steady | retreat)[:, None]
             load = spring_load(
                 self.state.get(s, "arm_q"), self.state.get(s, "q_des"), self.state.get(s, "qdot_des")
             ).amax(1)
-            moving = (pre.active | clearing) & (load <= 0.6)
+            # Until unloading finishes, charge drift once, as during contact.
+            moving = (pre.active | clearing) & ~unloading & (load <= 0.6)
         cost = self._gripper_command_cost(a, carrying.to(s.dtype), pre.releasing, pre.distance)
         # Split reach credit between approach and closing through first contact.
         # Each pad travels half the gap. Do not reward squeezing past a loaded width.
@@ -417,13 +461,14 @@ class ColorSortMDP(FreeObjectMDP):
         # Penalize drift during closure, transit and unloading. Measure
         # progress against one fixed target on both sides of the step.
         step = a[:, :6].clamp(-1, 1)
-        # Relative targets clip independently. Large XY and yaw commands
-        # must not drown out corrections to height, roll or pitch.
+        # One budget for the whole command. A diagonal sweep used to
+        # collect a full bonus on every axis, even without TCP travel.
         target = torch.cat((move, turn), 1)
-        advance = (target.abs() - (target - step).abs()).sum(dim=1)
+        gain = target.abs() - (target - step).abs()
+        advance = gain.sum(1) / target.abs().sum(1).clamp_min(1)
         error = offset + (position - tcp[0])
         stride = self.cfg.setpoint_speed * POLICY_DT
-        travel = (offset.norm(dim=1) - error.norm(dim=1)) / stride
+        travel = ((offset.norm(dim=1) - error.norm(dim=1)) / stride).clamp(-1, 1)
         # Reversing the command at rim contact is too late. Outside the
         # inscribed clearance, charge the raw downward command even beyond
         # clipping and the remaining braking distance in policy strides.
@@ -439,15 +484,42 @@ class ColorSortMDP(FreeObjectMDP):
         xy = torch.where(carrying[:, None], pre.carry[:, :2], pre.approach[:, :2])
         outward = (xy + scale * step[:, :2]).norm(dim=1) - xy.norm(dim=1)
         drift = aligned * outward.relu() / stride
-        credit = 0.5 * advance + 0.2 * travel.clamp(-1, 1) - self.early_release_penalty * drift
+        # Give aligned commands extra credit only for realised travel.
+        advance = advance + advance.relu() * travel.clamp_min(0)
+        credit = 0.6 * advance + 0.25 * travel - self.early_release_penalty * drift
+        # Only inside the tray clearance can descent take priority over
+        # lateral corrections. Stop at the release height.
+        lowering = carrying & ~crossing & (move[:, 2] < 0)
+        # A blocked downward command must not saturate the progress budget.
+        down = gain[:, 2]
+        descent = torch.where(down > 0, down * travel.clamp_min(0), down)
+        credit = credit + 1.5 * lowering * descent
         # Arrest the measured motion during closure even when the controller
         # still has velocity left from descent.
         cost = cost + 0.5 * (
             steady * (a[:, :3].abs().sum(dim=1) + error.norm(dim=1) / stride)
             + (carrying | steady) * step[:, 3:].abs().sum(dim=1)
-            + pre.releasing * step.norm(dim=1)
+            + releasing * step.abs().sum(dim=1)
         )
-        return cost - moving * credit, weight
+        # Pay only the change in preload. A stalled tendon earns nothing.
+        stroke = self.state.get(s1, "gripper_target")[:, 0] - tendon
+        direction = (acquiring | loading).to(s.dtype) - releasing.to(s.dtype)
+        preload = direction * (stroke / (GRIPPER_SPEED * POLICY_DT)).clamp(-1, 1)
+        # Bound positive shaping, never the braking or release costs.
+        progress = (moving * credit + 0.5 * preload).clamp_max(1.5)
+        return cost + self._wrist_cost(s1) - progress, weight
+
+    def _wrist_cost(self, s):
+        # The wrist can self-contact before the joint soft limit. At
+        # 40 deg/s a quarter second of controller lag costs another 10 deg.
+        imp = self.cfg.imp
+        onset = self.cfg.joint_limits_deg[5] - imp.limit_margin_deg - imp.limit_band_deg
+        angle = self.state.get(s, "arm_q")[:, 5]
+        speed = self.state.get(s, "arm_dq")[:, 5]
+        wrist = torch.maximum(angle.abs(), (angle + 0.25 * speed).abs())
+        # One margin into the band outweighs the full dense step.
+        excess = (wrist - math.radians(onset)).relu()
+        return 2.0 * (excess / math.radians(imp.limit_margin_deg)).square()
 
     def _imagined_terms(self, s, a, s1, c, frames, tcp):
         hand = self.gripper.from_flange(
@@ -475,7 +547,9 @@ class ColorSortMDP(FreeObjectMDP):
             + 0.48 * end.landed.detach().sum(1)
             + 0.15 * released.detach().sum(1)
         )
-        return sorted_cubes.prod(1), POLICY_DT * (score - cost)
+        # At most three clear landings, or two and an active pick.
+        # (0.25 * 3 * 0.63 + 1.5) * 0.05 < 0.1 per unfinished step.
+        return sorted_cubes.prod(1), POLICY_DT * (0.25 * score - cost)
 
     def _task_reward(self, s, a, s1, c):
         frames = IiwaKinematics.frames(self.state.get(s1, "arm_q"))
