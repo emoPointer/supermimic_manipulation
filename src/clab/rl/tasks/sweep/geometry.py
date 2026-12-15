@@ -154,7 +154,7 @@ def entry(inside):
     return (0.5 + 0.5 * inside / task.INSIDE_MARGIN).clamp(0, 1)
 
 
-def stroke(broom, rotation, cubes, square, inside):
+def stroke(broom, rotation, cubes, square, inside, *, wrist=None):
     """Bristle displacement (m), world turn (rad), push mask and path score."""
     height = broom[:, 2] - TABLE_Z
     # Keep a cube already in front of the teeth as it overtakes the next
@@ -220,8 +220,14 @@ def stroke(broom, rotation, cubes, square, inside):
         offset = task.CUBE_RADIUS + task.COMB_HALF + task.STANDOFF[0]
         start = cubes[..., :2] + offset * outward
         end = square[:, None, :2] + (task.GOAL_R + task.CUBE_HALF + task.COMB_HALF) * outward
-        # Either long face can push. Keep the bristles level with the table.
-        normal = torch.where((face < 0)[..., None], -outward, outward)
+        # Keep the engaged face on the table. In flight, choose the face
+        # that brings the wrist nearer home, as in the native stroke plan.
+        flip = face < 0
+        if wrist is not None:
+            hand_x = (rotation.mT @ wrist)[:, :2, 0]
+            desired_x = outward[..., 1] * hand_x[:, :1] + outward[..., 0] * hand_x[:, 1:]
+            flip = torch.where(height[:, None] >= 0.035, desired_x > 0, flip)
+        normal = torch.where(flip[..., None], -outward, outward)
         zero = torch.zeros_like(face)
         x, y = normal.unbind(-1)
         target = torch.stack((y, x, zero, -x, y, zero, zero, zero, zero + 1), -1)

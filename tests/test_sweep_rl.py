@@ -628,6 +628,137 @@ def test_success_streak_has_equal_per_tick_surrogate_sensitivity(mdp):
     torch.testing.assert_close(grad, torch.ones_like(candidate))
 
 
+def test_no_success_return_bound_including_repeated_crossings(mdp):
+    s, c = _held(mdp, 3)
+    g = mdp.state.get
+    g(s, "cube_2_position")[:, 0] += 0.12
+    g(s, "gripper_target").fill_(mdp.cfg.gripper_closed)
+    gamma = SuperMimicConfig().gamma
+    total = torch.zeros(len(s))
+    rng = torch.Generator().manual_seed(7)
+    for i in range(16):
+        # Stationary, alternating entries/exits, and a saturated policy.
+        a = torch.zeros(3, 7)
+        a[:, 6] = -1
+        a[2] = 3 * torch.randn(7, generator=rng)
+        post = s.clone()
+        g(post, "cube_0_position")[1:, 0] += 0.08 * (-1) ** i
+        r, done = mdp.reward(s, a, post, c)
+        assert not done.any() and r[0] <= 0.05 * 0.163
+        total += gamma**i * (r - mdp.action_bound_cost(a))
+        s = post
+    tail = gamma**16 * mdp.bootstrap_limit
+    bound = POLICY_DT * 1.163 * sum(gamma**i for i in range(16)) + 3 * 0.25 + tail
+    assert (total + tail <= bound).all() and bound < 2.47 < 10 * gamma**15
+
+
+def test_supported_quiet_cubes_settle_without_stopping_a_push(mdp):
+    s, c = _held(mdp, 4)
+    g = mdp.state.get
+    a = torch.zeros(len(s), 7)
+    d = torch.zeros(len(s), mdp.delta_dim)
+    # Same learned residual, but one block travels, one spins and one falls.
+    mdp.delta.get(d, "cube_0_velocity")[:, 0] = 0.012
+    mdp.delta.get(d, "cube_0_position")[:, 0] = torch.tensor([0.0001, 0.002, 0, 0])
+    mdp.delta.get(d, "cube_0_rotation")[2, 2] = 0.3 * POLICY_DT
+    g(s, "cube_0_position")[3, 2] += 0.008
+    for i in range(mdp.required_steps):
+        mdp.delta.get(d, "cube_0_velocity")[2, 5] = 0.3 - g(s, "cube_0_velocity")[2, 5]
+        post = mdp.integrate(s, d, a, c)
+        assert g(post, "cube_0_velocity")[:, 0].gt(0).tolist() == [False, True, True, True]
+        assert g(post, "success_count")[:, 0].tolist() == [i + 1, 0, 0, 0]
+        _, done = mdp.reward(s, a, post, c)
+        assert done.bool().tolist() == [i + 1 == mdp.required_steps, False, False, False]
+        s = post
+
+
+def test_loaded_width_arrests_closure_only_on_a_centred_handle(mdp):
+    s, c = _held(mdp, 4)
+    g = mdp.state.get
+    g(s, "gripper_target").fill_(0.64)
+    g(s, "object_position")[1, 0] += 0.05
+    axis = s.new_tensor((1, 0, 1, -1) * 2)
+    g(s, "gripper_q").copy_(0.565 * axis)
+    g(s, "gripper_q")[3] = 0.51 * axis
+    d = torch.zeros(len(s), mdp.delta_dim)
+    mdp.delta.get(d, "gripper_q").copy_(0.04 * axis)
+    a = torch.zeros(len(s), 7)
+    a[:, 6] = s.new_tensor([-1, -1, 1, -1])
+    post = mdp.integrate(s, d, a, c)
+    held, opening = mdp._grasp(post, mdp._pose(post, c))
+    assert held.tolist() == [1, 0, 0, 0]
+    assert 0.024 < opening[0] < 0.025
+    assert (opening[1:3] < mdp.held_band[0]).all()
+    # The wide hand already moved a full step. Do not issue a second one.
+    torch.testing.assert_close(g(post, "gripper_q")[3], 0.55 * axis)
+    # Before contact, increasing preload beats leaving the tendon stalled.
+    stall = post.clone()
+    g(stall, "gripper_target").copy_(g(s, "gripper_target"))
+    assert mdp._task_reward(s, a, post, c)[0] > mdp._task_reward(s, a, stall, c)[0]
+    # Rewinding a tick must cost more than earning the same preload again.
+    undo = stall.clone()
+    g(undo, "gripper_target").sub_(mdp.cfg.gripper_speed * POLICY_DT)
+    a[:, 6] = 1
+    setback = mdp._task_reward(s, a, stall, c) - mdp._task_reward(s, a, undo, c)
+    assert setback[0] > POLICY_DT
+
+
+def test_transfer_gradient_and_elbow_braking(mdp):
+    s, c = _held(mdp)
+    g = mdp.state.get
+    g(s, "gripper_target").fill_(mdp.cfg.gripper_closed)
+    square = mdp.context.get(c, "fixture_position")
+    g(s, "cube_0_position")[:, :2] = square[:, :2] + s.new_tensor((0.12, 0.12))
+    # The loaded tool starts high, southwest of the next stroke.
+    hold = torch.zeros(1, 7)
+    hold[:, 6] = -1
+    move = s.new_tensor([[1, 1, -1, 0, 0, 1, -1]])
+    a = s.new_tensor([[-1.2, 0, 0, 0.2, -0.2, 0, 0.5]], requires_grad=True)
+    post = s.clone()
+    g(post, "q_des")[:, 3] = -torch.deg2rad(torch.tensor(114.0))
+    post.requires_grad_()
+    r = mdp._task_reward(s, a, post, c)
+    da, ds = torch.autograd.grad(r.sum(), (a, post))
+    assert ((move - a) * da > 0).all()
+    assert g(ds, "q_des")[0, 3] > 0
+    still = mdp._task_reward(s, hold, s, c)
+    assert mdp._task_reward(s, move, s, c) > still > r
+    assert mdp._task_reward(s, hold, post, c) < still
+
+
+def test_transfer_chooses_home_face_only_in_flight():
+    rotation = torch.eye(3).expand(2, 3, 3)
+    wrist = rotation_z(torch.full((2,), torch.pi / 2))
+    broom = torch.zeros(2, 3)
+    broom[:, 2] = TABLE_Z + torch.tensor([task.CARRY, task.SWEEP_GAP])
+    square = torch.zeros_like(broom)
+    cubes = torch.zeros(2, 3, 3)
+    cubes[:, 0, :2] = torch.tensor([0.12, 0.16])
+    inside, _ = geo.placement(cubes, rotation[:, None], square, rotation)
+    _, turn, _, _ = geo.stroke(broom, rotation, cubes, square, inside, wrist=wrist)
+    assert turn[0, 2] > 0 > turn[1, 2]
+    assert (turn[0, 2] - turn[1, 2]).item() == pytest.approx(torch.pi)
+
+
+def test_tracking_projection_respects_joint_limit_band(mdp):
+    s, _ = _held(mdp, 3)
+    g = mdp.state.get
+    g(s, "gripper_target").fill_(mdp.cfg.gripper_closed)
+    for field in ("arm_q", "q_des"):
+        g(s, field)[:2, 3] = -torch.deg2rad(torch.tensor(85.0))
+        g(s, field)[1, 0] = torch.deg2rad(torch.tensor(164.99))
+    tcp, wrist = IiwaKinematics.tcp_pose(g(s, "arm_q"))
+    g(s, "setpoint_position").copy_(tcp)
+    g(s, "setpoint_rotation").copy_(matrix_to_six(wrist))
+    g(s, "setpoint_position")[:, 0] += 0.003
+    step = mdp._tracking_correction(
+        s, IiwaKinematics.frames(g(s, "arm_q")), tcp, wrist, torch.ones(3, dtype=torch.bool)
+    )
+    after, _ = IiwaKinematics.tcp_pose(g(s, "arm_q") + step)
+    assert 0 < after[0, 0] - tcp[0, 0] < 0.003
+    assert not step[1:].any()
+
+
 def test_runner_restore_and_export(tmp_path):
     cfg = make_train_env_cfg("sweep", 4)
     assert (cfg.sim.nconmax, cfg.sim.njmax) == CONTACT_CAPACITY
