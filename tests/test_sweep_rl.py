@@ -6,6 +6,7 @@ in pytest's temporary directory. Poses are in iiwa_link_0, metres and wxyz.
 
 from contextlib import closing
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from test_reward_gradients import command_slopes
 
 from clab.algorithms.supermimic import SuperMimicConfig
 from clab.algorithms.supermimic.runner import RunConfig, SuperMimicRunner
+from clab.cell.control import PHYSICS_DT, POLICY_DT
 from clab.cell.names import HOME_POSE_DEG
 from clab.cell.robot import robot_spec
 from clab.cell.workspace import TABLE_Z
@@ -31,8 +33,8 @@ from clab.rl.kuka_mdp import Fields, matrix_to_six
 from clab.rl.reset_categories import categories_for
 from clab.rl.reset_validation import validate_detailed
 from clab.rl.tasks.sweep import geometry as geo
-from clab.rl.tasks.sweep.binding import CONTACT_CAPACITY, TASK_BINDING
-from clab.rl.tasks.sweep.bridges import bridge_steps
+from clab.rl.tasks.sweep.binding import CONTACT_CAPACITY, PUSH_PHASES, TASK_BINDING
+from clab.rl.tasks.sweep.bridges import SweepCaptures, bridge_steps, transfer_steps
 from clab.rl.tasks.sweep.mdp import SweepMDP
 from clab.tasks.sweep import task
 
@@ -184,6 +186,27 @@ def test_grasp_requires_contact_on_both_sides(mdp):
     mdp.state.get(s, "gripper_target")[:, 0] = torch.tensor([0.56, 0.60, 0.56])
     mdp.state.get(s, "gripper_dq")[:2].fill_(-0.22)
     assert mdp._grasp(s, mdp._actor_poses(s, c))[0].tolist() == [0, 1, 1]
+    # Slow unwinding can leave both pads compressed through the midpoint.
+    mdp.state.get(s, "gripper_dq")[0].fill_(-0.02)
+    assert mdp._grasp(s, mdp._pose(s, c))[0].tolist() == [1, 1, 1]
+
+
+def test_wide_diagonal_contact_does_not_lock_the_handle(mdp):
+    s, c = _held(mdp, 2)
+    g = mdp.state.get
+    g(s, "gripper_q").copy_(0.54 * s.new_tensor((1, 0, 1, -1) * 2))
+    g(s, "gripper_target").fill_(0.8)
+    yaw = torch.pi / 2 + s.new_tensor([0.0, 0.28])
+    g(s, "object_rotation").copy_(matrix_to_six(rotation_z(yaw)))
+    held, width = mdp._grasp(s, mdp._pose(s, c))
+    assert (width > mdp.held_band[1]).all() and held.tolist() == [0, 1]
+    delta = torch.zeros(2, mdp.delta_dim)
+    mdp.delta.get(delta, "object_position")[:, 0] = 0.002
+    action = torch.zeros(2, 7)
+    action[:, 6] = -1
+    post = mdp.integrate(s, delta, action, c)
+    dx = (g(post, "object_position") - g(s, "object_position"))[:, 0]
+    torch.testing.assert_close(dx, torch.full_like(dx, 0.002))
 
 
 def test_preload_only_constrains_a_stable_grasp(mdp):
@@ -203,6 +226,58 @@ def test_preload_only_constrains_a_stable_grasp(mdp):
     # Opening, partial preload, missing bilateral contact and an impact
     # must each allow the handle to slip away from the TCP.
     torch.testing.assert_close(dx, torch.tensor([0, 0.002, 0.002, 0.002, 0.025]))
+
+
+def test_handle_seats_between_closing_pads_only(mdp):
+    s, c = _held(mdp, 3)
+    g = mdp.state.get
+    g(s, "gripper_target").fill_(0.68)
+    g(s, "object_position")[:, 1] += 0.001
+    g(s, "object_position")[2, 0] += 0.05
+    assert not mdp._grasp(s, mdp._pose(s, c))[0].any()
+    a = torch.zeros(len(s), 7)
+    a[:, 6] = torch.tensor([-1.0, 1.0, -1.0])
+    post = mdp.integrate(s, torch.zeros(len(s), mdp.delta_dim), a, c)
+    assert mdp._grasp(post, mdp._pose(post, c))[0].tolist() == [1, 0, 0]
+    torch.testing.assert_close(g(post, "object_position")[1:], g(s, "object_position")[1:])
+
+
+def test_closure_bounds_tendon_lag_only_until_contact(mdp):
+    s, _ = _held(mdp, 4)
+    g = mdp.state.get
+    g(s, "gripper_target").fill_(0.6)
+    q = g(s, "gripper_q")
+    q[:3] = 0.53 * q.new_tensor((1, 0, 1, -1) * 2)
+    targets = s.new_tensor([[0.64], [0.6], [0.56], [0.64]])
+    predicted = mdp._close_fingers(s, s, targets)
+    torch.testing.assert_close(mdp._opening_at(q), mdp.gripper.opening(mdp._hand(s)))
+    assert mdp._opening_at(predicted)[0] < mdp._opening_at(q)[0]
+    assert mdp._opening_at(predicted)[0] >= 0.025
+    torch.testing.assert_close(predicted[1:], q[1:])
+
+
+def test_remote_resting_cube_isolated_from_handle_motion(mdp):
+    s, c = _held(mdp, 4)
+    g = mdp.state.get
+    p = g(s, "cube_0_position")
+    p[:, 0] += 0.2
+    g(s, "cube_0_velocity")[1, 0] = 0.05
+    g(s, "cube_1_position")[2] = p[2] + p.new_tensor([0.031, 0, 0])
+    p[3, 2] += 0.02
+    delta = torch.zeros(len(s), mdp.delta_dim)
+    for field in ("position", "velocity", "rotation"):
+        mdp.delta.get(delta, "cube_0_" + field)[:, 0] = 0.001
+    delta.requires_grad_()
+    post = mdp.integrate(s, delta, torch.zeros(len(s), 7), c)
+    for field in ("position", "velocity", "rotation"):
+        key = "cube_0_" + field
+        torch.testing.assert_close(g(post, key)[0], g(s, key)[0])
+    dx = (g(post, "cube_0_position") - p)[:, 0]
+    torch.testing.assert_close(dx, torch.tensor([0, 0.001, 0.001, 0.001]))
+    (grad,) = torch.autograd.grad(dx.sum(), delta)
+    torch.testing.assert_close(
+        mdp.delta.get(grad, "cube_0_position")[:, 0], torch.tensor([0.0, 1.0, 1.0, 1.0])
+    )
 
 
 def test_only_the_advancing_low_face_pushes(mdp):
@@ -225,9 +300,32 @@ def test_only_the_advancing_low_face_pushes(mdp):
     post = mdp.integrate(s, d, s.new_zeros(len(s), 7), c)
     dy = (g(post, "cube_0_position") - cube)[:, 1]
     torch.testing.assert_close(dy, s.new_tensor([0.003, 0, 0, 0, 0, -0.003, 0.004]))
+    speed = g(post, "cube_0_velocity")
+    expected = torch.zeros_like(speed)
+    expected[[0, 5], 1] = dy[[0, 5]] / POLICY_DT
+    torch.testing.assert_close(speed, expected)
     (grad,) = torch.autograd.grad(dy.sum(), d)
     assert grad.isfinite().all()
     assert mdp.delta.get(grad, "object_position")[[0, 5], 1].gt(0).all()
+
+
+def test_compressed_face_preserves_slide_and_faster_separation():
+    broom = torch.tensor([[0.55, 0.0, TABLE_Z + task.SWEEP_GAP]])
+    cube = torch.tensor([0.55, task.COMB_HALF + task.CUBE_HALF, TABLE_Z + task.CUBE_HALF])
+    cubes = cube.expand(1, 2, 3)
+    velocity = torch.zeros(1, 2, 6)
+    velocity[:, :, 0] = 0.02
+    velocity[0, 1, 1] = 0.1
+    moving = broom.new_tensor([[0.0, task.SWEEP_SPEED, 0.0]])
+    rot = torch.eye(3)[None]
+    xy, post = geo.push_cubes(
+        broom, broom + POLICY_DT * moving, rot, cubes, cubes, rot[:, None], velocity, moving
+    )
+    dy = task.SWEEP_SPEED * (POLICY_DT - PHYSICS_DT)
+    torch.testing.assert_close(xy[0, :, 1] - cube[1], torch.full((2,), dy))
+    expected = velocity.clone()
+    expected[0, 0, 1] = dy / POLICY_DT
+    torch.testing.assert_close(post, expected)
 
 
 def test_bridge_uses_final_entry_and_skips_empty_strokes():
@@ -252,6 +350,72 @@ def test_bridge_uses_final_entry_and_skips_empty_strokes():
     inside = ticks[:, None] >= torch.tensor([8, 9, 10])
     starts = bridge_steps(inside, stroke, touch)
     assert len(starts) == 9 and all(5 <= i < 10 for i in starts.values())
+
+    # Two entries on the first push must not put T14 back on push zero.
+    inside = ticks[:, None] >= torch.tensor([26, 27, 62])
+    starts = bridge_steps(inside, stroke, touch)
+    assert starts["almost_stroke_0"] == 15
+    assert starts["almost_stroke_1"] == 51
+
+
+def test_transfers_share_only_unfinished_flights():
+    names = [
+        f"{phase}_{i}"
+        for i in range(len(PUSH_PHASES))
+        for phase in ("aim", "lower", "sweep", "free", "lift")
+    ]
+    phase = torch.arange(15).repeat_interleave(6)
+    ticks = torch.arange(len(phase))
+    inside = ticks[:, None] >= torch.tensor([17, 47, 77])
+    steps = transfer_steps(inside, phase, names)
+    assert [steps[f"before_stroke_{i}"] for i in range(2)] == [12, 42]
+    assert steps["before_last_stroke"] == 72
+    assert [steps[f"transit_to_{i}"] for i in range(3)] == [3, 33, 63]
+    assert [steps[f"after_stroke_{i}"] for i in range(2)] == [24, 48]
+    assert steps["lowering_0"] == 6
+    # All inside during free_1, then a cube rolls back out before sweep_2.
+    inside[47:55] = True
+    steps = transfer_steps(inside, phase, names)
+    assert steps["before_last_stroke"] == 72
+    assert [steps[f"transit_to_{i}"] for i in (1, 2)] == [32, 34]
+    assert not inside[list(steps.values())].all(1).any()
+    inside[17:] = True
+    steps = transfer_steps(inside, phase, names)
+    assert len(steps) == 11 and max(steps.values()) < 17
+
+
+def test_last_push_reselects_only_unfinished_same_pass_after_penetration(monkeypatch):
+    seeds = torch.tensor([31, 42, 53, 64])
+    frames = []
+    for step in range(100, 105):
+        fields = dict(seed=seeds, step=torch.full_like(seeds, step), phase=torch.full_like(seeds, 2))
+        fields["qpos"] = seeds[:, None] + 100 * step
+        frames.append(fields)
+    # The successful rows are in a different order from the original worlds.
+    rows = {k: v[[2, 0, 3, 1]] for k, v in frames[-1].items()}
+    history = [[] for _ in seeds]
+    for i, frame in enumerate(frames):
+        frame["phase"][2] = 1 if i == 0 else 2
+        history[2].append((frame, 2, torch.tensor([True, True, i == 3]), True))
+    capture = SimpleNamespace(env=None, seeds=seeds, history=history)
+    tested = []
+
+    def hold(env, fields, category):
+        assert category == "last_push"
+        if len(fields["seed"]) > 1:
+            return dict(
+                penetrated=torch.tensor([True, True, True, False]),
+                stopped=torch.tensor([False, True, False, False]),
+                condition_failed=torch.tensor([False, False, True, False]),
+            )
+        tested.append(int(fields["step"][0]))
+        return {"accepted": fields["step"] == 101}
+
+    monkeypatch.setattr("clab.rl.tasks.sweep.bridges.validate_detailed", hold)
+    SweepCaptures.select_last_push(capture, rows)
+    assert tested == [102, 101]
+    assert rows["step"].tolist() == [101, 104, 104, 104]
+    assert torch.equal(rows["qpos"][:, 0], rows["seed"] + 100 * rows["step"])
 
 
 def test_approach_cannot_gain_by_raising_the_waypoint():
@@ -359,6 +523,29 @@ def test_final_crossing_unloads_the_contact_face_before_lift():
     assert not move[3, :2].any() and move[3, 2] > 0
 
 
+def test_unload_seated_neighbour_before_transfer_without_reversing_live_push():
+    axes = torch.eye(3).expand(3, 3, 3)
+    square = torch.zeros(3, 3)
+    cubes = torch.zeros(3, 3, 3)
+    cubes[:, :, 2] = TABLE_Z + task.CUBE_HALF
+    cubes[:, 0, 1] = 0.048
+    cubes[:, 1, 0] = 0.16
+    cubes[:, 2, 1] = -0.15
+    broom = torch.zeros_like(square)
+    broom[:, 1] = torch.tensor([0.078, 0.090, 0.075])
+    broom[:, 2] = TABLE_Z + task.SWEEP_GAP
+    # The same brush face also catches an unfinished cube near its end.
+    cubes[2, 0, :2] = torch.tensor([-0.004, 0.045])
+    cubes[2, 1, :2] = torch.tensor([0.031, 0.045])
+    tape = rotation_z(torch.tensor([0, 0, torch.pi / 4]))
+    inside, _ = geo.placement(cubes, axes[:, None], square, tape)
+    assert inside[:, 0].ge(0).all() and inside[:, 1].lt(0).all()
+    move, turn, push, _ = geo.stroke(broom, axes, cubes, square, inside)
+    assert move[0, 1] > 0 and not move[0, 2] and not turn[0].any()
+    assert move[1, 2] > 0 and not push[1]
+    assert push[2] and move[2, 1] < 0
+
+
 def test_tape_crossing_blends_into_next_stroke(mdp):
     s, c = _held(mdp, 43)
     # A 0.25 mm nudge across either edge of the 10 mm band should change
@@ -428,6 +615,17 @@ def test_candidate_limits_and_streak(mdp):
         s = post
     assert rewards[9] - rewards[8] == pytest.approx(10)
     assert rewards[10] == pytest.approx(rewards[8])
+
+
+def test_success_streak_has_equal_per_tick_surrogate_sensitivity(mdp):
+    s, _ = _held(mdp)
+    candidate = torch.ones(10, 1, requires_grad=True)
+    for tick in candidate:
+        s = mdp._count_success(s, tick)
+    count = mdp.state.get(s, "success_count")
+    assert count.item() == 10
+    (grad,) = torch.autograd.grad(count.sum(), candidate)
+    torch.testing.assert_close(grad, torch.ones_like(candidate))
 
 
 def test_runner_restore_and_export(tmp_path):
@@ -535,6 +733,14 @@ def test_expert_candidates_holds_and_success(tmp_path):
         "touch_stroke_1",
         "closing_broom",
         "lifted_broom",
+        "before_stroke_0",
+        "before_stroke_1",
+        "retract_0",
+        "retract_1",
+        "transit_to_1",
+        "transit_to_2",
+        "transit_to_0",
+        "lowering_0",
     ]
     seeds = list(range(4))
     with closing(make_env(task.TASK, num_envs=4, device="cpu")) as env:
@@ -592,10 +798,13 @@ def test_expert_candidates_holds_and_success(tmp_path):
         entry = (across * ~entered).amax(0) + 1
         mid_push = []
         for name, category in categories.items():
-            if category.condition == "pushing":
-                fields = rows[name]
-                steps = fields["step"][fields["seed"].argsort()]
+            fields = rows[name]
+            steps = fields["step"][fields["seed"].argsort()]
+            if name != "all_swept":
                 assert not entered[steps - 1, torch.arange(4)].any()
+            if name in ("almost_stroke_1", "before_stroke_1"):
+                assert fields["phase"].eq(phases.index("sweep_1")).all()
+            if category.condition == "pushing":
                 if name.startswith("touch_stroke_"):
                     assert contact.view(-1, 4)[steps - 1, torch.arange(4)].all()
                     assert not contact.view(-1, 4)[steps - 2, torch.arange(4)].any()

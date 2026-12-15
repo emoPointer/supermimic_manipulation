@@ -198,7 +198,10 @@ def _episode_batch(env, task, categories, seeds):
     else:
         outcomes["timeout"] += int(active.sum())
     outcomes["success"] += int(won.sum())
-    return captures.successful(won), outcomes, retry, captures.names
+    rows = captures.successful(won)
+    if task.name == "sweep" and "last_push" in rows:
+        captures.select_last_push(rows["last_push"])
+    return rows, outcomes, retry, captures.names
 
 
 def _save(bank, path):

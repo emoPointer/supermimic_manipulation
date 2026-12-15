@@ -24,10 +24,10 @@ RESET_CATEGORIES = {
     ),
     "pre_grasp": Category("pick_broom_descend", "pregrasp"),
     "grasped_broom": Category("close", "grasped"),
-    "after_stroke_0": Category("free_0", "grasped"),
-    "after_stroke_1": Category("sweep_1", "grasped"),
-    # One pass can push two cubes inside. Other layouts need a spare stroke.
-    "before_last_stroke": Category(tuple(f"lower_{k}" for k in range(STROKES)), "grasped"),
+    # One pass can push two cubes inside. Select only real unfinished transfers.
+    "after_stroke_0": Category("free_0", "transfer"),
+    "after_stroke_1": Category("sweep_1", "transfer"),
+    "before_last_stroke": Category(tuple(f"lower_{k}" for k in range(STROKES)), "transfer"),
     "all_swept": Category(tuple(f"free_{k}" for k in range(STROKES)), "grasped"),
     # SweepCaptures selects these from unfinished strokes. A single pass
     # can score several cubes and the last planned phase can be a no-op.
@@ -43,7 +43,15 @@ RESET_CATEGORIES = {
     # The fingers typically engage on command 17. Keep the close-to-lift transition
     # within one 16-step horizon without requiring a pinch on restore.
     "closing_broom": Category("pick_broom_descend", "closing", after_steps=13),
-    "lifted_broom": Category("pick_broom_lift", "grasped", alternate_midpoint="aim_0"),
+    "lifted_broom": Category("pick_broom_lift", "grasped"),
+    "before_stroke_0": Category("lower_0", "transfer"),
+    "before_stroke_1": Category("lower_1", "transfer"),
+    "retract_0": Category("lift_0", "transfer"),
+    "retract_1": Category("lift_1", "transfer"),
+    "transit_to_1": Category("aim_1", "transfer", midpoint=True),
+    "transit_to_2": Category("aim_2", "transfer", midpoint=True),
+    "transit_to_0": Category("aim_0", "transfer", midpoint=True),
+    "lowering_0": Category("aim_0", "transfer"),
 }
 
 CONTACT_CAPACITY = (48, 176)

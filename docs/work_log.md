@@ -3728,3 +3728,63 @@ and had strictly increasing stationary values at all ten stages.
 new starts in 16 steps, the frozen actor on none. `upward.py` avoided
 two positive-limit stops by repeated local opening interventions, with
 no successes in those windows.
+
+## 2026-12-15 · WP6 Sweep, grasp, push and transfer (CPU)
+
+At 15:47 JST the isolated CPU runs against dc87e94 had verified the
+26-category collector and the frozen iteration 6000 objective. Keep the
+seven and eighteen original category IDs for evaluation. Recollect into
+a new bank for training. In the first 100 held-out rows, 32 T5 and 19 T6
+starts already had all three cubes inside. T14 used the second crossing
+even when two cubes crossed on the first pass (28 first-pass starts).
+The median positive T3 to T15, T4 to T16 and T5 to T6 gaps were 109,
+129 and 99.5 control ticks respectively.
+
+Anchor approach-to-entry samples to their own unfinished pass and record
+the lift, transfer and lowering windows. Two-pass solves share a transfer.
+In an initial 18-world production run, 17 experts solved and 441/442 holds
+passed. A cube penetrated the table by 2.080 mm on the fifth hold tick
+from the nominal last push. The sweep-only collector now pretests that
+pose and checks earlier unfinished frames on the same pass for isolated
+penetration failures. One tick earlier measured 1.676 mm. The 2 mm limit
+and the independent final hold are unchanged.
+
+Five four-world CPU runs of `collect.collect` on seeds 0 through 19 gave
+19 complete sets, 494/494 half-second holds and zero stops, excess
+penetrations or failed conditions. Seed 12 timed out after the native
+planner skipped the remaining pushes. All 475 nonterminal starts stayed
+unfinished throughout the holds. The largest gap was still 78 ticks.
+
+In imagination, separate bilateral contact from tendon preload, limit
+free closing lag and resolve one-sided handle compression. Unload the
+brush before changing targets, protect seated cubes and penalize lateral,
+fast or lifted pushes. Couple normal speed to the corrected displacement,
+preserve isolated resting cubes and remove repeated amplification of the
+success-count surrogate. Native predicates, rewards and export are intact.
+
+Across 160 matched 16-tick pairs, the mean expert minus actor return
+including the frozen critic rose from 0.0616 to 0.4894 on physical traces
+and from 0.0068 to 0.3798 in imagination. T4 still had a negative mean
+local gradient projection. The 6,144 paired physical frames had exact
+hold and success-candidate agreement. Another 43,008 perturbed frames
+had two false holds and one missed hold near microscopic contact.
+One imagined T9 termination was still early. Privileged gradient control
+solved 45/45 on both versions and 16/16 extended home starts on the new
+version. This diagnostic used the held-out bank. No policy was retrained.
+
+`uv run ruff check src tests`, `git diff --check` and eight disjoint
+`uv run pytest -m "not gpu"` batches passed. All 595 selected node IDs
+matched the passing set exactly, including 29 sweep tests. CUDA remained
+uninitialized in each isolated batch. Compatibility checks on 64 old-bank
+starts matched the first two physical ticks exactly.
+
+At 16:03 JST, the 320-tick actor windows covered 67,619 active steps
+from 15 groups of 16 unfinished starts. Zero hard stops. The revised
+contact proxy recovered all 62,696 bilateral ticks without extras,
+and all 572 candidate ticks and 37 ten-tick events matched. T14 pushed
+the current cube inside in 15/16 yet solved only 2/16. On matched actor
+failures, a reconstructed expert handing back at the next low stance
+rescued 12/14 T14 and 14/15 T5, versus 1/14 and 1/15 at mid-flight.
+T0 lifted in 5/16, T2 in 15/16. Across T2, T17, T3 and T18 the actor
+scored the first target in 27/64 handoffs at the first low stance.
+All 37 misses lifted with a corner still outside.
