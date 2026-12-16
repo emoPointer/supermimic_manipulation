@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-State-based manipulation policies (20 Hz, no camera input) for **KUKA LBR iiwa 7 + Robotiq 2F-85** in [mjlab](https://github.com/mujocolab/mjlab) (MuJoCo Warp). This repository adapts [SuperMimic](https://arxiv.org/abs/2610.28480) (policy optimization through a learned differentiable world model) with [OmniReset](https://arxiv.org/abs/2603.15789)-style expert reset curricula across 15 scripted manipulation tasks. Twelve tasks pass native FP64 joint impedance evaluation.
+State-based manipulation policies (20 Hz, no camera input) for **KUKA LBR iiwa 7 + Robotiq 2F-85** in [mjlab](https://github.com/mujocolab/mjlab) (MuJoCo Warp). This repository adapts [SuperMimic](https://arxiv.org/abs/2610.28480) (policy optimization through a learned differentiable world model) with [OmniReset](https://arxiv.org/abs/2603.15789)-style expert reset curricula across 12 manipulation tasks, evaluated under native FP64 joint impedance control.
 
 > The earlier ARX5 implementation lives on `main` (and its pre-merge history).
 
@@ -44,12 +44,12 @@ Each iteration collects 10,240 real transitions with exploration noise, fits the
 
 ## Limitations
 
-Scaling from 5 single-object tasks to 15 diverse manipulation tasks exposed several structural limitations of the current pipeline:
+Across these 12 manipulation tasks—and when scaling toward even longer multi-object sequences—several structural limitations of the current pipeline stand out:
 
 - **Heavy task-specific imagination engineering.** Because imagination runs for only 16 steps without native contact physics, intricate contact/release transitions still require substantial per-task geometric surrogates and hand-tuned shaping terms under `src/clab/rl/tasks/`. This does not scale cleanly to arbitrary new tasks.
-- **Short imagination horizon on multi-object long-horizon tasks.** The 12 solved tasks are single-object or fixed two-object sequences (100–350 steps), where adjacent reset categories sit roughly 10–25 steps apart. In contrast, the 3 unsolved multi-object cyclic tasks (`color_sort`, `sweep`, `shape_sorter`, 900–1,600 steps) contain single-stage transport spans of 50–150 steps: over 99% of 16-step imagined rollouts never reach the `+10` terminal reward and depend almost entirely on critic extrapolation.
-- **Critic bootstrap inflation vs. long-range value truncation.** When imagined rollouts rarely terminate, an unconstrained critic tail can grow to 70%–90%+ of the policy objective, overriding physical action gradients and inducing hovering/holding reward hacking near completion. Tightening the bootstrap cap eliminates reward hacking mathematically, but overly tight caps flatten value propagation across multi-round stages.
-- **Shared-network gradient interference under uniform multi-category resets.** Expanding reset banks to 20–29 uniformly sampled categories creates severe gradient imbalance: most categories incentivize keeping the gripper closed during grasp/transport, while terminal release categories occupy only 3%–5% of starts. Under shared actor updates, closing gradients can overwhelm opening gradients and collapse late-stage release unless carefully rebalanced—pointing toward adaptive reverse curricula rather than uniform sampling.
+- **Short imagination horizon on longer multi-object tasks.** Our 12 tasks are single-object or fixed two-object sequences (100–350 steps), where adjacent reset categories sit roughly 10–25 steps apart. When scaling to longer cyclic multi-object horizons (900+ steps, with 50–150 step single-stage transport spans), over 99% of 16-step imagined rollouts never reach the `+10` terminal reward and depend almost entirely on critic extrapolation.
+- **Critic bootstrap inflation vs. long-range value truncation.** When imagined rollouts rarely terminate, an unconstrained critic tail can grow to 70%–90%+ of the policy objective, overriding physical action gradients and inducing hovering/holding reward hacking near completion. Tightening the bootstrap cap eliminates reward hacking mathematically, but overly tight caps flatten value propagation across multi-stage tasks.
+- **Shared-network gradient interference under uniform multi-category resets.** As reset banks grow to many uniformly sampled categories, most categories incentivize keeping the gripper closed during grasp/transport while terminal release categories occupy only a small fraction of starts. Under shared actor updates, closing gradients can overwhelm opening gradients and collapse late-stage release unless carefully rebalanced—pointing toward adaptive reverse curricula rather than uniform sampling.
 - **Privileged state and scripted expert dependency.** Policies consume low-dimensional simulator state (no vision), and reset banks rely on scripted experts in simulation. In addition, training with a compact world model can still exhibit seed and checkpoint sensitivity on tight-tolerance contact tasks, and resuming from a checkpoint refills the replay buffer rather than restoring it exactly.
 
 ## Quick Start
