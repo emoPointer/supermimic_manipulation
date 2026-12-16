@@ -4,8 +4,6 @@ English · [简体中文](README.zh-CN.md)
 
 State-based manipulation policies (20 Hz, no camera input) in [mjlab](https://github.com/mujocolab/mjlab) (MuJoCo Warp). This repository adapts [SuperMimic](https://arxiv.org/abs/2610.28480) (policy optimization through a learned differentiable world model) with [OmniReset](https://arxiv.org/abs/2603.15789)-style expert reset curricula across 12 manipulation tasks, evaluated under native FP64 joint impedance control.
 
-> An earlier ARX5 version is preserved in the repository history.
-
 <table>
   <tr>
     <td align="center" width="33%"><img src="docs/media/box_in_bin.gif" width="100%" alt="box_in_bin"><br><code>box_in_bin</code></td>
