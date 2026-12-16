@@ -34,7 +34,6 @@ from clab.tasks.sweep.task import (
     GRASP_BELOW_TOP,
     HEAD_HALF,
     INSIDE_MARGIN,
-    SWEEP_GAP,
     SWEEP_SPEED,
     TASK,
 )
@@ -62,12 +61,16 @@ class SweepMDP(FreeObjectMDP):
     gate_widths = {"linear_slow": 0.01, "angular_slow": 0.1}
     early_release_penalty = 0.5
     hold_cost = 0.0
-    # At gamma=.99 the stationary geometric return is at most 0.815.
-    bootstrap_limit = 1.0
+    # At gamma=.99 the dense return is bounded by 6.63, plus at most 0.75 for entry.
+    bootstrap_limit = 6.0
     held_band = (0.023, 0.027)  # 25 mm square handle plus pad compression tolerance
 
     def __init__(self, gripper, context_fields, *, max_steps=_HORIZON, **settings):
         super().__init__(gripper, context_fields, max_steps=max_steps, **settings)
+        # Same feature layout and one-tick floor as the shared critic.
+        self.critic_std_floor = torch.zeros(self.critic_dim)
+        count = self.state.slices["success_count"].start - self.state.widths["clock"]
+        self.critic_std_floor[count] = 1.0
         # Leave one margin to brake before J4 clips at the controller soft limit.
         self.joint_margin = math.radians(self.cfg.imp.limit_margin_deg)
         self.soft_limits = tuple(
@@ -299,8 +302,21 @@ class SweepMDP(FreeObjectMDP):
         per_tick = hard + (candidate - hard) / (previous.detach() + 1)
         return super()._count_success(provisional, per_tick)
 
+    def critic_features(self, s, c, obs):
+        # Keep the full prediction for TD. Pass terminal value gradients
+        # through the task positions and the hold, not through instantaneous
+        # command and rate excursions outside the cold critic's data.
+        state = s.detach().clone()
+        for key in ("arm_q", *(f"{body}_position" for body in _BODIES), "success_count"):
+            self.state.get(state, key).copy_(self.state.get(s, key))
+        return super().critic_features(state, c, obs.detach())
+
     def _observe_at_tcp(self, s, c, tcp):
         frame = super()._observe_at_tcp(s, c, tcp)
+        # Average the direct command derivative over five history frames.
+        action = self.state.get(s, "previous_action")
+        history = self.obs_dim // self.frame_dim
+        frame[:, 9:16] = action.detach() + (action - action.detach()) / history
         relative = geo.cube_frame(*self._cubes(s)[:2], *self._actor_poses(s, c))
         return torch.cat((frame, relative), -1)
 
@@ -368,7 +384,7 @@ class SweepMDP(FreeObjectMDP):
         near = self._tight(s) & (opening >= low) & (opening <= high) & (distance < 0.015)
         return torch.maximum(held, near * between * distance_reward(distance))
 
-    def _commands(self, s, a, s1, c, opening, position, head):
+    def _commands(self, s, a, s1, c, opening, position):
         """Score the command at a fixed pre-step target, before contact can drift."""
         (tcp, wrist), hand = self._tcp_and_hand(s)
         with torch.no_grad():
@@ -422,37 +438,44 @@ class SweepMDP(FreeObjectMDP):
                 self.state.get(s, "q_des"),
                 self.state.get(s, "qdot_des"),
             ).amax(1)
-        # Relative targets saturate per axis. Keep correcting each raw
-        # command even when clipping has made the plant insensitive to it.
-        target = torch.cat((move, turn), 1)
-        miss = (target - a[:, :6]).abs().sum(1)
-        stride = POLICY_DT * torch.where(pushing, SWEEP_SPEED, self.cfg.setpoint_speed)
-        error = scale * move - (position - tcp)
-        travel = ((scale * move.norm(dim=1) - error.norm(dim=1)) / stride).clamp(-1, 1)
-        motion = (load <= 0.6) * (travel - 0.6 * miss)
-        # TCP travel misses the lever arm from wrist rotation. At contact,
-        # measure the teeth themselves, in units of one expert push.
-        shift = head - self.state.get(s, "object_position")
-        lateral = (shift * rotation[:, :, 0]).sum(1).abs()
-        fast = (shift[:, :2].norm(dim=1) - SWEEP_SPEED * POLICY_DT).relu()
-        high = (head[:, 2] - TABLE_Z - SWEEP_GAP).relu()
-        slip = (fast + lateral + high) / (SWEEP_SPEED * POLICY_DT)
-        motion = motion - 0.5 * pushing * slip.clamp_max(2)
-        # Finger travel takes most of an imagination horizon. Arrest lateral
-        # drift and residual motion before the pads have secured the handle.
+            unit = lead / scale
+            seated = loaded & (target_inside >= 0).all(1)
+            away = torch.nn.functional.normalize(broom[:, :2] - square[:, :2], dim=1)
+            rise = (CARRY + TABLE_Z - broom[:, 2:]).clamp(0, lead) / scale
+            retreat = torch.cat((unit * away, rise), 1)
+            move = torch.where(seated[:, None], retreat, move)
+            turn = torch.where(seated[:, None], 0.0, turn)
+            # A distant phase target needs at most one stride of lead.
+            target = torch.cat((move, turn), 1)
+            target = target * (unit / target.norm(dim=1, keepdim=True).clamp_min(unit))
+        step = a[:, :6]
+        # Saturate at one stride, preserve direction and penalize excess
+        # travel separately. Once seated, discourage driving back inside.
+        length = step.norm(dim=1)
+        command = step * (unit / length.clamp_min(unit))[:, None]
+        error = (command - target).norm(dim=1)
+        match = 1 - 0.5 * error / unit
+        # A slow, well aimed stroke still needs to advance one tick.
+        drive = (step[:, :2] * along).sum(1) / (unit / 2)
+        match = match + 0.4 * pushing * drive.clamp(-1, 1)
+        motion = (load <= 0.6) * match
+        inward = -(step[:, :2] * away).sum(1)
+        cost = 0.2 * (length - unit).relu()
+        cost = cost + (seated * inward.relu() + closing * length) * scale / 0.002
         tendon = self.state.get(s1, "gripper_target") - self.state.get(s, "gripper_target")
         preload = (tendon[:, 0] / (self.cfg.gripper_speed * POLICY_DT)).clamp(-1, 1)
-        motion = motion + closing * (preload - error.norm(dim=1) / stride)
+        motion = motion - closing * ((-preload).relu() + 0.2 * (1 - preload))
         # Reward the first close and every millimetre of pad travel through
         # contact. The pre-step hold penalty takes over on the following tick.
         pad_travel = 0.5 * (opening - self.held_band[1]).relu()
         opened = self._commands_open(a)
+        # A centred first close must cross zero before the hand drifts.
+        # Use a one-noise-std margin for its straight-through gradient.
+        margin = (aligned & ~carrying) * (1 + a[:, 6] / 0.1).relu()
+        cost = cost + (margin - margin.detach())
         close = aligned * (1 - opened) * distance_reward(pad_travel)
         weight = torch.where(carrying, 1.0, 0.4 + 0.6 * close)
-        cost = self.early_release_penalty * (carrying | closing) * opened
-        # Reopening delays lift and lets the same preload earn credit again.
-        # Charge the extra closing tick only for travel actually undone.
-        cost = cost + closing * (-preload).relu()
+        cost = cost + self.early_release_penalty * (carrying | closing) * opened
         cost = cost + 0.2 * (~carrying & ~aligned) * self._commands_closed(a)
         # A clipped elbow cannot follow the setpoint. Charge the approach
         # to the limit and any growing tracking error before the hard stop.
@@ -476,7 +499,7 @@ class SweepMDP(FreeObjectMDP):
             ((tcp - grasp).norm(dim=1) < 0.025) & between.bool()
         )
         reach = torch.where(held.bool(), 1.0, approach * (0.25 + 0.75 * ready))
-        weight, command = self._commands(s, a, s1, c, opening, tcp, broom)
+        weight, command = self._commands(s, a, s1, c, opening, tcp)
         cubes, rotations, _ = self._cubes(s1)
         inside, table = geo.placement(cubes, rotations, square, axes)
         _, _, _, guide = geo.stroke(broom, rotation, cubes, square, inside, wrist=wrist)
@@ -491,6 +514,6 @@ class SweepMDP(FreeObjectMDP):
             + 0.36 * swept.sum(-1)
         )
         # Signed crossings telescope to at most 3 * 0.25 even with discount.
-        # Geometry <= 1.63/s and command <= 1/s. Never clip safety or success.
+        # Geometry <= 0.326/s and command <= 1/s. Never clip safety or success.
         crossing = 0.25 * (swept - previous).sum(-1)
-        return crossing + POLICY_DT * (0.1 * score - lost.sum(-1) + command)
+        return crossing + POLICY_DT * (0.2 * score - lost.sum(-1) + command)

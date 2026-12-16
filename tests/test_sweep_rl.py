@@ -45,11 +45,11 @@ def mdp():
     return SweepMDP(gripper, Fields(TASK_BINDING.context_fields))
 
 
-def _held(mdp, n=1):
+def _held(mdp, n=1, pose=HOME_POSE_DEG):
     s, c = torch.zeros(n, mdp.state_dim), torch.zeros(n, mdp.context_dim)
     g = mdp.state.get
     q = g(s, "arm_q")
-    q.copy_(s.new_tensor(HOME_POSE_DEG).deg2rad())
+    q.copy_(s.new_tensor(pose).deg2rad())
     g(s, "q_des").copy_(q)
     tcp, wrist = IiwaKinematics.tcp_pose(q)
     g(s, "setpoint_position").copy_(tcp)
@@ -111,6 +111,25 @@ def test_actor_history_and_critic():
         assert peak <= 1e-5
 
 
+def test_value_gradient_follows_pose_and_hold_without_replaying_commands(mdp):
+    s, c = _held(mdp)
+    g = mdp.state.get
+    g(s, "previous_action").copy_(torch.linspace(-1, 1, 7))
+    s.requires_grad_()
+    frame = mdp.observe(s, c)
+    assert torch.equal(frame[:, 9:16], g(s, "previous_action"))
+    (grad,) = torch.autograd.grad(frame[:, 9:16].sum(), s)
+    history = mdp.obs_dim // mdp.frame_dim
+    torch.testing.assert_close(g(grad, "previous_action") * history, torch.ones(1, 7))
+    obs = frame.repeat(1, history)
+    features = mdp.critic_features(s, c, obs)
+    (grad,) = torch.autograd.grad(features.sum(), s)
+    for key in ("arm_q", "object_position", "cube_0_position", "success_count"):
+        assert g(grad, key).eq(1).all()
+    for key in ("previous_action", "qdot_des", "cube_0_velocity"):
+        assert g(grad, key).eq(0).all()
+
+
 def test_grip_and_sweep_gradients(mdp):
     s, c = _held(mdp, 4)
     g = mdp.state.get
@@ -152,6 +171,11 @@ def test_aligned_first_close_and_first_contact(mdp):
     contact, c = _held(mdp)
     empty = contact.clone()
     mdp.state.get(empty, "gripper_q").zero_()
+    # Close decisively on target before the 16-step rollout can see a grasp.
+    # Remove the extra margin once both fingers are in contact.
+    _, first = command_slopes(mdp, empty, empty, c, (0.0,))
+    _, loaded = command_slopes(mdp, contact, contact, c, (0.0,))
+    assert first.item() < loaded.item() < 0
     for post in (empty, contact):
         values, slope = command_slopes(mdp, empty, post, c, (-1.0, 1.0, 2.0))
         assert values[0] > values[1] and (slope < 0).all()
@@ -628,6 +652,36 @@ def test_success_streak_has_equal_per_tick_surrogate_sensitivity(mdp):
     torch.testing.assert_close(grad, torch.ones_like(candidate))
 
 
+def test_stop_driving_after_the_last_entry(mdp):
+    # Same low, loaded brush. T7 has 4 mm of clearance after backing off;
+    # T10 still has a cube against the teeth. Both start a fresh hold.
+    s, c = _held(mdp, 2, pose=(0, 38.64, 0, -90.49, 0, 50.87, 0))
+    g = mdp.state.get
+    g(s, "gripper_target").fill_(mdp.cfg.gripper_closed)
+    broom = g(s, "object_position")
+    square = mdp.context.get(c, "fixture_position")
+    square[:, 0] = broom[:, 0] - s.new_tensor([0.074, 0.125])
+    for name in task.CUBES:
+        g(s, name + "_position")[:, 0] = square[:, 0]
+    g(s, "cube_1_position")[:, 0] += s.new_tensor([0.040, 0.095])
+    assert mdp._candidate(s, c).tolist() == [1, 0]
+    hold = torch.zeros(2, 7)
+    hold[:, 6] = -1
+    g(s, "previous_action").copy_(hold)
+    hold.requires_grad_()
+    reward, done = mdp.reward(s, hold, s, c)
+    (slope,) = torch.autograd.grad(reward.sum(), hold)
+    assert not done.any() and (reward > 0).all()
+    assert slope[0, 0] > 0 > slope[1, 0]
+    push = hold.detach().clone()
+    push[:, 0] = -0.2
+    pushing = mdp.reward(s, push, s, c)[0]
+    assert pushing[0] < reward[0] and pushing[1] > reward[1]
+    # The same inward drive can stall if the head is pressed into the table.
+    push[:, 2] = -0.15
+    assert mdp.reward(s, push, s, c)[0][1] < pushing[1]
+
+
 def test_no_success_return_bound_including_repeated_crossings(mdp):
     s, c = _held(mdp, 3)
     g = mdp.state.get
@@ -644,12 +698,15 @@ def test_no_success_return_bound_including_repeated_crossings(mdp):
         post = s.clone()
         g(post, "cube_0_position")[1:, 0] += 0.08 * (-1) ** i
         r, done = mdp.reward(s, a, post, c)
-        assert not done.any() and r[0] <= 0.05 * 0.163
+        assert not done.any() and 0 < r[0] <= POLICY_DT * (0.326 + 0.5)
         total += gamma**i * (r - mdp.action_bound_cost(a))
         s = post
     tail = gamma**16 * mdp.bootstrap_limit
-    bound = POLICY_DT * 1.163 * sum(gamma**i for i in range(16)) + 3 * 0.25 + tail
-    assert (total + tail <= bound).all() and bound < 2.47 < 10 * gamma**15
+    rate = POLICY_DT * (0.2 * 1.63 + 1)
+    bound = rate * sum(gamma**i for i in range(16)) + 3 * 0.25 + tail
+    # At any horizon the dense part plus its discounted tail is a convex combination.
+    ceiling = 3 * 0.25 + max(rate / (1 - gamma), mdp.bootstrap_limit)
+    assert (total + tail <= bound).all() and bound <= ceiling < 7.5 < 10 * gamma**15
 
 
 def test_supported_quiet_cubes_settle_without_stopping_a_push(mdp):
