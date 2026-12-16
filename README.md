@@ -1,10 +1,10 @@
-# SuperMimic for Robot Manipulation (KUKA iiwa 7)
+# SuperMimic for Robot Manipulation
 
 English · [简体中文](README.zh-CN.md)
 
-State-based manipulation policies (20 Hz, no camera input) for **KUKA LBR iiwa 7 + Robotiq 2F-85** in [mjlab](https://github.com/mujocolab/mjlab) (MuJoCo Warp). This repository adapts [SuperMimic](https://arxiv.org/abs/2610.28480) (policy optimization through a learned differentiable world model) with [OmniReset](https://arxiv.org/abs/2603.15789)-style expert reset curricula across 12 manipulation tasks, evaluated under native FP64 joint impedance control.
+State-based manipulation policies (20 Hz, no camera input) in [mjlab](https://github.com/mujocolab/mjlab) (MuJoCo Warp). This repository adapts [SuperMimic](https://arxiv.org/abs/2610.28480) (policy optimization through a learned differentiable world model) with [OmniReset](https://arxiv.org/abs/2603.15789)-style expert reset curricula across 12 manipulation tasks, evaluated under native FP64 joint impedance control.
 
-> The earlier ARX5 implementation lives on `main` (and its pre-merge history).
+> An earlier ARX5 version is preserved in the repository history.
 
 <table>
   <tr>

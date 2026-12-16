@@ -1,10 +1,10 @@
-# SuperMimic 机械臂操作（KUKA iiwa 7）
+# SuperMimic 机械臂操作
 
 [English](README.md) · 简体中文
 
-在 [mjlab](https://github.com/mujocolab/mjlab)（MuJoCo Warp）中为 **KUKA LBR iiwa 7 + Robotiq 2F-85** 训练 20 Hz 低维状态操作策略（无需图像输入）。本项目将 [SuperMimic](https://arxiv.org/abs/2610.28480)（经由可微学习世界模型反向传播优化策略）与 [OmniReset](https://arxiv.org/abs/2603.15789) 式专家复位课程迁移至 12 个机械臂操作任务，并在原生 FP64 关节阻抗控制下完成评估。
+在 [mjlab](https://github.com/mujocolab/mjlab)（MuJoCo Warp）中训练 20 Hz 低维状态机械臂操作策略（无需图像输入）。本项目将 [SuperMimic](https://arxiv.org/abs/2610.28480)（经由可微学习世界模型反向传播优化策略）与 [OmniReset](https://arxiv.org/abs/2603.15789) 式专家复位课程迁移至 12 个操作任务，并在原生 FP64 关节阻抗控制下完成评估。
 
-> 早期 ARX5 实现保留在 `main` 分支及其合并前历史记录中。
+> 早期 ARX5 版本保留在仓库历史记录中。
 
 <table>
   <tr>
