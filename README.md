@@ -2,66 +2,81 @@
 
 English · [简体中文](README.zh-CN.md)
 
-State-based manipulation policies (20 Hz, no vision) for **KUKA LBR iiwa 7 + Robotiq 2F-85** in [mjlab](https://github.com/mujocolab/mjlab) (MuJoCo Warp). This repository adapts [SuperMimic](https://arxiv.org/abs/2610.28480) (policy optimization through a learned differentiable world model) with [OmniReset](https://arxiv.org/abs/2603.15789)-style expert reset curricula across 15 scripted manipulation tasks. Twelve tasks pass native FP64 joint impedance evaluation.
+State-based manipulation policies (20 Hz, no camera input) for **KUKA LBR iiwa 7 + Robotiq 2F-85** in [mjlab](https://github.com/mujocolab/mjlab) (MuJoCo Warp). This repository adapts [SuperMimic](https://arxiv.org/abs/2610.28480) (policy optimization through a learned differentiable world model) with [OmniReset](https://arxiv.org/abs/2603.15789)-style expert reset curricula across 15 scripted manipulation tasks. Twelve tasks pass native FP64 joint impedance evaluation.
 
 > The earlier ARX5 implementation lives on `main` (and its pre-merge history).
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="docs/media/box_in_bin.gif" width="100%" alt="Put the red box into the yellow bin"><br><code>box_in_bin</code></td>
-    <td align="center" width="33%"><img src="docs/media/banana.gif" width="100%" alt="Put the banana on the red plate"><br><code>banana</code></td>
-    <td align="center" width="33%"><img src="docs/media/knob_turn.gif" width="100%" alt="Turn the knob so the red mark points toward the robot"><br><code>knob_turn</code></td>
+    <td align="center" width="33%"><img src="docs/media/box_in_bin.gif" width="100%" alt="box_in_bin"><br><code>box_in_bin</code></td>
+    <td align="center" width="33%"><img src="docs/media/banana.gif" width="100%" alt="banana"><br><code>banana</code></td>
+    <td align="center" width="33%"><img src="docs/media/knob_turn.gif" width="100%" alt="knob_turn"><br><code>knob_turn</code></td>
   </tr>
   <tr>
-    <td align="center" width="33%"><img src="docs/media/shelf_place.gif" width="100%" alt="Put the blue bowl on top of the wooden box"><br><code>shelf_place</code></td>
-    <td align="center" width="33%"><img src="docs/media/door_open.gif" width="100%" alt="Open the door of the toy microwave"><br><code>door_open</code></td>
-    <td align="center" width="33%"><img src="docs/media/tee_place.gif" width="100%" alt="Put the red T block into the T outline"><br><code>tee_place</code></td>
+    <td align="center" width="33%"><img src="docs/media/shelf_place.gif" width="100%" alt="shelf_place"><br><code>shelf_place</code></td>
+    <td align="center" width="33%"><img src="docs/media/door_open.gif" width="100%" alt="door_open"><br><code>door_open</code></td>
+    <td align="center" width="33%"><img src="docs/media/tee_place.gif" width="100%" alt="tee_place"><br><code>tee_place</code></td>
   </tr>
   <tr>
-    <td align="center" width="33%"><img src="docs/media/hook_pull.gif" width="100%" alt="Use the hook to pull the purple cube out from under the arch"><br><code>hook_pull</code></td>
-    <td align="center" width="33%"><img src="docs/media/square.gif" width="100%" alt="Put the green square nut onto the red peg"><br><code>square</code></td>
-    <td align="center" width="33%"><img src="docs/media/mug_hang.gif" width="100%" alt="Hang the red mug on the wooden mug tree"><br><code>mug_hang</code></td>
+    <td align="center" width="33%"><img src="docs/media/hook_pull.gif" width="100%" alt="hook_pull"><br><code>hook_pull</code></td>
+    <td align="center" width="33%"><img src="docs/media/square.gif" width="100%" alt="square"><br><code>square</code></td>
+    <td align="center" width="33%"><img src="docs/media/mug_hang.gif" width="100%" alt="mug_hang"><br><code>mug_hang</code></td>
   </tr>
   <tr>
-    <td align="center" width="33%"><img src="docs/media/gear_mesh.gif" width="100%" alt="Put the green gear onto the pin so it meshes with the purple gear"><br><code>gear_mesh</code></td>
-    <td align="center" width="33%"><img src="docs/media/drawer.gif" width="100%" alt="Put the green pod into the open drawer and push the drawer closed"><br><code>drawer</code></td>
-    <td align="center" width="33%"><img src="docs/media/cup_stack.gif" width="100%" alt="Nest the red cup in the green cup, then the brown cup in the red cup"><br><code>cup_stack</code></td>
+    <td align="center" width="33%"><img src="docs/media/gear_mesh.gif" width="100%" alt="gear_mesh"><br><code>gear_mesh</code></td>
+    <td align="center" width="33%"><img src="docs/media/drawer.gif" width="100%" alt="drawer"><br><code>drawer</code></td>
+    <td align="center" width="33%"><img src="docs/media/cup_stack.gif" width="100%" alt="cup_stack"><br><code>cup_stack</code></td>
   </tr>
 </table>
 
-Each GIF shows three deterministic `full_task` rollouts from the fixed home pose on distinct layout seeds (2× speed, 0 hard stops; camera is for visualization only).
+Each clip shows three deterministic `full_task` episodes from the fixed home pose on distinct layout seeds (2× speed, 0 hard stops; camera is for display only).
 
 ## Results
 
-Evaluated with the exported deterministic actors under native FP64 joint impedance control with hard stops enabled (**0 nonfinite episodes across all runs**). **Held-out** pools all held-out reset categories plus `full_task`; **1× / 2×** evaluates 100 unseen home-pose seeds at standard and doubled time limits.
+Deterministic exported actors evaluated under native FP64 joint impedance control with hard stops enabled (**0 nonfinite episodes across all runs**). **Held-out** pools all held-out reset categories plus `full_task` (100–256 episodes per category); **1× / 2×** evaluates 100 unseen home-pose seeds at standard and doubled time limits.
 
-| Task | Iter | Held-out | `full_task` | 1× / 2× |
-|---|---:|---:|---:|---:|
-| `box_in_bin` | 8,000 | **99.61%** (1275/1280) | 100.00% | 99% / 99% |
-| `banana` | 8,000 | **99.84%** (1278/1280) | 99.22% | 100% / 100% |
-| `knob_turn` | 6,000 | **99.69%** (1276/1280) | 100.00% | 100% / 100% |
-| `shelf_place` | 3,051 | **99.53%** (1274/1280) | 99.22% | 99% / 99% |
-| `door_open` | 6,000 | **99.69%** (1276/1280) | 99.61% | 100% / 100% |
-| `tee_place` | 4,000 | **100.00%** (1792/1792) | 100.00% | 100% / 100% |
-| `hook_pull` | 6,000 | **99.88%** (799/800) | 100.00% | 99% / 100% |
-| `square` | 6,000 | **95.31%** (1464/1536) | 94.53% | 93% / 95% |
-| `mug_hang` | 8,000 | **96.42%** (1481/1536) | 93.75% | 93% / 96% |
-| `gear_mesh` | 8,000 | **99.86%** (699/700) | 99.00% | 98% / 98% |
-| `drawer` | 6,000 | **93.38%** (747/800) | 89.00% | 87% / 90% |
-| `cup_stack` | 6,000 | **97.88%** (1664/1700) | 91.00% | 87% / 91% |
+| Task | Held-out | `full_task` | 1× / 2× |
+|---|---:|---:|---:|
+| `box_in_bin` | **99.61%** | 100.00% | 99% / 99% |
+| `banana` | **99.84%** | 99.22% | 100% / 100% |
+| `knob_turn` | **99.69%** | 100.00% | 100% / 100% |
+| `shelf_place` | **99.53%** | 99.22% | 99% / 99% |
+| `door_open` | **99.69%** | 99.61% | 100% / 100% |
+| `tee_place` | **100.00%** | 100.00% | 100% / 100% |
+| `hook_pull` | **99.88%** | 100.00% | 99% / 100% |
+| `square` | **95.31%** | 94.53% | 93% / 95% |
+| `mug_hang` | **96.42%** | 93.75% | 93% / 96% |
+| `gear_mesh` | **99.86%** | 99.00% | 98% / 98% |
+| `drawer` | **93.38%** | 89.00% | 87% / 90% |
+| `cup_stack` | **97.88%** | 91.00% | 87% / 91% |
 
-- **Control latency:** A `knob_turn` policy trained with `--control-latency 0,1` scores **99.00%** (0 ms; 1×/2× `99% / 99%`) and **99.20%** (50 ms; 1×/2× `100% / 100%`) at 6,000 iterations with 0 nonfinite episodes.
-- **In progress:** Three multi-object long-horizon tasks (`color_sort`, `sweep`, `shape_sorter`, 900–1,600 steps) have physics, scripted experts and reset banks ready, and will be tackled next with a unified reverse-curriculum framework.
+- **Control latency:** A `knob_turn` policy trained with `--control-latency 0,1` achieves **99.00%** (0 ms; 1×/2× `99% / 99%`) and **99.20%** (50 ms; 1×/2× `100% / 100%`) with 0 nonfinite episodes.
+- **Not yet solved:** Three multi-object long-horizon tasks (`color_sort`, `sweep`, `shape_sorter`) have physics, scripted experts and reset banks in place, but have not yet reached the full-task threshold (see [Limitations](#limitations)).
 
-## Method
+## Approach
 
-- **Native simulation & isolated shaping:** Real collection and evaluation use unmodified native physics, rewards and success predicates; differentiable reward surrogates live solely inside imagined rollouts under `src/clab/rl/`.
-- **Expert reset curriculum:** Intermediate states along scripted trajectories are validated under native dynamics and mixed with home-pose starts (`full_task`) so short rollouts reach sparse terminal success.
-- **Compact differentiable world model:** A 5-layer MLP world model (4.5–4.8 M params) paired with differentiable forward kinematics backpropagates 16-step imagined returns to a 3.3–3.6 M actor (< 9 M total including critic).
+SuperMimic was introduced for humanoid motion tracking, where dense step-wise tracking rewards are available everywhere. Robotic manipulation differs sharply: the decisive reward is a sparse, contact-dependent success test (object supported, released and at rest for 0.5 s), and complete tasks are far longer than the 16-step imagination horizon. Our adaptation has four components:
+
+1. **Expert reset states that cut the horizon (OmniReset).** For each task, we collect physically validated intermediate start states along scripted expert trajectories (approach, pre-grasp, grasped, lifted, over target, lowered/inserted, etc.) and mix them with home-pose starts (`full_task`). Later categories place the sparse `+10` terminal event within reach of 16-step imagined rollouts, allowing the critic to propagate value backward to the full task.
+2. **A compact world model of physical state only.** Rather than predicting pixels or rewards, a single 5-layer MLP world model (4.5–4.8 M parameters) predicts increments of the robot joints, controller setpoints, gripper state and object poses/velocities conditioned on episode-randomized physical context. Actor observations inside imagination are reconstructed from predicted states via differentiable forward kinematics, matching real simulator observations to ~1e-6.
+3. **Analytic rewards and differentiable success tests.** Rewards are computed analytically from imagined physical states rather than learned by a reward network. Contact-based native predicates (such as finger release and object support) are approximated geometrically in imagination with hard forward thresholds and smooth straight-through gradients, while the 0.5 s hold window is tracked by an analytic counter.
+4. **Imagination-only shaping with a strict native boundary.** Where native rewards are flat across long motions or fail to incentivize releasing after placement, imagination adds smooth guidance and release/safety terms. These shaping terms exist strictly inside imagined rollouts under `src/clab/rl/`; real data collection, logged returns and all FP64 hard-stop evaluations use the unmodified native task and controller.
+
+Each iteration collects 10,240 real transitions with exploration noise, fits the world model on 8-step open-loop windows (4 epochs), rolls out 16 steps in imagination from replayed and reset starts (`--reset-start-fraction 0.25`), optimizes the actor (3.3–3.6 M parameters; < 9 M total with world model and critic) by backpropagation through time against the imagined return plus TD(λ) critic bootstrap, and updates the critic with a hybrid optimizer (Muon + Adam).
+
+## Limitations
+
+Scaling from 5 single-object tasks to 15 diverse manipulation tasks exposed several structural limitations of the current pipeline:
+
+- **Heavy task-specific imagination engineering.** Because imagination runs for only 16 steps without native contact physics, intricate contact/release transitions still require substantial per-task geometric surrogates and hand-tuned shaping terms under `src/clab/rl/tasks/`. This does not scale cleanly to arbitrary new tasks.
+- **Short imagination horizon on multi-object long-horizon tasks.** The 12 solved tasks are single-object or fixed two-object sequences (100–350 steps), where adjacent reset categories sit roughly 10–25 steps apart. In contrast, the 3 unsolved multi-object cyclic tasks (`color_sort`, `sweep`, `shape_sorter`, 900–1,600 steps) contain single-stage transport spans of 50–150 steps: over 99% of 16-step imagined rollouts never reach the `+10` terminal reward and depend almost entirely on critic extrapolation.
+- **Critic bootstrap inflation vs. long-range value truncation.** When imagined rollouts rarely terminate, an unconstrained critic tail can grow to 70%–90%+ of the policy objective, overriding physical action gradients and inducing hovering/holding reward hacking near completion. Tightening the bootstrap cap eliminates reward hacking mathematically, but overly tight caps flatten value propagation across multi-round stages.
+- **Shared-network gradient interference under uniform multi-category resets.** Expanding reset banks to 20–29 uniformly sampled categories creates severe gradient imbalance: most categories incentivize keeping the gripper closed during grasp/transport, while terminal release categories occupy only 3%–5% of starts. Under shared actor updates, closing gradients can overwhelm opening gradients and collapse late-stage release unless carefully rebalanced—pointing toward adaptive reverse curricula rather than uniform sampling.
+- **Privileged state and scripted expert dependency.** Policies consume low-dimensional simulator state (no vision), and reset banks rely on scripted experts in simulation. In addition, training with a compact world model can still exhibit seed and checkpoint sensitivity on tight-tolerance contact tasks, and resuming from a checkpoint refills the replay buffer rather than restoring it exactly.
 
 ## Quick Start
 
-Requires Linux, [uv](https://docs.astral.sh/uv/) (Python 3.13) and an NVIDIA GPU for simulation/training.
+Requires Linux, [uv](https://docs.astral.sh/uv/) (Python 3.13), and an NVIDIA GPU for simulation/training.
 
 ```bash
 # 1. Install and run CPU tests
