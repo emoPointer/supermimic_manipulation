@@ -99,8 +99,8 @@ If you use this repository in your work, please cite it alongside the SuperMimic
 This is an independent adaptation; it is not affiliated with the authors of either paper and does not reproduce their experiments.
 
 - **SuperMimic.** Q. Liao, Y. Shao, J. Long, K. Zakka, R. Horowitz, P. Abbeel, and K. Sreenath.
-  *SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model.*
-  [arXiv:2610.28480](https://arxiv.org/abs/2610.28480), 2026.
+  *SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model.* CoRL 2026.
+  [arXiv:2610.28480](https://arxiv.org/abs/2610.28480).
   The algorithm implementation adapts [zita-ch/supermimic_vibed](https://github.com/zita-ch/supermimic_vibed) (MIT; license kept in `src/clab/algorithms/supermimic/REFERENCE_LICENSE`).
 - **OmniReset.** P. Yin, T. Westenbroek, Z. Zhang, J. Tran, I. Dagnino, E. Shilamkar,
   N. Mbiziwo-Tiapo, S. Bagaria, X. Liu, G. Mullins, A. Kolobov, and A. Gupta.
@@ -110,12 +110,13 @@ This is an independent adaptation; it is not affiliated with the authors of eith
   [UW-Lab/UWLab](https://github.com/UW-Lab/UWLab).
 
 ```bibtex
-@article{liao2026supermimic,
-  title   = {SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model},
-  author  = {Liao, Qiayuan and Shao, Yiyang and Long, Junfeng and Zakka, Kevin and
-             Horowitz, Roberto and Abbeel, Pieter and Sreenath, Koushil},
-  journal = {arXiv preprint arXiv:2610.28480},
-  year    = {2026},
+@inproceedings{liao2026supermimic,
+  title     = {SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model},
+  author    = {Liao, Qiayuan and Shao, Yiyang and Long, Junfeng and Zakka, Kevin and
+               Horowitz, Roberto and Abbeel, Pieter and Sreenath, Koushil},
+  booktitle = {Conference on Robot Learning (CoRL)},
+  year      = {2026},
+  url       = {https://arxiv.org/abs/2610.28480},
 }
 
 @inproceedings{yin2026emergent,

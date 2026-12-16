@@ -99,8 +99,8 @@ uv run clab eval policy --task box_in_bin --checkpoint runs/box/model_008000.pt 
 本项目为独立移植与扩展实现，与两篇论文作者无从属关系，亦不复现原论文实验。
 
 - **SuperMimic.** Q. Liao, Y. Shao, J. Long, K. Zakka, R. Horowitz, P. Abbeel, and K. Sreenath.
-  *SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model.*
-  [arXiv:2610.28480](https://arxiv.org/abs/2610.28480), 2026.
+  *SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model.* CoRL 2026.
+  [arXiv:2610.28480](https://arxiv.org/abs/2610.28480)。
   算法实现改编自 [zita-ch/supermimic_vibed](https://github.com/zita-ch/supermimic_vibed)（MIT 许可，原许可保留于 `src/clab/algorithms/supermimic/REFERENCE_LICENSE`）。
 - **OmniReset.** P. Yin, T. Westenbroek, Z. Zhang, J. Tran, I. Dagnino, E. Shilamkar,
   N. Mbiziwo-Tiapo, S. Bagaria, X. Liu, G. Mullins, A. Kolobov, and A. Gupta.
@@ -110,12 +110,13 @@ uv run clab eval policy --task box_in_bin --checkpoint runs/box/model_008000.pt 
   [UW-Lab/UWLab](https://github.com/UW-Lab/UWLab)。
 
 ```bibtex
-@article{liao2026supermimic,
-  title   = {SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model},
-  author  = {Liao, Qiayuan and Shao, Yiyang and Long, Junfeng and Zakka, Kevin and
-             Horowitz, Roberto and Abbeel, Pieter and Sreenath, Koushil},
-  journal = {arXiv preprint arXiv:2610.28480},
-  year    = {2026},
+@inproceedings{liao2026supermimic,
+  title     = {SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model},
+  author    = {Liao, Qiayuan and Shao, Yiyang and Long, Junfeng and Zakka, Kevin and
+               Horowitz, Roberto and Abbeel, Pieter and Sreenath, Koushil},
+  booktitle = {Conference on Robot Learning (CoRL)},
+  year      = {2026},
+  url       = {https://arxiv.org/abs/2610.28480},
 }
 
 @inproceedings{yin2026emergent,
