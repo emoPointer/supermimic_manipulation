@@ -31,28 +31,6 @@ State-based manipulation policies (20 Hz, no camera input) for **KUKA LBR iiwa 7
 
 Each clip shows three deterministic `full_task` episodes from the fixed home pose on distinct layout seeds (2× speed, 0 hard stops; camera is for display only).
 
-## Results
-
-Deterministic exported actors evaluated under native FP64 joint impedance control with hard stops enabled (**0 nonfinite episodes across all runs**). **Held-out** pools all held-out reset categories plus `full_task` (100–256 episodes per category); **1× / 2×** evaluates 100 unseen home-pose seeds at standard and doubled time limits.
-
-| Task | Held-out | `full_task` | 1× / 2× |
-|---|---:|---:|---:|
-| `box_in_bin` | **99.61%** | 100.00% | 99% / 99% |
-| `banana` | **99.84%** | 99.22% | 100% / 100% |
-| `knob_turn` | **99.69%** | 100.00% | 100% / 100% |
-| `shelf_place` | **99.53%** | 99.22% | 99% / 99% |
-| `door_open` | **99.69%** | 99.61% | 100% / 100% |
-| `tee_place` | **100.00%** | 100.00% | 100% / 100% |
-| `hook_pull` | **99.88%** | 100.00% | 99% / 100% |
-| `square` | **95.31%** | 94.53% | 93% / 95% |
-| `mug_hang` | **96.42%** | 93.75% | 93% / 96% |
-| `gear_mesh` | **99.86%** | 99.00% | 98% / 98% |
-| `drawer` | **93.38%** | 89.00% | 87% / 90% |
-| `cup_stack` | **97.88%** | 91.00% | 87% / 91% |
-
-- **Control latency:** A `knob_turn` policy trained with `--control-latency 0,1` achieves **99.00%** (0 ms; 1×/2× `99% / 99%`) and **99.20%** (50 ms; 1×/2× `100% / 100%`) with 0 nonfinite episodes.
-- **Not yet solved:** Three multi-object long-horizon tasks (`color_sort`, `sweep`, `shape_sorter`) have physics, scripted experts and reset banks in place, but have not yet reached the full-task threshold (see [Limitations](#limitations)).
-
 ## Approach
 
 SuperMimic was introduced for humanoid motion tracking, where dense step-wise tracking rewards are available everywhere. Robotic manipulation differs sharply: the decisive reward is a sparse, contact-dependent success test (object supported, released and at rest for 0.5 s), and complete tasks are far longer than the 16-step imagination horizon. Our adaptation has four components:
