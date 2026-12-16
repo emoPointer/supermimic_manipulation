@@ -52,9 +52,8 @@ class ShapeSorterMDP(FreeObjectMDP):
     rest_angular = REST_ANGULAR
     early_release_penalty = 0.5
     hold_cost = 0.1
-    # Limit extrapolation to the discounted ceiling of 160 native
-    # nonterminal rewards (0.05 per tick at gamma=0.99). Keep the +10 event.
-    bootstrap_limit = 4.0
+    # The 16-step dense return plus continuation remains below 5.61 at gamma=0.99.
+    bootstrap_limit = 5.5
     # Triangle pinches run from the vertex to the opposite face.
     held_band = ((0.041, 0.049), (0.041, 0.049), (0.035, 0.043), (0.041, 0.049))
 
@@ -347,10 +346,10 @@ class ShapeSorterMDP(FreeObjectMDP):
             move = torch.where(withdraw[:, None], up, move)
             turn = turn * ~withdraw[:, None]
             close_distance = torch.where(active & between.bool(), distance, torch.inf).amin(1)
-            return move, turn, acquire, carrying, releasing, aligned_drop, high[i], close_distance
+            return move, turn, acquire, carrying, releasing, aligned_drop, high[i], close_distance, withdraw
 
     def _command_terms(self, s, a, c, post_opening, post_tcp):
-        move, turn, acquire, carry, release, aligned_drop, high, distance = self._waypoint(s, c)
+        move, turn, acquire, carry, release, aligned_drop, high, distance, withdraw = self._waypoint(s, c)
         carrying, releasing = carry.to(s.dtype), release.to(s.dtype)
         cost = self._gripper_command_cost(a, carrying, releasing, distance)
         # At the aperture both a controlled descent and a stationary release
@@ -360,8 +359,22 @@ class ShapeSorterMDP(FreeObjectMDP):
         cost = torch.where(aligned_drop, -0.01 * opened, cost)
         # Opening takes several ticks. Moving the loaded jaws pulls a seated
         # block back out. Penalize raw commands even beyond actuator saturation.
-        steady = releasing + aligned_drop * opened.detach()
-        cost = cost + 1.5 * steady * a[:, :6].norm(dim=1)
+        steady = release | (aligned_drop & (a[:, 6] >= 0))
+        cost = cost + 1.5 * steady * a[:, :6].square().sum(dim=1)
+        # Fit sign margins in units of the exploration noise. The four
+        # lowering starts and one seated release compete with sixteen
+        # carries and four acquisitions in each uniform reset batch.
+        raw = a[:, 6].clamp(-1, 1) / 0.1
+        unload = release | aligned_drop | withdraw
+        empty = ~carry & ~acquire & (distance > 0.04)
+        pinch = (carry & ~aligned_drop) * (0.5 + raw).relu().square()
+        pinch = pinch + acquire * (1 + raw).relu().square()
+        # After contact breaks the hand can reclose before the ten-frame
+        # success hold finishes. Keep an extra margin until it clears the block.
+        margin = torch.where(withdraw, 2.0, 1.0)
+        spread = torch.where(unload, 4.0, 0.5 * empty) * (margin - raw).relu().square()
+        switch = pinch + spread
+        cost = cost + (switch - switch.detach())
         # Share empty-hand reach with closing, through the first contact tick
         # when the pre-command hold penalty is still inactive.
         travel = 0.5 * (post_opening[:, 0] - high).relu()
@@ -400,7 +413,19 @@ class ShapeSorterMDP(FreeObjectMDP):
         insert = torch.where(a[:, 6] < 0, insert, 0.0)
         guide = torch.where(aligned_drop, insert, guide)
         guide = (load <= 0.6) * ~release * guide
-        return cost - torch.where(guide > 0, 0.75 * torch.tanh(guide / 0.75), guide), weight
+        # Resolve sub-stride motion in the same units as the switch above.
+        # A closed descent already has its own target speed and centring law.
+        # Keep this local servo gradient out of the critic's return.
+        stride = self.cfg.setpoint_speed * POLICY_DT / self.cfg.position_scale
+        aim = torch.cat((target, rotation), 1).clamp(-stride, stride)
+        aim = torch.where(steady[:, None], 0.0, aim)
+        track = (load <= 0.6) & ~aligned_drop
+        # Loaded drift accumulates through ten opening commands. Penalize
+        # a quarter-stride error here as much as a full stride in transit.
+        gain = torch.where(steady | acquire, 8.0, 0.5 * track)
+        servo = gain * ((step - aim) / 0.1).square().sum(1)
+        cost = cost + (servo - servo.detach())
+        return cost - torch.where(guide > 0, 0.1 * torch.tanh(guide / 0.1), guide), weight
 
     def _imagined_terms(self, s, a, s1, c, frames, tcp):
         hand = self.gripper.from_flange(
@@ -436,7 +461,7 @@ class ShapeSorterMDP(FreeObjectMDP):
         # Even if all three neighbours lose their rest bonuses, seating
         # beats hovering open (0.27 - 0.10 - 3 * 0.01 > 0.1275 + 0.01).
         cost, weight = self._command_terms(s, a, c, opening, tcp[0])
-        # Four seats pay at most 1.12/s. The guide adds at most 0.75/s,
+        # Four seats pay at most 1.12/s. The guide adds at most 0.10/s,
         # and the low open command at most 0.01/s.
         score = 0.08 * reach * weight + 0.5 * carry + 0.27 * landed.sum(1) + 0.01 * release.sum(1)
         return released.prod(1), POLICY_DT * (score - cost)

@@ -520,6 +520,51 @@ def seated_pinch(mdp, n):
     return s, c
 
 
+def test_shared_gripper_gradient_across_insertion_and_transport(mdp):
+    # One seated release, four aligned lowerings, sixteen transports or
+    # preloads and four acquisitions, as in the 29-category bank. Omit
+    # the five empty-hand approaches that would also favour opening.
+    s, c = seated_pinch(mdp, 25)
+    g = mdp.state.get
+    base = mdp.context.get(c, "fixture_position")
+    base[1:5, 2] -= 0.015
+    base[5:, 0] -= 0.10
+    g(s, "gripper_q")[21:] = 0
+    g(s, "gripper_target")[21:] = 0
+    _, _, acquire, carry, release, drop, *_ = mdp._waypoint(s, c)
+    assert release[0] and drop[1:5].all() and acquire[21:].all()
+    assert carry[5:21].all() and not drop[5:].any()
+
+    bias = s.new_zeros((), requires_grad=True)
+    a = torch.cat((s.new_zeros(len(s), 6), bias.expand(len(s), 1)), 1)
+    reward = mdp._task_reward(s, a, s, c)
+    slope, shared = torch.autograd.grad(reward.sum(), (a, bias))
+    assert (slope[:5, 6] > 0).all() and (slope[5:, 6] < 0).all()
+    assert shared > 0
+
+
+def test_keep_open_through_unloading_and_retreat(mdp):
+    s, c = seated_pinch(mdp, 3)
+    g = mdp.state.get
+    g(s, "gripper_q")[1:] = 0
+    g(s, "gripper_target")[1:] = 0
+    g(s, "triangle_position")[2, 0] += 0.2
+    a = s.new_zeros(3, 7)
+    a[:, 2] = 0.01
+    a[:, 6] = -0.05
+    reward = mdp._task_reward(s, a.requires_grad_(), s, c)
+    slope = torch.autograd.grad(reward.sum(), a)[0]
+    assert (slope[:, 6] > 0).all()
+    assert slope[0, 2] < 0 and (slope[1:, 2] > 0).all()
+    # Keep a wider opening margin after contact breaks, even with no
+    # remaining pick, until the fingers clear the seated piece.
+    a = a.detach()
+    a[:, 6] = 0.15
+    reward = mdp._task_reward(s, a.requires_grad_(), s, c)
+    slope = torch.autograd.grad(reward.sum(), a)[0][:, 6]
+    assert (slope[1:] > slope[0]).all()
+
+
 def test_release_beats_a_full_horizon_of_nonterminal_credit(mdp):
     s, c = seated_pinch(mdp, 5)
     g = mdp.state.get
@@ -535,9 +580,12 @@ def test_release_beats_a_full_horizon_of_nonterminal_credit(mdp):
     cfg = SuperMimicConfig()
     discount = cfg.gamma ** torch.arange(cfg.horizon, dtype=s.dtype)
     # Four seats + release, bounded guidance and the low opening bonus.
-    ceiling = POLICY_DT * (4 * (0.27 + 0.01) + 0.75 + 0.01)
+    # With an unfinished block, reach plus carry cannot replace a full seat.
+    assert 0.08 + 0.5 * (0.06 + 0.035) < 0.27 + 0.01
+    ceiling = POLICY_DT * (4 * (0.27 + 0.01) + 0.10 + 0.01)
     assert r.max() <= ceiling
     stay = ceiling * discount.sum() + cfg.gamma**cfg.horizon * mdp.bootstrap_limit
+    assert stay < 5.61 and ceiling / (1 - cfg.gamma) < 7.4 < 10 * discount[-1]
     opened = s[-1:].clone()
     g(opened, "gripper_q").zero_()
     g(opened, "gripper_target").zero_()
